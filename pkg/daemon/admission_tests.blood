@@ -1,0 +1,138 @@
+namespace daemon.admission
+
+const ROOM: daemon.Space = daemon.Space { device: 1, total: 107_374_182_400, free: 21_474_836_480 }
+
+fn torrent(size: u64) -> daemon.Metainfo fails { core.Error } {
+    (daemon.fake.TorrentFile { info_hash: .V1([7; 20]), name: "set", files: [daemon.fake.File { path: "a.bin", size }, daemon.fake.File { path: "b.bin", size: GIB }] }).metainfo()?
+}
+
+fn plan_for(size: u64) -> Plan needs { daemon.Disk } fails { core.Error } { plan(torrent(size)?, .All, "/dl")? }
+
+fn said<T>(r: Result<T, core.Error>) -> core.Error { match r { .Ok(_) => core.Error.internal("it worked"), .Err(e) => e.clone() } }
+
+test "admits what fits above the reserve" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, host.Disk } {
+        provide { daemon.Disk.Fake(ROOM) } {
+            let plan = plan_for(17 * GIB)?
+            assert plan.selected_size == 18 * GIB
+            check_disk(plan.space, plan.selected_size, 0)?
+        }
+    }
+}
+
+test "refuses what would eat the reserve, counting other downloads" {
+    let e = said(try check_disk(ROOM, 14 * GIB, 5 * GIB))
+    assert e.code == core.ErrorCode.DiskFull
+    assert e.message == "needs 14.0 GiB more on this disk plus 5.0 GiB for other downloads, but only 20.0 GiB is free and 2.0 GiB is kept in reserve"
+    assert e.details == Option.Some(core.Details { space: .Some(core.Space { required: 21 * GIB, available: 20 * GIB }) })
+}
+
+test "refuses past the size cap unless raised" {
+    let size = 61 * GIB
+    let e = said(try check_size(size, Cap.of(.None, .None), .None))
+    assert e.code == core.ErrorCode.TooLarge
+    assert e.message == "the selection is 61.0 GiB, over the 50 GiB cap"
+    assert e.hint == Option.Some("add --max-size 61GiB to allow it, or pick fewer files with --files")
+    check_size(size, Cap.of(.Some(61 * GIB), .Some(GIB)), .None)?
+}
+
+test "a refusal names a cap from setup and the download it stopped" {
+    let id = core.TorrentId.of_hex("2d9b6a${"0".repeat(34)}")
+    let e = said(try check_size(2_254_911_385, Cap.of(.None, .Some(2_000_000_000)), id))
+    assert e.message == "the selection is 2.1 GiB, over the 2 GB cap from torrential setup"
+    assert e.hint == Option.Some("run torrential get 2d9b6a --max-size 3GiB to allow it, or pick fewer files with --files")
+    let flagged = said(try check_size(2_254_911_385, Cap.of(.Some(GIB), .Some(2_000_000_000)), .None))
+    assert flagged.message == "the selection is 2.1 GiB, over the 1 GiB cap"
+}
+
+test "links below the download folder are found though the folder itself may be one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, host.Disk } {
+        let tmp = std.r#test.TempDir.with_prefix("links")?
+        defer tmp.close()?
+        links_found(tmp.path())?
+    }
+}
+
+fn links_found(tmp: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, host.Disk } fails { core.Error, std.sys.IoError } {
+    let real = "$tmp/disk/Downloads"
+    let outside = "$tmp/outside"
+    let dir = "$tmp/Downloads"
+    std.sys.Fs.make_dir_all("$real/set/docs")?
+    std.sys.Fs.make_dir_all(outside)?
+    std.sys.Fs.symlink(real, dir)?
+    let set = (daemon.fake.TorrentFile { info_hash: .V1([8; 20]), name: "set", files: [daemon.fake.File { path: "a.bin", size: 5 }, daemon.fake.File { path: "docs/b.txt", size: 5 }, daemon.fake.File { path: "link", size: 0 }] }).metainfo()?
+    provide { daemon.Disk.Real(false, 0, false) } {
+        let all: Vec<bool> = [true, true, true]
+        let last: Vec<bool> = [false, false, true]
+        assert links(set, dir, all).is_empty()
+        std.sys.Fs.symlink("a.bin", "$real/set/link")?
+        assert links(set, dir, all).is_empty()
+        // The engine does not rewrite a file of no length that is there.
+        check_conflicts(plan(set, .Patterns(["link"]), dir)?)?
+        std.sys.Fs.remove("$real/set/docs")?
+        std.sys.Fs.symlink(outside, "$real/set/docs")?
+        std.sys.Fs.symlink("$outside/a.bin", "$real/set/a.bin")?
+        assert links(set, dir, all) == ["$dir/set/a.bin", "$dir/set/docs"]
+        // Nothing is written through them.
+        assert links(set, dir, last).is_empty()
+        std.sys.Fs.rename("$real/set", "$tmp/elsewhere")?
+        std.sys.Fs.symlink("$tmp/elsewhere", "$real/set")?
+        assert links(set, dir, last) == ["$dir/set"]
+        let e = said(try check_links(links(set, dir, all), dir, .None))
+        assert e.code == core.ErrorCode.PathConflict
+        assert e.message == "$dir/set is a symbolic link, and torrential writes only inside $dir"
+        assert e.hint == Option.Some("remove the link, or choose another folder with --dir")
+    }
+}
+
+test "existing regular files are reused but directories conflict" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, host.Disk } {
+        provide { daemon.Disk.Fake(ROOM) } {
+            daemon.FakeDisk.file("/dl/set/a.bin", GIB / 2)
+            daemon.FakeDisk.file("/dl/set/b.bin", GIB)
+            let p = plan_for(GIB)?
+            assert p.conflicts.is_empty()
+            check_conflicts(p)?
+            assert p.needed(0) == GIB / 2
+            // Verified and allocated bytes are not counted twice.
+            assert p.needed(GIB) == GIB / 2
+            assert p.needed(2 * GIB) == 0
+            daemon.FakeDisk.directory("/dl/set/b.bin")
+            let p = plan_for(GIB)?
+            assert p.conflicts == ["/dl/set/b.bin"]
+            assert said(try check_conflicts(p)).code == core.ErrorCode.PathConflict
+            assert said(try check_conflicts(p)).message == "1 file already exists under /dl/set"
+            let only_a = plan(torrent(GIB)?, .Patterns(["a.bin"]), "/dl")?
+            assert only_a.conflicts.is_empty()
+            // Files not selected are no space to reuse.
+            assert only_a.needed(0) == GIB / 2
+        }
+    }
+}
+
+test "sparse files do not count their unallocated length as reusable space" {
+    // NTFS allocates the whole length of a file that grows, so it makes no sparse file unasked.
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, host.Disk } {
+        let tmp = std.r#test.TempDir.with_prefix("sparse")?
+        defer tmp.close()?
+        provide { daemon.Disk.Real(true, 0, false) } { sparse(tmp.path())? }
+    }
+}
+
+fn sparse(tmp: str) needs { std.sys.Fs, daemon.Disk } fails { core.Error, std.sys.IoError } {
+    let path = "$tmp/set/a.bin"
+    std.sys.Fs.make_dir_all("$tmp/set")?
+    std.sys.Fs.write(path, [])?
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    let grown: Option<()> = try std.sys.Fs.truncate(file, GIB)
+    std.sys.Fs.close_quiet(move file)
+    assert grown.is_some()
+    let plan = plan(torrent(GIB)?, .All, tmp)?
+    assert plan.conflicts.is_empty()
+    assert plan.allocated_size == 0
+    assert plan.needed(0) == 2 * GIB
+    assert daemon.allocated_file_bytes("$tmp/set") == Option.None
+    std.sys.Fs.symlink(path, "$tmp/link")?
+    assert daemon.allocated_file_bytes("$tmp/link") == Option.None
+}

@@ -1,0 +1,201 @@
+/// Films and series as a catalog describes them, and the IDs that name them everywhere else.
+namespace core
+
+/// An IMDb title ID such as `tt0063350`: `tt` and 7 to 10 digits.
+@derive(Eq, Ord, Hash)
+pub struct TitleId { priv id: str }
+
+pub fn TitleId.text(t: TitleId) -> str { t.id.clone() }
+
+pub fn TitleId.of_text(text: str) -> Option<TitleId> {
+    if !text.starts_with("tt") || text.len() < 9 || text.len() > 12 || !core.text.is_digits(text[2..text.len()]) { return .None }
+    .Some(TitleId { id: text.clone() })
+}
+
+pub fn TitleId.parse(text: str) -> TitleId fails { Error } {
+    match TitleId.of_text(text) {
+        .Some(t) => t,
+        .None => fail Error.new(.InvalidRef, "${core.text.quoted(text)} is not a title ID").hinted("a title ID looks like tt0063350"),
+    }
+}
+
+impl std.Show for TitleId { fn show(x: Self, mut s: str) { std.text.push(mut s, x.id) } }
+
+impl core.Wire for TitleId {
+    fn blank() -> TitleId { TitleId { id: "" } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        match TitleId.of_text(r.text(src)) { .Some(v) => x = v, .None => r.refuse_text(src, start, "a title ID") }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_str(mut out, x.id) }
+}
+
+@derive(Copy, Eq, Hash, Show, core.Wire) @core.Wire(rename_all: "snake_case")
+pub enum TitleKind { Film, Series }
+
+/// `film` or `series`, as a person reads it.
+pub fn TitleKind.word(k: TitleKind) -> str { match k { .Film => "film", .Series => "series" } }
+
+@derive(Copy, Eq, Ord, Hash, core.Wire)
+pub struct Episode { pub season: u32, pub episode: u32 }
+
+/// An episode as people write it, such as S03E05.
+pub fn Episode.text(e: Episode) -> str { "S${core.text.two(e.season.to_u64())}E${core.text.two(e.episode.to_u64())}" }
+
+impl std.Show for Episode { fn show(x: Self, mut s: str) { std.text.push(mut s, x.text()) } }
+
+/// What plays: a film, or one episode of a series. A series ID alone names the series, and whoever plays
+/// it chooses the episode. The text form is `tt0063350` or `tt0903747:3:5`.
+@derive(Eq, Hash)
+pub struct VideoRef { pub title: TitleId, pub episode: Option<Episode> }
+
+pub fn VideoRef.text(v: VideoRef) -> str {
+    match v.episode { .Some(e) => "${v.title.id}:${e.season}:${e.episode}", .None => v.title.id.clone() }
+}
+
+pub fn VideoRef.parse(text: str) -> VideoRef fails { Error } {
+    let parts = core.text.split(text, ":")
+    let title = TitleId.parse(parts[0])?
+    if parts.len() == 1 { return VideoRef { title, episode: .None } }
+    if parts.len() == 3 {
+        if core.text.parse_u32(parts[1]) is .Some(season) {
+            if core.text.parse_u32(parts[2]) is .Some(episode) { return VideoRef { title, episode: .Some(Episode { season, episode }) } }
+        }
+    }
+    fail Error.new(.InvalidRef, "${core.text.quoted(text)} names no film or episode")
+        .hinted("use a title ID such as tt0063350, or tt0903747:3:5 for season 3 episode 5")
+}
+
+impl std.Show for VideoRef { fn show(x: Self, mut s: str) { std.text.push(mut s, x.text()) } }
+
+impl core.Wire for VideoRef {
+    fn blank() -> VideoRef { VideoRef { title: core.Wire.blank(), episode: .None } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let read: Option<VideoRef> = try VideoRef.parse(r.text(src))
+        match read { .Some(v) => x = v, .None => r.refuse_text(src, start, "a film or episode") }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_str(mut out, x.text()) }
+}
+
+/// Enough of a title to list it.
+@derive(Eq, Show, core.Wire)
+pub struct TitleCard {
+    pub id: TitleId
+    pub kind: TitleKind
+    pub name: str
+    /// A film's year, or the year a series began.
+    pub year: Option<u16>
+    /// IMDb's rating, 0 to 10, with the one decimal IMDb shows.
+    pub rating: Option<f64>
+}
+
+/// A rating with the one decimal IMDb shows.
+pub fn one_decimal(rating: f64) -> f64 { std.f64.round(rating * 10.0) / 10.0 }
+
+/// One title as the catalog describes it. Pictures are served by title ID, so only whether each exists
+/// shows here.
+@derive(Eq, Show, core.Wire)
+pub struct TitleDetails {
+    @core.Wire(flatten: true) pub card: TitleCard
+    pub synopsis: Option<str>
+    pub genres: Vec<str>
+    pub runtime_min: Option<u32>
+    pub cast: Vec<str>
+    /// The countries the title is from, of those whose codes release names carry. Empty when it is from
+    /// none of them or the catalog does not say.
+    pub countries: Countries = Countries.none()
+    pub art: Art
+    /// Empty for a film. Season 0 holds specials.
+    pub seasons: Vec<Season>
+}
+
+/// The details with whether each episode has aired by `now`, as they go on the wire.
+pub fn TitleDetails.as_of(move details: TitleDetails, now: i64) -> TitleDetails {
+    for i in 0..details.seasons.len() {
+        for j in 0..details.seasons[i].episodes.len() {
+            let aired = details.seasons[i].episodes[j].aired_by(now)
+            details.seasons[i].episodes[j].has_aired = aired
+        }
+    }
+    move details
+}
+
+/// A country whose code release names carry to tell same-named series apart, as `US` does in
+/// `The.Office.US.S02E01`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Country { Us, Uk, Au, Ca, Nz, Ie }
+
+pub const COUNTRIES: [Country; 6] = [.Us, .Uk, .Au, .Ca, .Nz, .Ie]
+
+/// The code release names use.
+pub fn Country.code(c: Country) -> str {
+    match c { .Us => "US", .Uk => "UK", .Au => "AU", .Ca => "CA", .Nz => "NZ", .Ie => "IE" }
+}
+
+/// The country a code such as `US` or `uk` stands for.
+pub fn Country.of_code(code: str) -> Option<Country> {
+    for c in COUNTRIES { if core.text.eq_ascii_case(c.code(), code) { return .Some(c) } }
+    .None
+}
+
+fn Country.bit(c: Country) -> u8 {
+    match c { .Us => 1, .Uk => 2, .Au => 4, .Ca => 8, .Nz => 16, .Ie => 32 }
+}
+
+/// Some of the countries in `Country`, written as a list of codes such as `["US","UK"]`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Countries { priv bits: u8 }
+
+pub fn Countries.none() -> Countries { Countries { bits: 0 } }
+pub fn Countries.of(list: [Country]) -> Countries {
+    let bits: u8 = 0
+    for c in list { bits = bits | c.bit() }
+    Countries { bits }
+}
+pub fn Countries.contains(c: Countries, country: Country) -> bool { c.bits & country.bit() != 0 }
+pub fn Countries.is_empty(c: Countries) -> bool { c.bits == 0 }
+
+/// In the order of `Country`.
+pub fn Countries.list(c: Countries) -> Vec<Country> {
+    let out: Vec<Country> = []
+    for country in COUNTRIES { if c.contains(country) { out.push(country) } }
+    out
+}
+
+impl core.Wire for Countries {
+    fn blank() -> Countries { Countries { bits: 0 } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        for code in core.json.read<Vec<str>>(src, mut r) {
+            match Country.of_code(code) { .Some(c) => x.bits = x.bits | c.bit(), .None => r.refuse_text(src, start, "a country code") }
+        }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { [c.code() for c in x.list()].write_json(mut out) }
+}
+
+@derive(Copy, Eq, Show, core.Wire)
+pub struct Art { pub poster: bool, pub background: bool, pub logo: bool }
+
+/// One picture of a title.
+@derive(Copy, Eq, Hash, Show)
+pub enum ArtKind { Poster, Background, Logo, Thumbnail(Episode) }
+
+@derive(Eq, Show, core.Wire)
+pub struct Season { pub number: u32, pub episodes: Vec<EpisodeInfo> }
+
+@derive(Eq, Show, core.Wire)
+pub struct EpisodeInfo {
+    @core.Wire(flatten: true) pub episode: Episode
+    pub name: Option<str>
+    /// Unix seconds. None when no date is announced.
+    pub aired: Option<i64>
+    /// Whether the air date has passed by the engine's clock, which `TitleDetails.as_of` sets just before
+    /// an answer goes out. Nothing else reads it, so a copy kept on disk says nothing stale.
+    pub has_aired: bool = false
+    pub overview: Option<str>
+    pub thumbnail: bool
+}
+
+/// An episode plays once its air date has passed. One with no date announced has not aired.
+pub fn EpisodeInfo.aired_by(e: EpisodeInfo, now: i64) -> bool { match e.aired { .Some(at) => at <= now, .None => false } }

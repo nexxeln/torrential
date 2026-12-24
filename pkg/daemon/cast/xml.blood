@@ -1,0 +1,138 @@
+/// Just enough XML for UPnP: the text of an element found by its name, whatever namespace prefix the device
+/// gives it, and escaping. Device descriptions and SOAP answers nest no element inside one of the same name that
+/// torrential reads.
+namespace daemon.cast.xml
+
+/// The inside of each element named `name`, prefix or not, in document order.
+pub fn all(xml: str, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let at: u64 = 0
+    while next(xml, at, name) is .Some(e) {
+        found.push(xml[e.from..e.to].clone())
+        at = e.after
+    }
+    found
+}
+
+/// The inside of the first element named `name`.
+pub fn first(xml: str, name: str) -> Option<str> {
+    match next(xml, 0, name) { .Some(e) => .Some(xml[e.from..e.to].clone()), .None => .None }
+}
+
+/// The text of the first element named `name`, unescaped and trimmed.
+pub fn text(xml: str, name: str) -> Option<str> {
+    match next(xml, 0, name) { .Some(e) => .Some(core.text.trim(unescape(xml[e.from..e.to]))), .None => .None }
+}
+
+/// Where the inside of an element is, and where what follows the element starts.
+@derive(Copy)
+struct Element { from: u64, to: u64, after: u64 }
+
+/// The first element named `name` in `xml` from `from` on.
+fn next(xml: str, from: u64, name: str) -> Option<Element> {
+    let at = from
+    loop {
+        let open: u64 = xml.find_from("<", at) ?? return .None
+        let end: u64 = xml.find_from(">", open) ?? return .None
+        let tag: view str = xml[open + 1..end]
+        at = end + 1
+        if tag.starts_with("/") || tag.starts_with("?") || tag.starts_with("!") { continue }
+        let qualified: view str = tag[0..name_end(tag)]
+        if !is_named(qualified, name) { continue }
+        if tag.ends_with("/") { return .Some(Element { from: at, to: at, after: at }) }
+        let close = "</$qualified>"
+        let to: u64 = xml.find_from(close, at) ?? return .None
+        return .Some(Element { from: at, to, after: to + close.len() })
+    }
+}
+
+/// Where the name at the front of a tag ends.
+fn name_end(tag: str) -> u64 {
+    for (at, c) in tag.char_indices() { if c == '/' || std.text.is_whitespace(c) { return at } }
+    tag.len()
+}
+
+/// Whether `qualified` is `name` after its last colon.
+fn is_named(qualified: str, name: str) -> bool {
+    let from: u64 = match (try std.text.rfind(qualified, ":")) { .Ok(at) => at + 1, .Err(_) => 0 }
+    qualified[from..qualified.len()] == name
+}
+
+/// An entity's `;` comes within this many bytes of its `&`, as in `&#x10FFFF;`. Looking no further keeps text
+/// full of `&` quick to read.
+const ENTITY_WITHIN: u64 = 11
+
+/// Text with its entities and CDATA sections read.
+pub fn unescape(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let mark = at
+        while mark < text.len() && std.text.byte(text, mark) != '&' && std.text.byte(text, mark) != '<' { mark += 1 }
+        out.push(text[at..mark])
+        at = mark
+        if at == text.len() { break }
+        if std.text.matches_at(text, at, "<![CDATA[") {
+            let end: u64 = text.find_from("]]>", at + 9) ?? text.len()
+            out.push(text[at + 9..end])
+            at = std.num.min<u64>(end + 3, text.len())
+            continue
+        }
+        let end = at
+        while end < text.len() && end - at < ENTITY_WITHIN && std.text.byte(text, end) != ';' { end += 1 }
+        if end < text.len() && end - at < ENTITY_WITHIN {
+            if char_of(text[at + 1..end]) is .Some(c) {
+                std.text.push_scalar(mut out, c)
+                at = end + 1
+                continue
+            }
+        }
+        out.push(text[at..at + 1])
+        at += 1
+    }
+    out
+}
+
+fn char_of(entity: str) -> Option<u32> {
+    match entity {
+        "lt" => .Some('<'),
+        "gt" => .Some('>'),
+        "amp" => .Some('&'),
+        "quot" => .Some('"'),
+        "apos" => .Some('\''),
+        _ => {
+            if !entity.starts_with("#") { return .None }
+            let number = entity[1..entity.len()].clone()
+            let code = if number.starts_with("x") || number.starts_with("X") { parse_hex(number[1..number.len()]) } else { core.text.parse_u32(number) }
+            match code { .Some(c) => if c > 0x10ffff || c >= 0xd800 && c <= 0xdfff { .None } else { .Some(c) }, .None => .None }
+        }
+    }
+}
+
+/// A number in hex, which one `+` may lead.
+fn parse_hex(s: str) -> Option<u32> {
+    let from: u64 = if s.starts_with("+") { 1 } else { 0 }
+    if from == s.len() { return .None }
+    let n: u32 = 0
+    for i in from..s.len() {
+        let digit = std.enc.hex_nibble(std.text.byte(s, i)) ?? return .None
+        if n >> 28 != 0 { return .None }
+        n = n << 4 | digit.to_u32()
+    }
+    .Some(n)
+}
+
+/// `text` safe inside an element or a quoted attribute.
+pub fn escape(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        let entity = if b == '<' { "&lt;" } else if b == '>' { "&gt;" } else if b == '&' { "&amp;" } else if b == '"' { "&quot;" } else if b == '\'' { "&apos;" } else { continue }
+        out.push(text[from..i])
+        out.push(entity)
+        from = i + 1
+    }
+    out.push(text[from..text.len()])
+    out
+}

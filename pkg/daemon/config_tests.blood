@@ -1,0 +1,338 @@
+namespace daemon.config
+
+fn ada() -> daemon.Env { daemon.Env.of([("HOME", "/Users/ada"), ("JACKETT_KEY", "k3y")]) }
+
+fn of(text: str) -> Config fails { daemon.yaml.Problem } { parse(text, ada())? }
+
+/// The line and message of what is wrong with `text`.
+fn wrong(text: str) -> str {
+    let read: Result<Config, daemon.yaml.Problem> = try { parse(text, ada())? }
+    match read { .Ok(_) => "read", .Err(p) => match p.line { .Some(line) => "$line: ${p.message}", .None => p.message.clone() } }
+}
+
+fn in_home(home: str) -> daemon.Env { daemon.Env.of([("HOME", "/Users/ada"), ("TORRENTIAL_HOME", home.clone())]) }
+
+fn paths_in(home: str) -> daemon.Paths fails { core.Error } { daemon.Paths.resolve(in_home(home), 501, .None)? }
+
+fn told(e: core.Error, home: str) -> str { "${e.line()} (${e.hint ?? ""})".replace(home, "$$HOME") }
+
+fn put(home: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    daemon.files.make_folders("$home/config", 0o755)?
+    let bytes: [u8] = text
+    std.sys.Fs.write("$home/config/$name", bytes.to_vec())?
+}
+
+/// The file loaded from `home` and the sources it disables, or the error.
+fn loaded(home: str) -> str needs { std.sys.Fs } fails { core.Error } {
+    let paths = paths_in(home)?
+    let read: Result<Config, core.Error> = try { Config.load(paths, in_home(home))? }
+    match read {
+        .Ok(c) => "${(c.file ?? "no file").replace(home, "$$HOME")} ${core.text.join(c.search.disabled, ",")}",
+        .Err(e) => told(e, home),
+    }
+}
+
+test "reads downloads, disabled sources and indexers" {
+    let c = of("\ndownloads:\n  dir: ~/isos\nsources:\n  disabled: [nyaa, apibay]\n  torznab:\n    - name: jackett\n      url: http://127.0.0.1:9117/api\n      api_key_env: JACKETT_KEY\n")?
+    assert c.downloads == Option.Some("/Users/ada/isos")
+    assert c.search.disabled == ["nyaa", "apibay"]
+    assert c.search.torznab == [search.TorznabConfig { name: "jackett", url: "http://127.0.0.1:9117/api", api_key: .Some("k3y") }]
+    for text in ["", "# nothing yet\n"] {
+        let c = of(text)?
+        assert c.downloads.is_none() && c.search == search.SearchConfig {} && c.preferences.is_empty() && c.updates == Policy.Auto
+        assert c.player.is_none() && c.subtitles.online && c.catalog == search.CatalogConfig {} && c.fetch_ffmpeg
+        assert c.plays_max == PLAYS_MAX && c.exposure == daemon.Exposure {} && c.torrent_interface.is_none()
+    }
+}
+
+test "reads config.yml only when config.yaml is absent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        let text = "sources:\n  disabled: [nyaa]\n"
+        let dir = std.r#test.TempDir.with_prefix("config")?
+        defer dir.close()?
+        let home = dir.path()
+        assert loaded(home)? == "no file "
+        put(home, "config.yml", text)?
+        assert loaded(home)? == "$$HOME/config/config.yml nyaa"
+        put(home, "config.yaml", text)?
+        assert loaded(home)? == "usage: $$HOME/config/config.yaml and $$HOME/config/config.yml both exist, and only one can be used (move what you want to keep into one file and delete the other)"
+        std.sys.Fs.remove("$home/config/config.yml")?
+        assert loaded(home)? == "$$HOME/config/config.yaml nyaa"
+    }
+}
+
+test "a config.toml is an error until a YAML config exists" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("config")?
+        defer dir.close()?
+        let home = dir.path()
+        put(home, "config.toml", "[downloads]\ndir = \"~/isos\"\n")?
+        assert loaded(home)? == "usage: $$HOME/config/config.toml is not supported; the config file is config.yaml (write your settings as YAML in $$HOME/config/config.yaml, then delete config.toml)"
+        put(home, "config.yaml", "sources:\n  disabled: [nyaa]\n")?
+        assert loaded(home)? == "$$HOME/config/config.yaml nyaa"
+    }
+}
+
+test "reads preferences, and an absent or empty block as none" {
+    let p = of("preferences:\n  screen: tv-4k\n  max_size: 8GB\n  playback: hevc-hdr\n  language: Malayalam\n")?.preferences
+    assert p == core.Preferences { screen: .Some(.Tv4k), max_size: .Some(8_000_000_000), playback: .Some(.HevcHdr), language: core.Language.of("Malayalam") }
+    for none in ["preferences: {}\n", "preferences:\n", "preferences:\n  max_size: none\n", "sources: {}\n"] { assert of(none)?.preferences.is_empty() }
+}
+
+test "the plays folder holds 20 GiB unless config.yaml says otherwise" {
+    assert of("")?.plays_max == 20 << 30
+    assert of("plays:\n  max: 8GiB\n")?.plays_max == 8 << 30
+    assert of("plays: { max: 700MB }\n")?.plays_max == 700_000_000
+    assert of("plays:\n  max: none\n")?.plays_max == std.u64.MAX
+    assert wrong("updates: auto\nplays:\n  max: lots\n") == "3: plays.max \"lots\" is not a size; use a form like 20GiB, or none"
+}
+
+test "torrent_interface names one interface" {
+    assert of("torrent_interface: wg0\n")?.torrent_interface == Option.Some("wg0")
+    assert wrong("updates: auto\ntorrent_interface: wg0,eth0\n") == "2: torrent_interface \"wg0,eth0\" is not a network interface name; use one like wg0"
+    for good in ["wg0", "tun0", "wg-mullvad", "proton_0", "en0.100", "fifteen-chars-x"] { assert is_interface_name(good) }
+    for bad in ["", ".", "..", "wg0,eth0", "wg0:6881", "wg 0", "wg0/1", "sixteen-chars-xx", "wé0"] { assert !is_interface_name(bad) }
+}
+
+test "bad preferences name the line" {
+    assert wrong("preferences:\n  screen: tv4k\n") == "2: unknown variant `tv4k`, expected one of phone, laptop, tv, tv-4k"
+    assert wrong("preferences:\n  max_size: lots\n") == "2: preferences.max_size \"lots\" is not a size; use a form like 8GB, or none"
+    assert wrong("preferences:\n  language: klingon\n") == "2: preferences.language \"klingon\" is not a language torrential knows; use a form like hi or Hindi"
+    assert wrong("preferences:\n  speakers: 5.1\n") == "2: unknown field `speakers`, expected one of screen, max_size, playback, language"
+}
+
+test "reads the player, and names the line of a bad one" {
+    assert of("player: mpv\n")?.player == Option.Some(daemon.player.Choice.Mpv)
+    assert of("player: /usr/local/bin/play\n")?.player == Option.Some(daemon.player.Choice.Program("/usr/local/bin/play"))
+    assert of("updates: auto\n")?.player.is_none()
+    assert wrong("updates: auto\nplayer: celluloid\n") == "2: player \"celluloid\" is not iina, mpv, vlc, or an absolute path"
+}
+
+fn quiet() -> daemon.files.Writes { daemon.files.Writes { sandboxed: false, rerun: "torrential setup" } }
+
+fn laptop() -> core.Preferences { core.Preferences { screen: .Some(.Laptop), max_size: .Some(2_000_000_000), playback: .Some(.H264) } }
+
+/// What is in config.yaml after `prefs` is saved over `text`, or over no file when it is None.
+fn after_saving(text: Option<str>, prefs: core.Preferences) -> str
+    needs { host.Calls, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } fails { std.sys.IoError, core.Error, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("config")?
+    defer dir.close()?
+    saved_in(dir.path(), text, prefs)?
+}
+
+fn saved_in(home: str, text: Option<str>, prefs: core.Preferences) -> str
+    needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, core.Error, std.Malformed } {
+    if text is .Some(text) { put(home, "config.yaml", text)? }
+    let paths = paths_in(home)?
+    let changed = save_preferences(paths, prefs, quiet())?.1
+    let kept = preferences(paths)? == prefs && !save_preferences(paths, prefs, quiet())?.1
+    let out = if std.sys.Fs.exists("$home/config/config.yaml")? { std.sys.Fs.read_text("$home/config/config.yaml")? } else { "no file" }
+    if !kept { "not kept: $out" } else if changed { out } else { "same: $out" }
+}
+
+test "setup replaces only the preferences block and keeps comments" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        assert after_saving(.Some("# where films go\ndownloads:\n  dir: ~/films # big disk\n\npreferences:\n  # old answers\n  screen: tv\n  max_size: 20GB\n\n# indexers\nsources:\n  disabled: [nyaa]\n"), laptop())?
+            == "# where films go\ndownloads:\n  dir: ~/films # big disk\n\npreferences:\n  screen: laptop\n  max_size: 2GB\n  playback: h264\n\n# indexers\nsources:\n  disabled: [nyaa]\n"
+    }
+}
+
+test "setup adds the block after the last line, or creates the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        let block = "preferences:\n  screen: laptop\n  max_size: 2GB\n  playback: h264\n"
+        assert after_saving(.Some("sources:\n  disabled: [nyaa] # too slow"), laptop())? == "sources:\n  disabled: [nyaa] # too slow\n\n$block"
+        assert after_saving(.None, laptop())? == block
+    }
+}
+
+test "clearing every preference removes the block and its blank line" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        let none = core.Preferences {}
+        assert after_saving(.Some("preferences: {screen: tv}\ndownloads:\n  dir: /films\n"), none)? == "downloads:\n  dir: /films\n"
+        assert after_saving(.Some("downloads:\n  dir: /films\n\npreferences:\n  screen: tv\n\n# indexers\nsources: {}\n"), none)? == "downloads:\n  dir: /films\n\n# indexers\nsources: {}\n"
+        assert after_saving(.Some("downloads:\n  dir: /films\n\npreferences:\n  screen: tv\n"), none)? == "downloads:\n  dir: /films\n"
+        assert after_saving(.Some("preferences:\n  screen: tv\n"), none)? == ""
+        assert after_saving(.None, none)? == "same: no file"
+    }
+}
+
+fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode.to_u32() & 0o777 }
+
+test "setup writes through a linked config, and keeps a private one private" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("config")?
+        defer dir.close()?
+        let home = std.sys.Fs.resolve(dir.path())?
+        put(home, "dotfiles.yaml", "sources:\n  disabled: [nyaa]\n")?
+        host.set_mode("$home/config/dotfiles.yaml", 0o600)?
+        std.sys.Fs.symlink("$home/config/dotfiles.yaml", "$home/config/config.yaml")?
+        let _ = save_preferences(paths_in(home)?, laptop(), quiet())?
+        assert std.sys.Fs.lstat("$home/config/config.yaml")?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_text("$home/config/dotfiles.yaml")? == "sources:\n  disabled: [nyaa]\n\npreferences:\n  screen: laptop\n  max_size: 2GB\n  playback: h264\n"
+        assert mode_of("$home/config/dotfiles.yaml")? == 0o600
+    }
+}
+
+test "online subtitles, fetching ffmpeg and title lookups are on unless the file turns them off" {
+    assert of("subtitles:\n  online: true\n")?.subtitles.online && !of("subtitles:\n  online: false\n")?.subtitles.online
+    assert of("subtitles: {}\nupdates: auto\n")?.subtitles.online
+    assert wrong("subtitles:\n  online: sometimes\n") == "2: invalid boolean"
+    assert wrong("subtitles:\n  offline: true\n").contains("unknown field `offline`")
+    assert of("ffmpeg:\n  fetch: true\n")?.fetch_ffmpeg && !of("ffmpeg:\n  fetch: false\n")?.fetch_ffmpeg
+    assert wrong("ffmpeg:\n  fetch: never\n").starts_with("2: ")
+    assert !of("catalog:\n  online: false\n")?.catalog.online
+    let c = of("catalog:\n  endpoint: https://cinemeta.example.org\n")?.catalog
+    assert c.online && c.endpoint == Option.Some("https://cinemeta.example.org") && c.cache_dir.is_none()
+    assert wrong("catalog:\n  offline: true\n").contains("unknown field `offline`")
+}
+
+test "only a test process reads a stand-in for the title catalogue" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("config")?
+        defer dir.close()?
+        let env = in_home(dir.path()).with(daemon.hooks.CATALOG_ENDPOINT, "http://127.0.0.1:9/")
+        assert Config.load(paths_in(dir.path())?, env)?.catalog.endpoint.is_none()
+        let env = env.with(daemon.hooks.NETWORK, "loopback")
+        assert Config.load(paths_in(dir.path())?, env)?.catalog.endpoint == Option.Some("http://127.0.0.1:9/")
+    }
+}
+
+test "updates install by themselves unless the file says notify or off" {
+    assert of("")?.updates == Policy.Auto && of("sources: {}\n")?.updates == Policy.Auto && of("updates: notify\n")?.updates == Policy.Notify && of("updates: off\n")?.updates == Policy.Off
+    assert wrong("sources: {}\nupdates: always\n") == "2: unknown variant `always`, expected one of notify, auto, off"
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("config")?
+        defer dir.close()?
+        put(dir.path(), "config.yaml", "sources: {}\nupdates: always\n")?
+        let read: Result<Config, core.Error> = try { Config.load(paths_in(dir.path())?, in_home(dir.path()))? }
+        assert read is .Err(e) && e.message.replace(dir.path(), "$$HOME") == "$$HOME/config/config.yaml line 2: unknown variant `always`, expected one of notify, auto, off"
+    }
+}
+
+test "setup writes the updates line, and server the server line, and keep the rest" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("config")?
+        defer dir.close()?
+        let home = dir.path()
+        let paths = paths_in(home)?
+        let file = "$home/config/config.yaml"
+        let start = "# indexers\nsources:\n  disabled: [nyaa]\n"
+        put(home, "config.yaml", start)?
+        assert save_updates(paths, .Auto, quiet())?.1 && std.sys.Fs.read_text(file)? == "$start\nupdates: auto\n"
+        assert save_updates(paths, .Off, quiet())?.1 && std.sys.Fs.read_text(file)? == "$start\nupdates: off\n"
+        assert !save_updates(paths, .Off, quiet())?.1 && updates(paths)? == Policy.Off
+        put(home, "config.yaml", start)?
+        assert save_server(paths, true, quiet())?.1 && std.sys.Fs.read_text(file)? == "$start\nserver: true\n"
+        assert Config.load(paths, ada())?.exposure.server && !save_server(paths, true, quiet())?.1
+        assert save_server(paths, false, quiet())?.1 && std.sys.Fs.read_text(file)? == start
+        assert !Config.load(paths, ada())?.exposure.server
+    }
+}
+
+test "reads the public address as an origin" {
+    for (text, origin, host, https) in [
+        ("https://TV.example.com/", "https://tv.example.com", "tv.example.com", true),
+        ("https://tv.example.com:443", "https://tv.example.com", "tv.example.com", true),
+        ("http://box.tailnet.ts.net:47919", "http://box.tailnet.ts.net:47919", "box.tailnet.ts.net:47919", false),
+        ("http://[fd7a:115c:a1e0::1]:47919", "http://[fd7a:115c:a1e0::1]:47919", "[fd7a:115c:a1e0::1]:47919", false),
+    ] {
+        assert of("public_address: $text\n")?.exposure.public_address == Option.Some(daemon.PublicAddress { origin: origin.clone(), host: host.clone(), https })
+    }
+    for bad in ["tv.example.com", "ftp://tv.example.com", "https://tv.example.com/watch", "https://ada@tv.example.com", "https://tv.example.com/?a=1"] {
+        assert wrong("public_address: $bad\n") == "1: public_address \"$bad\" is not an address such as https://tv.example.com or http://box.tailnet.ts.net:47919"
+    }
+}
+
+test "names that YAML 1.1 reads as booleans stay strings" {
+    let c = of("sources:\n  disabled: [no, off, yes]\n  torznab:\n    - name: no\n      url: http://x/api\n")?
+    assert c.search.disabled == ["no", "off", "yes"] && c.search.torznab[0].name == "no"
+}
+
+test "a bad file is an error that names the line" {
+    let indexer = "sources:\n  torznab:\n    - name: j\n      url: http://x/api\n"
+    assert wrong("downloads:\n  dir: /Users/ada\nsources:\n  disable: [nyaa]\n") == "4: unknown field `disable`, expected one of disabled, torznab"
+    assert wrong("sources:\n  disabled: [nyaa]\n  disabled: [apibay]\n") == "3: duplicate mapping key: disabled not allowed here"
+    assert wrong("sources:\n  disabled: [nyaa, apibay\n") == "2: unclosed bracket '['"
+    assert wrong("sources:\n  torznab: 3\n") == "2: expected sequence start"
+    assert wrong("downloads:\n  dir: isos\n") == "2: downloads.dir \"isos\" must be an absolute path or start with ~/"
+    assert wrong("$indexer      api_key_env: NOPE\n") == "5: the \"j\" indexer takes its API key from NOPE, which is not set for the engine; write the key as api_key instead"
+    assert wrong("$indexer      api_key: k3y\n      api_key_env: JACKETT_KEY\n") == "5: the \"j\" indexer has both api_key and api_key_env; keep one"
+    assert wrong("$indexer      api_key: ''\n") == "5: the \"j\" indexer's api_key is empty"
+    assert wrong("$indexer      key: k3y\n") == "5: unknown field `key`, expected one of name, url, api_key, api_key_env"
+}
+
+fn inline(key: str) -> Key { match core.ApiKey.new(key) { .Some(key) => .Inline(key), .None => .None } }
+
+fn indexer(name: str, url: str, move key: Key) -> IndexerEntry { IndexerEntry { name: name.clone(), url: url.clone(), key } }
+
+/// What is in config.yaml after the indexers are saved over what is there.
+fn with_indexers(home: str, move entries: Vec<IndexerEntry>, move disabled: Vec<str>) -> str
+    needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError, core.Error, std.Malformed } {
+    let _ = save_indexers(paths_in(home)?, Indexers { entries, disabled }, quiet())?
+    std.sys.Fs.read_text("$home/config/config.yaml")?
+}
+
+test "an indexer takes its key from the file or from the engine's environment" {
+    let text = "sources:\n  torznab:\n    - name: filelist\n      url: http://127.0.0.1:9696/3/api\n      api_key: k3y\n    - name: jackett\n      url: http://127.0.0.1:9117/api\n      api_key_env: JACKETT_KEY\n"
+    for t in of(text)?.search.torznab { assert t.api_key == Option.Some("k3y") }
+    let listed = read_indexers(text)?.entries
+    assert listed[0].key.origin() == core.KeyFrom.Config && listed[1].key.origin() == core.KeyFrom.Env("JACKETT_KEY")
+    for e in listed {
+        let key = e.key.resolve(ada())
+        assert key == core.ApiKey.new("k3y") && !"$key".contains("k3y")
+    }
+}
+
+test "adding and removing indexers keeps every other line and comment" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("config")?
+        defer dir.close()?
+        let home = dir.path()
+        let before = "# my settings\ndownloads:\n  dir: ~/isos   # big disk\n\nsources:\n  disabled: [nyaa]   # too slow\n"
+        let old = "  torznab:\n    # the Romanian one\n    - name: filelist\n      url: http://127.0.0.1:9696/3/api\n      api_key_env: PROWLARR_KEY\n"
+        let tpb_url = "http://127.0.0.1:9117/api/v2.0/indexers/thepiratebay/results/torznab/api"
+        let added = "    - name: thepiratebay\n      url: $tpb_url\n      api_key: '0a1b'\n"
+        let end = "# after the list\nplayer: mpv\n"
+        put(home, "config.yaml", "$before$old$end")?
+        assert with_indexers(home, [indexer("filelist", "http://127.0.0.1:9696/3/api", .Env("PROWLARR_KEY")), indexer("thepiratebay", tpb_url, inline("0a1b"))], ["nyaa"])? == "$before$old$added$end"
+        assert with_indexers(home, [indexer("thepiratebay", tpb_url, inline("0a1b"))], ["nyaa"])? == "$before  torznab:\n$added$end"
+        assert with_indexers(home, [], ["nyaa"])? == "$before$end"
+    }
+}
+
+test "a new list goes where the file has none" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("config")?
+        defer dir.close()?
+        let home = dir.path()
+        let block = "sources:\n  torznab:\n    - name: thepiratebay\n      url: http://127.0.0.1:9117/api\n      api_key: k3y\n"
+        assert with_indexers(home, [indexer("thepiratebay", "http://127.0.0.1:9117/api", inline("k3y"))], [])? == block
+        put(home, "config.yaml", "player: mpv\nsources:\n    disabled: [nyaa]")?
+        assert with_indexers(home, [indexer("thepiratebay", "http://127.0.0.1:9117/api", inline("k3y"))], ["nyaa"])?
+            == "player: mpv\nsources:\n    disabled: [nyaa]\n    torznab:\n      - name: thepiratebay\n        url: http://127.0.0.1:9117/api\n        api_key: k3y\n"
+        put(home, "config.yaml", "sources: {torznab: [{name: old, url: 'http://x/api'}]}\nplayer: mpv\n")?
+        assert with_indexers(home, [indexer("thepiratebay", "http://127.0.0.1:9117/api", inline("k3y"))], [])? == "${block}player: mpv\n"
+        assert indexers(paths_in(home)?)?.entries[0].key == inline("k3y")
+        put(home, "config.yaml", "sources:\n  disabled: [nyaa, old]\n  torznab:\n    - name: old\n      url: http://x/api\n")?
+        assert with_indexers(home, [], ["nyaa"])? == "sources:\n  disabled: [nyaa]\n"
+    }
+}
+
+test "a file with a key is readable by its owner alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("config")?
+        defer dir.close()?
+        let home = dir.path()
+        let file = "$home/config/config.yaml"
+        put(home, "config.yaml", "player: mpv\n")?
+        host.set_mode(file, 0o644)?
+        let _ = with_indexers(home, [indexer("open", "http://127.0.0.1:3333/torznab", .None)], [])?
+        assert mode_of(file)? == 0o644
+        let _ = with_indexers(home, [indexer("filelist", "http://127.0.0.1:9696/3/api", inline("k3y"))], [])?
+        assert mode_of(file)? == 0o600
+        put(home, "config.yaml", "sources:\n  torznab:\n    - name: j\n      url: http://x/api\n      api_key: k3y\n")?
+        host.set_mode(file, 0o644)?
+        let _ = save_preferences(paths_in(home)?, laptop(), quiet())?
+        assert mode_of(file)? == 0o600
+    }
+}

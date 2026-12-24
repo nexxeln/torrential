@@ -1,0 +1,368 @@
+/// Downloads by reference: finding what a target names, its files, and getting or playing it.
+namespace daemon
+
+const MAX_TORRENT_BYTES: u64 = 16 * 1024 * 1024
+/// How long the engine waits for a torrent's file list before it gives up.
+pub const METADATA_WAIT: u64 = core.METADATA_WAIT_MS * 1_000_000
+/// How many runs `pieces` cuts a file into. The player's seek bar draws one mark for each.
+pub const PIECE_RUNS: u64 = 200
+
+/// All that finding and starting downloads takes.
+pub bundle Working = { Finder, Torrents, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+
+/// What the owner answers to the command `make` gives.
+pub fn Ctx.ask<T: std.Portable>(c: Ctx, make: |move Reply<T>| -> Command from { make }) -> T fails { core.Error } {
+    let said: Result<T, core.Error> = c.hub.with { h => try h.ask<T>({ move reply => make(move reply) }) }
+    said?
+}
+
+fn Ctx.ask_engine(c: Ctx, order: Order) -> Said fails { core.Error } {
+    let said: Result<Said, core.Error> = c.hub.with { h => try h.ask_engine(order) }
+    said?
+}
+
+/// What a search for a client with `player` ranks for.
+fn Ctx.ranks(c: Ctx, player: core.Player) -> Ranks needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    Ranks { machine: c.machine.share(), preferences: c.preferences(), player }
+}
+
+/// Searches, and puts what is found so far in `heard` as each source answers. Whoever hears a part records it.
+pub fn Ctx.search_into(c: Ctx, query: core.SearchQuery, heard: std.sync.Shared<Feed<search.Progress>>) -> core.SearchResult needs { Working } fails { core.Error } {
+    let ranks = c.ranks(query.profile.player)
+    let found: Result<core.SearchResult, core.Error> = try Finder.search(query, ranks, heard)
+    ranks.release()
+    c.recorded(found?)
+}
+
+pub fn Ctx.search(c: Ctx, query: core.SearchQuery) -> core.SearchResult needs { Working } fails { core.Error } {
+    let heard: std.sync.Shared<Feed<search.Progress>> = std.sync.Shared.new(Feed.new<search.Progress>())
+    heard.with { h => h.over() }
+    let found: Result<core.SearchResult, core.Error> = try c.search_into(query, heard)
+    std.sync.Shared.release_with(move heard, { move h => h.close() })
+    found?
+}
+
+/// `result` with names fit to print, once the owner has been told of its releases.
+pub fn Ctx.recorded(c: Ctx, result: core.SearchResult) -> core.SearchResult needs { Finder } {
+    let shown = result.clone()
+    for i in 0..shown.releases.len() { shown.releases[i].name = core.text.sanitize(shown.releases[i].name) }
+    let saved = [(r.clone(), Finder.saved_link(r.id)) for r in shown.releases]
+    c.hub.with { h => h.tell(.RecordResults(saved.clone())) }
+    shown
+}
+
+/// The answers the owner gives about downloads `refs` names.
+pub fn Ctx.jobs(c: Ctx, refs: Vec<str>) -> Vec<core.Job> fails { core.Error } { c.ask<Vec<core.Job>>({ move reply => .Status { refs: refs.clone(), reply: move reply } })? }
+
+/// The one download `id`.
+pub fn Ctx.job(c: Ctx, id: core.TorrentId) -> core.Job fails { core.Error } {
+    let jobs = c.jobs([id.hex()])?
+    if jobs.is_empty() { fail core.Error.new(.NotFound, "the download that played is gone") }
+    jobs[jobs.len() - 1].clone()
+}
+
+pub fn Ctx.pause(c: Ctx, refs: Vec<str>) -> Vec<core.Change> fails { core.Error } { c.ask<Vec<core.Change>>({ move reply => .Pause { refs: refs.clone(), reply: move reply } })? }
+
+/// Resumes the downloads `refs` names, or every paused one when `all` is set.
+pub fn Ctx.resume(c: Ctx, refs: Vec<str>, all: bool) -> Vec<core.Change> fails { core.Error } {
+    c.ask<Vec<core.Change>>({ move reply => .Resume { refs: refs.clone(), all, reply: move reply } })?
+}
+
+/// Removes the downloads `refs` names, and with `delete` their files too.
+pub fn Ctx.remove(c: Ctx, refs: Vec<str>, delete: bool) -> Vec<core.Change> fails { core.Error } {
+    c.ask<Vec<core.Change>>({ move reply => .Remove { refs: refs.clone(), delete, reply: move reply } })?
+}
+
+pub fn Ctx.verify(c: Ctx, reference: str, repair: bool) -> Vec<core.Change> fails { core.Error } {
+    c.ask<Vec<core.Change>>({ move reply => .Verify { reference: reference.clone(), repair, reply: move reply } })?
+}
+
+/// The downloads `refs` names, or every one when it names none, and the seat in `Hub.updates` that gets each change to one from
+/// then on.
+pub fn Ctx.follow(c: Ctx, refs: Vec<str>) -> (Vec<core.Job>, u64) fails { core.Error } {
+    c.ask<(Vec<core.Job>, u64)>({ move reply => .Watch { refs: refs.clone(), reply: move reply } })?
+}
+
+/// Stops the engine, once it has saved every download.
+pub fn Ctx.shutdown(c: Ctx) fails { core.Error } { c.ask<()>({ move reply => .Shutdown { reply: move reply } })? }
+
+fn parsed(bytes: Vec<u8>) -> Metainfo needs { Torrents } fails { core.Error } {
+    if bytes.len() > MAX_TORRENT_BYTES { fail core.Error.new(.InvalidTorrent, "${bytes.len()} bytes is too large for a .torrent file") }
+    Torrents.read(bytes)?
+}
+
+fn read_torrent(path: str) -> Metainfo needs { Torrents, std.sys.Fs } fails { core.Error } {
+    let size = match (try std.sys.Fs.stat(path)) { .Ok(s) => s.len, .Err(e) => fail core.Error.new(.InvalidRef, "cannot read $path: ${daemon.files.why(e)}") }
+    if size > MAX_TORRENT_BYTES { fail core.Error.new(.InvalidTorrent, "$path is $size bytes, too large for a .torrent file") }
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => parsed(bytes)?,
+        .Err(e) => fail core.Error.new(.InvalidRef, "cannot read $path: ${daemon.files.why(e)}"),
+    }
+}
+
+fn Ctx.fetch(c: Ctx, url: str) -> Metainfo needs { Finder, Torrents } fails { core.Error } {
+    let metainfo = parsed(Finder.fetch_torrent(url)?)?
+    c.hub.with { h => h.tell(.Cache { metainfo: metainfo.clone() }) }
+    metainfo
+}
+
+/// What `target` names, for the command `command`.
+pub fn Ctx.resolve(c: Ctx, target: core.Target, command: str) -> Source needs { Working } fails { core.Error } {
+    match target {
+        .Prefix(text) => {
+            let prefix = core.HexPrefix.parse(text)?
+            c.resolve_prefix(prefix, Finder.find(prefix), command)?
+        }
+        .InfoHash(hash) => {
+            let prefix = core.HexPrefix.parse(hash.id().hex())?
+            let results = Finder.find(prefix)
+            if results.is_empty() { .Magnet(Magnet.of_hash(hash)) } else { c.resolve_prefix(prefix, results, command)? }
+        }
+        .Magnet(uri) => .Magnet(Magnet.parse(uri)?),
+        .TorrentUrl(url) => .Torrent { metainfo: c.fetch(url)?, origin: .Url },
+        .TorrentFile(path) => .Torrent { metainfo: read_torrent(path)?, origin: .File },
+        .Title(video) => fail core.not_a_torrent(video, command),
+    }
+}
+
+fn Ctx.resolve_prefix(c: Ctx, prefix: core.HexPrefix, results: Vec<core.Release>, command: str) -> Source needs { Working } fails { core.Error } {
+    match c.ask<Resolved>({ move reply => .Resolve { prefix: prefix.clone(), results: results.clone(), command: command.clone(), reply: move reply } })? {
+        .Job(id) => .Download(id),
+        .Release { release, cached } => c.release_source(release, cached)?,
+    }
+}
+
+/// How to download `release`: from the torrent the engine kept, its .torrent file, or else its magnet link.
+pub fn Ctx.release_source(c: Ctx, release: core.Release, cached: Option<Metainfo>) -> Source needs { Working } fails { core.Error } {
+    if cached is .Some(metainfo) { return .Torrent { metainfo: metainfo.clone(), origin: .Cache } }
+    let magnet: Option<Magnet> = match release.magnet { .Some(uri) => .Some(Magnet.parse(uri)?), .None => .None }
+    if Finder.torrent_url(release)? is .Some(url) {
+        match (try c.fetch(url)) {
+            .Ok(metainfo) => return .Torrent { metainfo, origin: .Url },
+            .Err(e) => {
+                let falls_back = match magnet { .Some(m) => m.has_trackers(), .None => false }
+                if !falls_back { fail e }
+                daemon.log.say("${release.id.text()} falls back to its magnet: ${e.message}")
+            }
+        }
+    }
+    if magnet is .Some(m) { return .Magnet(m) }
+    match release.id {
+        .Torrent(id) => .Magnet(Magnet.of_hash(.V1(id.bytes))),
+        .Locator(_) => fail core.Error.new(.InvalidRef, "${core.text.sanitize(release.name)} has no magnet or .torrent link"),
+    }
+}
+
+/// The files of `target`, by `deadline`.
+pub fn Ctx.metadata(c: Ctx, target: MetaTarget, deadline: u64) -> FilesInfo fails { core.Error } {
+    c.ask<FilesInfo>({ move reply => .Metadata { target: target.clone(), deadline, reply: move reply } })?
+}
+
+/// The files of the torrent `magnet` names, as a source that has them.
+fn Ctx.by_peers(c: Ctx, magnet: Magnet, deadline: u64) -> (Source, FilesInfo) fails { core.Error } {
+    let info = c.metadata(.Magnet(magnet.clone()), deadline)?
+    let source: Source = match info.download { .Some(_) => .Download(info.id), .None => .Torrent { metainfo: info.metainfo.clone(), origin: .Peers } }
+    (source, info)
+}
+
+pub fn Ctx.get(c: Ctx, request: core.GetRequest) -> core.GetReply needs { Working } fails { core.Error } {
+    let setup_max_size = c.preferences().max_size
+    let source = c.resolve(request.target, "get")?
+    if request.dry_run && source is .Magnet(magnet) { source = c.by_peers(magnet, std.sys.Clock.now() + METADATA_WAIT)?.0 }
+    let get = GetCommand { source, dir: request.dir.clone(), files: request.files.clone(), max_size: request.max_size, setup_max_size, dry_run: request.dry_run }
+    c.ask<core.GetReply>({ move reply => .Get { get: get.clone(), reply: move reply } })?
+}
+
+pub fn Ctx.play(c: Ctx, request: core.PlayRequest) -> core.PlayReply needs { Working } fails { core.Error } {
+    c.while_open<core.PlayReply>({ => try c.play_open(request) })?
+}
+
+/// Asks peers for the files of the torrent `magnet` names by `deadline`, for whoever asks for them after. Nothing waits for them.
+pub fn Ctx.probe(c: Ctx, magnet: Magnet, deadline: u64) { c.hub.with { h => h.tell(.Metadata { target: .Magnet(magnet.clone()), deadline, reply: Reply.unheard<FilesInfo>() }) } }
+
+/// The files of the torrent `id`, when the engine kept its .torrent file.
+pub fn Ctx.cached(c: Ctx, id: core.TorrentId) -> Option<Metainfo> {
+    let kept: Option<Option<Metainfo>> = try c.ask<Option<Metainfo>>({ move reply => .Cached { id, reply: move reply } })
+    kept ?? .None
+}
+
+/// The network interface torrents reach peers through, while it is down.
+pub fn Ctx.waiting_for(c: Ctx) -> Option<str> fails { core.Error } { c.ask<Option<str>>({ move reply => .WaitingFor { reply: move reply } })? }
+
+/// A hold on a download no other play has.
+pub fn Ctx.fresh_hold(c: Ctx) -> u64 { c.hub.with { h => h.fresh_hold() } }
+
+/// The download a title play tested plays, so it stays.
+pub fn Ctx.played(c: Ctx, id: core.TorrentId) fails { core.Error } { c.ask<()>({ move reply => .Played { id, reply: move reply } })? }
+
+/// Gives up the download `hold` is on, and waits until the owner has started to put it back. A cancelled task does not wait.
+pub fn Ctx.give_up(c: Ctx, hold: u64) { let _: Option<()> = try c.ask<()>({ move reply => .Release { hold, reply: move reply } }) }
+
+/// The person switched from download `id` to another source.
+pub fn Ctx.let_go(c: Ctx, id: core.TorrentId) { c.hub.with { h => h.tell(.LetGo { id }) } }
+
+pub fn Ctx.shelve(c: Ctx, shelving: Shelving) fails { core.Error } { c.ask<()>({ move reply => .Library { shelving: shelving.clone(), reply: move reply } })? }
+
+/// How much of file `index` of download `id` is verified, as the engine says.
+pub fn Ctx.file_bytes(c: Ctx, id: core.TorrentId, index: u32) -> u64 {
+    let said: Option<Said> = try c.ask_engine(.FileProgress(id))
+    match said { .Some(.Progress(bytes)) => if index.to_u64() < bytes.len() { bytes[index.to_u64()] } else { 0 }, _ => 0 }
+}
+
+/// Runs `work` while it counts as something that plays, which an update waits for.
+pub fn Ctx.while_open<T>(c: Ctx, work: || -> Result<T, core.Error> from { work }) -> T fails { core.Error } {
+    let opened: Result<(), core.Error> = c.hub.with { h => try h.playing.open() }
+    opened?
+    let done = work()
+    c.hub.with { h => h.playing.over() }
+    done?
+}
+
+fn Ctx.play_open(c: Ctx, request: core.PlayRequest) -> core.PlayReply needs { Working } fails { core.Error } {
+    let setup_max_size = c.preferences().max_size
+    let source = c.resolve(request.target, "play")?
+    let (job, metainfo) = c.start(PlayCommand { source, to: .Folder(request.dir.clone()), files: request.files.clone(), setup_max_size, finish: .Stream })?
+    core.PlayReply { job: job.clone(), streams: c.streams(job.id, metainfo, request.files) }
+}
+
+pub fn Ctx.start(c: Ctx, play: PlayCommand) -> (core.Job, Metainfo) fails { core.Error } {
+    c.ask<(core.Job, Metainfo)>({ move reply => .Play { play: play.clone(), reply: move reply } })?
+}
+
+
+/// Where `files` of the download `id` are served, in the order given.
+pub fn Ctx.streams(c: Ctx, id: core.TorrentId, metainfo: Metainfo, files: Vec<u32>) -> Vec<core.Stream> {
+    let out: Vec<core.Stream> = []
+    for index in files {
+        let s = served(id, metainfo, index)
+        out.push(core.Stream { index, path: s.path.clone(), size: s.size, url: daemon.http.url(c.http_port, id, index, s.path) })
+    }
+    out
+}
+
+/// A file the engine serves while it downloads.
+@derive(Eq, Show, core.Wire)
+pub struct StreamedFile {
+    pub index: u32
+    pub path: str
+    pub size: u64
+    /// Its path on the engine's own origin.
+    pub url: str
+    /// Where the file starts in the torrent, in bytes.
+    pub offset: u64
+}
+
+/// File `index` of the download `id`, as the engine serves it.
+pub fn served(id: core.TorrentId, metainfo: Metainfo, index: u32) -> StreamedFile {
+    let at = index.to_u64()
+    let path = core.text.sanitize(metainfo.files[at].path)
+    let offset: u64 = 0
+    for i in 0..at { offset += metainfo.files[i].size }
+    StreamedFile { index, url: daemon.wire.file_route(id, index, path), path, size: metainfo.files[at].size, offset }
+}
+
+/// The files of `target`, found within `within` nanoseconds.
+pub fn Ctx.files(c: Ctx, target: core.Target, within: u64) -> core.FilesReply needs { Working } fails { core.Error } {
+    let started = std.sys.Clock.now()
+    let deadline = started + within
+    let info = match c.resolve(target, "files")? {
+        .Download(id) => c.metadata(.Job(id), deadline)?,
+        .Magnet(magnet) => c.metadata(.Magnet(magnet), deadline)?,
+        .Torrent { metainfo, origin } => FilesInfo { id: metainfo.info_hash.id(), metainfo, source: origin.source(), download: .None },
+    }
+    core.FilesReply {
+        id: info.id.hex(), name: .Some(core.text.sanitize(info.metainfo.name)), total_size: info.metainfo.total(), files: c.listed(info), metadata_source: info.source,
+        elapsed_ms: std.num.min<u64>((std.sys.Clock.now() - started) / 1_000_000, std.u32.MAX.to_u64()).to_u32(),
+    }
+}
+
+/// A torrent's files, with what its download has selected and verified of each.
+pub fn Ctx.listed(c: Ctx, info: FilesInfo) -> Vec<core.TorrentFile> {
+    let verified: Vec<u64> = match info.download {
+        .Some(d) => match d.verified {
+            .Known(bytes) => bytes.clone(),
+            .Engine { saved } => match (try c.ask_engine(.FileProgress(info.id))) { .Ok(.Progress(bytes)) => bytes, _ => saved.clone() },
+        },
+        .None => [],
+    }
+    let risks = daemon.layout.risks(info.metainfo)
+    let out: Vec<core.TorrentFile> = []
+    for i in 0..info.metainfo.files.len() {
+        let f = info.metainfo.files[i].clone()
+        out.push(core.TorrentFile {
+            index: i.to_u32(), path: core.text.sanitize(f.path), size: f.size, selected: match info.download { .Some(d) => d.wanted[i], .None => false },
+            verified: if i < verified.len() { verified[i] } else { 0 }, risk: risks[i],
+        })
+    }
+    out
+}
+
+/// Whether bytes `offset..offset + length` of file `index` have all arrived, without asking peers for any of them.
+pub fn Ctx.on_disk(c: Ctx, id: core.TorrentId, index: u32, offset: u64, length: u64) -> bool {
+    match (try c.ask_engine(.Written { id, file: index, offset, length, runs: 1 })) { .Ok(.Runs(runs)) => runs.find_index({ run => !run.is_complete() }).is_none(), _ => false }
+}
+
+/// Which parts of one file are on disk, as `PIECE_RUNS` characters of `0` to `8`.
+pub fn Ctx.pieces(c: Ctx, id: core.TorrentId, index: u32) -> str fails { core.Error } {
+    let file = c.stream_file(id, index)?
+    let all = std.text.repeat("8", PIECE_RUNS)
+    if file.complete || file.size == 0 { return all }
+    if (try c.ask_engine(.Written { id, file: index, offset: 0, length: file.size, runs: PIECE_RUNS.to_u32() })) is .Ok(.Runs(runs)) {
+        let symbols: Vec<u8> = []
+        for run in runs { symbols.push(run.symbol()) }
+        return std.text.from_utf8_lossy(symbols)
+    }
+    // The engine does not hold a download that just finished, one that is stopped, or one that has not started yet.
+    let jobs = c.jobs([id.hex()])?
+    if !jobs.is_empty() && jobs[0].status is .Done { .. } { return all }
+    if jobs.is_empty() || jobs[0].status.is_stopped() {
+        fail core.Error.new(.NotFound, "${daemon.files.name(file.path) ?? ""} is not downloading now, so what has arrived of it is not known")
+            .hinted("resume the download, or play the file again")
+    }
+    std.text.repeat("0", PIECE_RUNS)
+}
+
+/// The torrent `target` names, its files, and the video to watch in it with its subtitles: file `file`, or the main video.
+pub fn Ctx.prepare(c: Ctx, target: core.Target, file: Option<u32>, deadline: u64) -> (Source, Metainfo, daemon.playback.Playable) needs { Working } fails { core.Error } {
+    let (source, metainfo): (Source, Metainfo) = match c.resolve(target, "play")? {
+        .Download(id) => (.Download(id), c.metadata(.Job(id), deadline)?.metainfo),
+        .Magnet(magnet) => {
+            let (source, info) = c.by_peers(magnet, deadline)?
+            (source, info.metainfo)
+        }
+        .Torrent { metainfo, origin } => (.Torrent { metainfo: metainfo.clone(), origin }, metainfo),
+    }
+    let playable = choose(metainfo, file)?
+    (source, metainfo, playable)
+}
+
+/// Starts or joins the download of `playable`'s video and subtitles, which come first and in playing order.
+pub fn Ctx.begin(c: Ctx, source: Source, playable: daemon.playback.Playable, deadline: u64) -> (core.Job, FilesInfo) needs { Working } fails { core.Error } {
+    let files: Vec<u32> = [playable.video]
+    for s in playable.subtitles { files.push(s) }
+    let (job, _) = c.start(PlayCommand { source: source.clone(), to: .Plays, files, setup_max_size: c.preferences().max_size, finish: .Stream })?
+    let info = c.metadata(.Job(job.id), deadline)?
+    c.fetch_end(job.id, playable.video, info.metainfo.files[playable.video.to_u64()].size)
+    (job, info)
+}
+
+/// Asks the engine for the end of file `index` of a download that starts playing. A player, and ffprobe, read the file's index
+/// there before they can start, so it comes with the first bytes instead of after them. Nothing waits for it.
+pub fn Ctx.fetch_end(c: Ctx, id: core.TorrentId, index: u32, size: u64) {
+    let length = std.num.min<u64>(size, daemon.playback.RUNTIME_BYTES)
+    c.hub.with { h => h.order(.WantRange { id, file: index, offset: size - length, length }) }
+}
+
+/// The file to watch and its subtitles: the one the page chose, or the torrent's main video.
+pub fn choose(metainfo: Metainfo, file: Option<u32>) -> daemon.playback.Playable fails { core.Error } {
+    let listing = metainfo.listing()
+    let name = core.text.sanitize(metainfo.name)
+    match file {
+        .Some(index) => {
+            let count = listing.len()
+            daemon.playback.around(listing, index) ?? fail core.Error.new(.Usage, "$name has ${if count == 1 { "1 file" } else { "$count files" }}, so it has no file $index")
+        }
+        .None => daemon.playback.pick(listing, core.Plays.browser()) ?? fail core.Error.new(.NoSelection, "$name has no video file")
+            .hinted("run torrential files ${daemon.admission.short(metainfo.info_hash.id())} to list its files"),
+    }
+}

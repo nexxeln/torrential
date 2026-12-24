@@ -1,0 +1,160 @@
+namespace daemon
+
+/// Writes to the shelf of the database at `path` without a break until `done`.
+fn keeps_writing(path: str, done: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let opened: Option<Shelf> = try Shelf.open(Db { path: path.clone() })
+    match move opened {
+        .Some(shelf) => {
+            let at: f64 = 100.0
+            while !done.load(.Acquire) {
+                at += 1.0
+                went(try { shelf.watch(core.Watched { video: core.VideoRef.parse("tt0063350")?, position: at, duration: .None, release: .None, at: 1 })? })
+            }
+            shelf.close()
+        }
+        .None => expect(false),
+    }
+}
+
+test "the database opens while another connection writes to it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("locked")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let _ = Db.connect(path)?
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let failed: Vec<str> = []
+        scope {
+            let writing = fork { keeps_writing(path, done) }
+            // 300 times, or as many as a slow disk manages in 10 seconds.
+            let until = std.sys.Clock.now() + 10 * SECOND
+            for _i in 0..300 {
+                if std.sys.Clock.now() > until { break }
+                match (try { Db.connect(path)?.open()?.close() }) { .Ok(_) => {}, .Err(e) => failed.push(e.line()) }
+            }
+            done.store(true, .Release)
+            writing.join_ok()
+        }
+        alike(failed, [])
+    }
+}
+
+/// Opens a store and a shelf of `db`, writes to both `times` times under an ID of its own, and closes them. Answers what failed.
+fn opens_and_writes(db: Db, digits: str, times: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let failed: Vec<str> = []
+    let done: Result<(), core.Error> = try {
+        let id = core.TorrentId.of_hex(digits.repeat(20)) ?? fail core.Error.internal("no ID")
+        let store = Store.open(db)?
+        defer store.close()
+        let shelf = Shelf.open(db)?
+        defer shelf.close()
+        for i in 0..times {
+            if (try store.cache_metainfo(id, [i.to_u8()], i.to_i64())) is .Err(e) { failed.push(e.line()) }
+            if (try shelf.watch(core.Watched { video: core.VideoRef.parse("tt0063350")?, position: i.to_f64(), duration: .None, release: .None, at: 1 })) is .Err(e) { failed.push(e.line()) }
+            if (try shelf.forget(core.VideoRef.parse("tt0063351")?)) is .Err(e) { failed.push(e.line()) }
+            if (try store.metainfo(id)) is .Err(e) { failed.push(e.line()) }
+        }
+    }
+    if done is .Err(e) { failed.push(e.line()) }
+    failed
+}
+
+test "connections that open and write at the same moment wait for each other" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("locked")?
+        defer dir.close()?
+        let until = std.sys.Clock.now() + 10 * SECOND
+        let failed: Vec<str> = []
+        for round in 0..40u64 {
+            if std.sys.Clock.now() > until { break }
+            let db = Db.connect("${dir.path()}/state$round.db")?
+            scope {
+                let a = fork { opens_and_writes(db, "aa", 10) }
+                let b = fork { opens_and_writes(db, "bb", 10) }
+                let c = fork { opens_and_writes(db, "cc", 10) }
+                for line in a.join_ok() { failed.push(line.clone()) }
+                for line in b.join_ok() { failed.push(line.clone()) }
+                for line in c.join_ok() { failed.push(line.clone()) }
+            }
+        }
+        alike(failed, [])
+    }
+}
+
+/// One part of an engine: writes downloads and watch positions without a break until `done`, and reads them. Answers what failed.
+fn part_writes(lent: std.sync.Channel<Connections>, digits: str, done: std.sync.Atomic<bool>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let conns = match move lent.try_recv() { .Ok(c) => move c, .Err(_) => return ["the part has no database"] }
+    defer conns.close()
+    let store = Store.on(conns.open(), conns.db)
+    defer store.close()
+    let shelf = Shelf.on(conns.open(), conns.db)
+    defer shelf.close()
+    let failed: Vec<str> = []
+    let ran: Result<(), core.Error> = try {
+        let id = core.TorrentId.of_hex(digits.repeat(20)) ?? fail core.Error.internal("no ID")
+        let video = core.VideoRef.parse("tt0063350")?
+        while !done.load(.Acquire) {
+            if (try store.cache_metainfo(id, [1, 2, 3], 1)) is .Err(e) { failed.push(e.line()) }
+            if (try shelf.watch(core.Watched { video: video.clone(), position: 1.0, duration: .None, release: .None, at: 1 })) is .Err(e) { failed.push(e.line()) }
+            if (try shelf.recent(5)) is .Err(e) { failed.push(e.line()) }
+        }
+    }
+    if ran is .Err(e) { failed.push(e.line()) }
+    failed
+}
+
+/// How long the write-ahead log of the database at `path` is.
+fn log_len(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$path-wal"))?.len } catch { _ => 0 } }
+
+test "every part of the engine writes without a break, and the write-ahead log stays short" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("log")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let conns = Connections.new(Db.connect(path)?)?
+        defer conns.close()
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let lent: std.sync.Channel<Connections> = std.sync.Channel.new(3)
+        defer lent.close_drain({ move c => c.close() })
+        for _ in 0..3u64 { match move hand(lent, conns.share()) { .Some(c) => c.close(), .None => {} } }
+        let most: u64 = 0
+        let failed: Vec<str> = []
+        scope {
+            let a = fork { part_writes(lent, "aa", done) }
+            let b = fork { part_writes(lent, "bb", done) }
+            let c = fork { part_writes(lent, "cc", done) }
+            for _ in 0..80u64 {
+                std.sys.Clock.sleep(std.time.millis(100))
+                most = std.num.max<u64>(most, log_len(path))
+            }
+            done.store(true, .Release)
+            for part in [a.join_ok(), b.join_ok(), c.join_ok()] { for line in part { failed.push(line.clone()) } }
+        }
+        alike(failed, [])
+        // SQLite's own log stays near 4 MB, 1,000 pages.
+        expect(most > 0 && most < 8 * 1024 * 1024)
+    }
+}
+
+fn leaves_a_log(db: Db, id: core.TorrentId) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let store = Store.open(db)?
+    defer store.close()
+    store.cache_metainfo(id, [1, 2, 3], 1)?
+}
+
+test "a new engine empties the log the last one left" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        let dir = std.r#test.TempDir.with_prefix("log")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let id = core.TorrentId.of_hex("aa".repeat(20)) ?? fail std.NotFound {}
+        leaves_a_log(Db.connect(path)?, id)?
+        expect(log_len(path) > 0)
+        let (db, _) = open_state(path)?
+        expect(log_len(path) == 0)
+        let again = Store.open(db)?
+        defer again.close()
+        let kept: Vec<u8> = [1, 2, 3]
+        expect(again.metainfo(id)? == Option.Some(kept))
+    }
+}

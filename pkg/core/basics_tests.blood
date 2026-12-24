@@ -1,0 +1,175 @@
+namespace core
+
+const HOSTILE: str = "Ubuntu\u{1b}[31m 24.04\u{1b}]52;c;cm0gLXJm\u{7}\t ISO\u{202e}gpj.exe\u{0}"
+
+test "text strips escapes, controls and bidi overrides" {
+    assert core.text.sanitize(HOSTILE) == "Ubuntu 24.04 ISOgpj.exe"
+}
+
+test "text folds whitespace and keeps unicode letters" {
+    assert core.text.sanitize("  Сериал\n\n2024   1080p  ") == "Сериал 2024 1080p"
+}
+
+test "text trims every kind of whitespace, as Rust does" {
+    for space in ["", " ", "\t\n\u{b}\u{c}\r", "\u{85}\u{a0}\u{1680}", "\u{2003}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"] {
+        assert core.text.trim("${space}a\u{a0}é$space") == "a\u{a0}é"
+        assert core.text.trim_end("${space}é$space") == "${space}é"
+        assert core.text.trim(space) == ""
+    }
+    // Neither of these is whitespace.
+    assert core.text.trim("\u{200b}a\u{feff}") == "\u{200b}a\u{feff}"
+}
+
+test "text truncates with an ellipsis" {
+    assert core.text.truncate("archlinux-2026.10.01", 9) == "archlinu…"
+    assert core.text.truncate("short", 9) == "short"
+    assert core.text.truncate("short", 1) == "…"
+    assert core.text.truncate("short", 0) == ""
+}
+
+test "text quotes what a person typed as Rust does" {
+    assert core.text.quoted("a\"b\\c\n\t\u{1b}é\u{202e}") == "\"a\\\"b\\\\c\\n\\t\\u{1b}é\\u{202e}\""
+    assert core.text.quoted("\u{7f}\u{80}\u{85}\u{a0}¡\u{ad}®") == "\"\\u{7f}\\u{80}\\u{85}\\u{a0}¡\\u{ad}®\""
+}
+
+test "text lowers a sigma at the end of a word as Rust does" {
+    assert core.text.lower("Ο ΠΟΛΕΜΟΣ ΤΩΝ ΑΣΤΡΩΝ") == "ο πολεμος των αστρων"
+    assert core.text.lower("ΟΔΟΣ. Σ ΣΑΣ'ΑΣ Α\u{301}Σ\u{301}") == "οδος. σ σασ'ας α\u{301}ς\u{301}"
+    assert core.text.lower("İSTANBUL ŻÓŁĆ") == "i\u{307}stanbul żółć"
+    assert core.text.lower_each("ΟΔΟΣ") == "οδοσ"
+}
+
+test "units write sizes as the shared vectors say" {
+    let cases: Vec<(u64, str)> = [
+        (0, "0 B"), (512, "512 B"), (1023, "1.0 KiB"), (1024, "1.0 KiB"), (1536, "1.5 KiB"), (10240, "10.0 KiB"),
+        (1048576, "1.0 MiB"), (104857600, "100 MiB"), (1072693248, "1.0 GiB"), (1610612736, "1.5 GiB"), (5497558138880, "5.0 TiB"),
+        (912, "912 B"), (1640497152, "1.5 GiB"), (596399542, "569 MiB"),
+    ]
+    for c in cases { assert core.units.size(c.0) == c.1 }
+    assert core.units.rate(40265318) == "38.4 MiB/s"
+}
+
+test "units write ages as the shared vectors say" {
+    let cases: Vec<(u64, str)> = [
+        (0, "now"), (30, "now"), (59, "now"), (60, "1m"), (119, "1m"), (3599, "59m"), (3600, "1h"), (7199, "1h"), (86399, "23h"), (86400, "1d"), (172800, "2d"),
+        (5097600, "59d"), (5184000, "60d"), (31449600, "364d"), (31536000, "1y"), (63072000, "2y"), (94608000, "3y"),
+    ]
+    for c in cases { assert core.units.age(c.0) == c.1 }
+    assert core.units.ago(59) == "just now"
+    assert core.units.ago(300) == "5m ago"
+}
+
+test "units parse IEC and SI sizes" {
+    assert core.units.parse_size("8GiB") == Option.Some(8589934592)
+    assert core.units.parse_size("1.5 GB") == Option.Some(1500000000)
+    assert core.units.parse_size("700mb") == Option.Some(700000000)
+    assert core.units.parse_size("4096") == Option.Some(4096)
+    assert core.units.parse_size("12 parsecs") == Option.None
+    assert core.units.parse_size("1.2.3") == Option.None
+    assert core.units.parse_size("") == Option.None
+    // The largest size below 2^64 that a float holds is itself, and 2^64 is the most there is.
+    assert core.units.parse_size("18446744073709549568") == Option.Some(18446744073709549568)
+    assert core.units.parse_size("18446744073709551616") == Option.Some(18446744073709551615)
+    assert core.units.parse_size("18446744073709555712") == Option.None
+}
+
+test "units limits read as typed and round trip" {
+    let cases: Vec<(u64, str, str)> = [
+        (8000000000, "8 GB", "8GB"), (53687091200, "50 GiB", "50GiB"), (1500000000, "1500 MB", "1500MB"), (1234567, "1.2 MiB", "1234567"),
+    ]
+    for c in cases {
+        assert core.units.limit(c.0) == c.1
+        assert core.units.size_text(c.0) == c.2
+        assert core.units.parse_size(c.2) == Option.Some(c.0)
+    }
+}
+
+test "units parse durations" {
+    let cases: Vec<(str, Option<u64>)> = [
+        ("100s", .Some(100000)), ("90", .Some(90000)), ("110m", .Some(6600000)), ("1h 30m 15s", .Some(5415000)),
+        ("250ms", .Some(250)), ("5x", .None), ("5h3", .None), ("", .None), ("m", .None), ("1s250ms", .None),
+        // Longer than milliseconds can count, which is still a time and not a mistake.
+        ("20000000000000000", .Some(18446744073709551615)), ("400000000000000000m", .None), ("300000000000000000m", .Some(18446744073709551615)),
+    ]
+    for c in cases { assert core.units.parse_duration(c.0) == c.1 }
+}
+
+test "units format durations compactly" {
+    assert core.units.duration(48) == "48s"
+    assert core.units.duration(965) == "16m"
+    assert core.units.duration(7860) == "2h11m"
+    assert core.units.duration(7500) == "2h05m"
+    assert core.units.duration(273600) == "3d4h"
+    assert core.units.clock(4) == "0:04"
+    assert core.units.clock(1780) == "29:40"
+    assert core.units.clock(5772) == "1:36:12"
+    assert core.units.clock(245) == "4:05"
+}
+
+test "units write clocks as the shared vectors say" {
+    let cases: Vec<(u64, str)> = [
+        (0, "0:00"), (7, "0:07"), (247, "4:07"), (3599, "59:59"), (3600, "1:00:00"), (3847, "1:04:07"), (36000, "10:00:00"),
+    ]
+    for c in cases { assert core.units.clock(c.0) == c.1 }
+}
+
+test "units write a time in UTC" {
+    assert core.units.timestamp(0) == "1970-01-01T00:00:00Z"
+    assert core.units.timestamp(1791976323) == "2026-10-14T11:12:03Z"
+    assert core.units.timestamp(1794735000) == "2026-11-15T09:30:00Z"
+    assert core.units.timestamp(-1) == "1969-12-31T23:59:59Z"
+    assert core.units.timestamp(951782400) == "2000-02-29T00:00:00Z"
+}
+
+test "units counts agree with their number" {
+    assert core.units.count(0, "file") == "0 files"
+    assert core.units.count(1, "file") == "1 file"
+    assert core.units.count(2, "damaged piece") == "2 damaged pieces"
+}
+
+test "letters newer than 0.8.1 end a word" {
+    assert core.name.words("Harbor\u{a7dd}Lights \u{1dfff}1968") == ["Harbor", "Lights", "1968"]
+    assert core.normalized("Harbor\u{a7dd}Lights") == "harbor lights"
+}
+
+test "a name splits into words, tags and years" {
+    let name = "Amélie.2001.1080p_x264-[Grp]"
+    assert core.name.words(name) == ["Amélie", "2001", "1080p", "x264", "Grp"]
+    assert core.name.tags(name) == ["am", "lie", "2001", "1080p", "x264", "grp"]
+    let years: Vec<(str, Option<u16>)> = [
+        ("1899", .None), ("1900", .Some(1900)), ("2099", .Some(2099)), ("2100", .None), ("968", .None), ("+968", .None), ("19680", .None),
+    ]
+    for y in years { assert core.name.year(y.0) == y.1 }
+}
+
+test "a cut reads from recorded names" {
+    let cases: Vec<(str, Cut)> = [
+        ("Watchmen.extended .DVDRip.XviD", .Extended),
+        ("Watchmen.DC.DVDRip.XviD-HNR", .DirectorsCut),
+        ("Blade Runner : Director Cut", .DirectorsCut),
+        ("Blade Runner Director's Cut CD1.srt", .DirectorsCut),
+        ("Blade Runner Directors Cut (SPA).srt", .DirectorsCut),
+        ("Terminator 2: Judgment Day - Special Edition", .SpecialEdition),
+        ("Dune.1984.Extended.1080p.BluRay.x264-SADPANDA", .Extended),
+        ("The.Matrix.1999.REMASTERED.1080p.BluRay.x264-GROUP.mkv", .Remastered),
+        ("Night of the Living Dead 1968 4K Remaster", .Remastered),
+        ("Movie.2010.Remastered.Extended.1080p", .Extended),
+        ("Movie.2010.Theatrical.Remastered.1080p", .Theatrical),
+        ("Night Of The Living Dead (1968) Millenium Edition (Osloskop Net)", .Theatrical),
+        ("Watchmen.2009.DVDRip.XviD-JUMANJi", .Theatrical),
+        ("Sintel (2010)", .Theatrical),
+        ("", .Theatrical),
+    ]
+    for c in cases { assert Cut.of(c.0) == c.1 }
+}
+
+test "whitespace of any script is trimmed" {
+    let cases = [("  a b\n", "a b"), ("\u{a0}\u{3000}Ünï \u{2003}", "Ünï"), ("\u{200b}x\u{b}", "\u{200b}x"), (" \t", ""), ("", "")]
+    for c in cases { assert core.text.trim(c.0) == c.1 }
+}
+
+test "the system's errors read as musl says them on Linux" {
+    if std.os.target() is .Linux {
+        assert [system.message(c) for c in [2i32, 5, 8, 13, 24, 40, 101, 110, 113, 134]] == ["No such file or directory", "I/O error", "Exec format error", "Permission denied", "No file descriptors available", "Symbolic link loop", "Network unreachable", "Operation timed out", "Host is unreachable", "No error information"]
+    } else { assert system.message(2) == "No such file or directory" }
+}

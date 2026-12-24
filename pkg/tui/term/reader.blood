@@ -1,0 +1,280 @@
+/// What a person pressed, from the bytes a terminal sends, read as crossterm 0.29 reads them.
+namespace tui.term
+
+/// What the bytes gathered so far are.
+@derive(Copy, Eq, Show)
+enum Parsed {
+    /// The start of something. More bytes decide.
+    Partial,
+    /// Nothing known. They are dropped.
+    Unknown,
+    Key(tui.Key),
+    /// The mouse, a paste, or an answer the UI never asked for.
+    Unused,
+}
+
+/// Bytes of a key that has not come whole.
+pub struct Reader { held: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+pub fn Reader.is_empty(r: Reader) -> bool { r.held.is_empty() }
+
+/// The keys in `bytes`, after what came before. `more` says that the terminal has more to give now,
+/// so that an escape at the end starts a sequence and is not the Esc key.
+pub fn Reader.keys(mut r: Reader, bytes: [u8], more: bool) -> Vec<tui.Key> {
+    let out: Vec<tui.Key> = []
+    for i in 0..bytes.len {
+        r.held.push_byte(bytes[i])
+        match parse(r.held.view_of(), more || i + 1 < bytes.len) {
+            .Partial => continue,
+            .Key(key) => out.push(key),
+            .Unknown | .Unused => {}
+        }
+        r.held.clear()
+    }
+    out
+}
+
+fn plain(code: tui.KeyCode) -> Parsed { .Key(tui.Key { code }) }
+
+fn char(c: u8, ctrl: bool) -> Parsed { .Key(tui.Key { code: .Char(std.text.Char(c.to_u32())), ctrl }) }
+
+fn parse(b: [u8], more: bool) -> Parsed {
+    match b[0] {
+        0x1B => {
+            if b.len == 1 { return if more { .Partial } else { plain(.Esc) } }
+            match b[1] {
+                'O' => if b.len == 2 { .Partial } else { ss3(b[2]) },
+                '[' => csi(b),
+                0x1B => plain(.Esc),
+                _ => match parse(b[1..b.len], more) {
+                    .Key(key) => .Key(tui.Key { alt: true, ..key }),
+                    other => other,
+                },
+            }
+        }
+        '\r' => plain(.Enter),
+        '\t' => plain(.Tab),
+        0x7F => plain(.Backspace),
+        0 => char(' ', true),
+        c if c <= 0x1A => char(c - 1 + 'a', true),
+        c if c >= 0x1C && c <= 0x1F => char(c - 0x1C + '4', true),
+        _ => scalar(b),
+    }
+}
+
+fn ss3(c: u8) -> Parsed {
+    match c {
+        'D' => plain(.Left),
+        'C' => plain(.Right),
+        'A' => plain(.Up),
+        'B' => plain(.Down),
+        'H' => plain(.Home),
+        'F' => plain(.End),
+        c if c >= 'P' && c <= 'S' => plain(.F(1 + c - 'P')),
+        _ => .Unknown,
+    }
+}
+
+/// One character, or the start of one.
+fn scalar(b: [u8]) -> Parsed {
+    if text_of(b) is .Some(text) { return .Key(tui.Key { code: .Char(std.text.Char(std.text.scalar_at(text, 0))) }) }
+    let need: u64 = match b[0] {
+        c if c < 0xC0 || c > 0xF7 => return .Unknown,
+        c if c < 0xE0 => 2,
+        c if c < 0xF0 => 3,
+        _ => 4,
+    }
+    for i in 1..b.len { if b[i] & 0xC0 != 0x80 { return .Unknown } }
+    if b.len < need { .Partial } else { .Unknown }
+}
+
+fn text_of(b: [u8]) -> Option<str> { try std.text.from_utf8_slice(b) }
+
+/// A sequence that starts with `ESC [`.
+fn csi(b: [u8]) -> Parsed {
+    if b.len == 2 { return .Partial }
+    let last = b[b.len - 1]
+    match b[2] {
+        '[' => {
+            if b.len == 3 { return .Partial }
+            if b[3] >= 'A' && b[3] <= 'E' { plain(.F(1 + b[3] - 'A')) } else { .Unknown }
+        }
+        'D' => plain(.Left),
+        'C' => plain(.Right),
+        'A' => plain(.Up),
+        'B' => plain(.Down),
+        'H' => plain(.Home),
+        'F' => plain(.End),
+        'Z' => plain(.BackTab),
+        'P' => plain(.F(1)),
+        'Q' => plain(.F(2)),
+        'S' => plain(.F(4)),
+        // The window gained or lost the focus.
+        'I' | 'O' => .Unused,
+        'M' => if b.len < 6 { .Partial } else if b[3] < 32 || !is_button(b[3] - 32) { .Unknown } else { .Unused },
+        '<' => if last == 'm' || last == 'M' { mouse(b[3..b.len - 1], 0) } else { .Partial },
+        '?' => if last == 'c' || last == 'u' && b.len >= 5 { .Unused } else { .Partial },
+        c if c >= '0' && c <= '9' => {
+            if b.len == 3 || last < 64 || last > 126 { return .Partial }
+            if b.len >= 6 && is(b[2..6], "200~") { return if b.len >= 12 && is(b[b.len - 6..b.len], "\x1b[201~") { .Unused } else { .Partial } }
+            match last {
+                'M' => mouse(b[2..b.len - 1], 32),
+                '~' => numbered(b),
+                'u' => coded(b),
+                'R' => cursor_report(b),
+                _ => modified(b),
+            }
+        }
+        _ => .Unknown,
+    }
+}
+
+fn is(b: [u8], text: str) -> bool { text_of(b) == Option.Some(text.clone()) }
+
+fn next(mut parts: Vec<str>) -> Option<str> { try parts.remove(0) }
+
+/// A whole number of at most `max` from the front of `parts`, which it is taken from.
+fn number(mut parts: Vec<str>, max: u64) -> Option<u64> {
+    if next(mut parts) is .Some(text) { if core.text.parse_u64(text) is .Some(n) { if n <= max { return .Some(n) } } }
+    .None
+}
+
+struct Held { shift: bool = false, alt: bool = false, ctrl: bool = false, released: bool = false }
+
+/// The modifiers a number stands for.
+fn Held.of(mask: u64) -> Held {
+    let bits = mask.saturating_sub(1)
+    Held { shift: bits & 1 != 0, alt: bits & 2 != 0, ctrl: bits & 4 != 0 }
+}
+
+/// The modifiers in `mask:kind`, from the front of `parts`, which it is taken from.
+fn held(mut parts: Vec<str>) -> Option<Held> {
+    let fields: Vec<str> = match next(mut parts) { .Some(text) => core.text.split(text, ":"), .None => return .None }
+    let mask = number(mut fields, 255)
+    if mask is .Some(mask) { return .Some(Held { released: number(mut fields, 255) == Option.Some(3), ..Held.of(mask) }) }
+    .None
+}
+
+fn Held.key(h: Held, code: tui.KeyCode) -> Parsed { .Key(tui.Key { code, ctrl: h.ctrl, alt: h.alt, released: h.released }) }
+
+/// What lies between `ESC [` and the last byte, in parts.
+fn parts_of(b: [u8]) -> Option<Vec<str>> { match text_of(b[2..b.len - 1]) { .Some(text) => .Some(core.text.split(text, ";")), .None => .None } }
+
+/// `ESC [ 1 ; mask A`: a key that ends in a letter, with modifiers.
+fn modified(b: [u8]) -> Parsed {
+    let parts: Vec<str> = match parts_of(b) { .Some(parts) => parts, .None => return .Unknown }
+    let _ = next(mut parts)
+    let h: Held = match held(mut parts) {
+        .Some(h) => h,
+        .None => {
+            let digit = b[b.len - 2]
+            if digit < '0' || digit > '9' { return .Unknown }
+            Held.of((digit - '0').to_u64())
+        }
+    }
+    match b[b.len - 1] {
+        'A' => h.key(.Up),
+        'B' => h.key(.Down),
+        'C' => h.key(.Right),
+        'D' => h.key(.Left),
+        'F' => h.key(.End),
+        'H' => h.key(.Home),
+        c if c >= 'P' && c <= 'S' => h.key(.F(1 + c - 'P')),
+        _ => .Unknown,
+    }
+}
+
+/// `ESC [ number ; mask ~`.
+fn numbered(b: [u8]) -> Parsed {
+    let parts: Vec<str> = match parts_of(b) { .Some(parts) => parts, .None => return .Unknown }
+    let first: u8 = match number(mut parts, 255) { .Some(n) => n.to_u8(), .None => return .Unknown }
+    let h = held(mut parts) ?? Held {}
+    match first {
+        1 | 7 => h.key(.Home),
+        2 => h.key(.Other),
+        3 => h.key(.Delete),
+        4 | 8 => h.key(.End),
+        5 => h.key(.PageUp),
+        6 => h.key(.PageDown),
+        n if n >= 11 && n <= 15 => h.key(.F(n - 10)),
+        n if n >= 17 && n <= 21 => h.key(.F(n - 11)),
+        n if n >= 23 && n <= 26 => h.key(.F(n - 12)),
+        28 | 29 => h.key(.F(first - 15)),
+        n if n >= 31 && n <= 34 => h.key(.F(n - 17)),
+        _ => .Unknown,
+    }
+}
+
+/// `ESC [ code:shifted ; mask:kind u`: a key by its character, as kitty and its like send it.
+fn coded(b: [u8]) -> Parsed {
+    let parts: Vec<str> = match parts_of(b) { .Some(parts) => parts, .None => return .Unknown }
+    let codes = core.text.split(next(mut parts) ?? "", ":")
+    let code: u64 = match number(mut codes, 0xFFFF_FFFF) { .Some(n) => n, .None => return .Unknown }
+    let h = held(mut parts) ?? Held {}
+    let key: tui.KeyCode = if functional(code) is .Some(key) { key } else {
+        match code {
+            0x1B => .Esc,
+            '\r' => .Enter,
+            '\t' => if h.shift { .BackTab } else { .Tab },
+            0x7F => .Backspace,
+            _ => if is_scalar(code) { .Char(std.text.Char(code.to_u32())) } else { return .Unknown },
+        }
+    }
+    match code {
+        57441 | 57447 => h.shift = true,
+        57442 | 57448 => h.ctrl = true,
+        57443 | 57449 => h.alt = true,
+        _ => {}
+    }
+    if h.shift { if number(mut codes, 0xFFFF_FFFF) is .Some(c) { if is_scalar(c) { key = .Char(std.text.Char(c.to_u32())) } } }
+    h.key(key)
+}
+
+fn is_scalar(n: u64) -> bool { n < 0xD800 || n >= 0xE000 && n <= 0x10FFFF }
+
+/// The keys kitty gives numbers of its own: the keypad, the media keys, and the modifiers by themselves.
+fn functional(code: u64) -> Option<tui.KeyCode> {
+    match code {
+        n if n >= 57399 && n <= 57408 => .Some(.Char(std.text.Char((n - 57399 + 48).to_u32()))),
+        57409 => .Some(.Char(std.text.Char('.'))),
+        57410 => .Some(.Char(std.text.Char('/'))),
+        57411 => .Some(.Char(std.text.Char('*'))),
+        57412 => .Some(.Char(std.text.Char('-'))),
+        57413 => .Some(.Char(std.text.Char('+'))),
+        57414 => .Some(.Enter),
+        57415 => .Some(.Char(std.text.Char('='))),
+        57416 => .Some(.Char(std.text.Char(','))),
+        57417 => .Some(.Left),
+        57418 => .Some(.Right),
+        57419 => .Some(.Up),
+        57420 => .Some(.Down),
+        57421 => .Some(.PageUp),
+        57422 => .Some(.PageDown),
+        57423 => .Some(.Home),
+        57424 => .Some(.End),
+        57426 => .Some(.Delete),
+        n if n >= 57376 && n <= 57398 => .Some(.F((n - 57376 + 13).to_u8())),
+        n if n >= 57358 && n <= 57363 || n >= 57425 && n <= 57454 => .Some(.Other),
+        _ => .None,
+    }
+}
+
+/// `ESC [ row ; column R`: where the caret is, which only a program that asked is told.
+fn cursor_report(b: [u8]) -> Parsed {
+    let parts: Vec<str> = match parts_of(b) { .Some(parts) => parts, .None => return .Unknown }
+    if number(mut parts, 65535).is_some() && number(mut parts, 65535).is_some() { .Unused } else { .Unknown }
+}
+
+/// `button ; column ; row`, where the button's number is `above` more than it says.
+fn mouse(b: [u8], above: u64) -> Parsed {
+    let parts: Vec<str> = match text_of(b) { .Some(text) => core.text.split(text, ";"), .None => return .Unknown }
+    let button: u64 = match number(mut parts, 255) { .Some(n) => n, .None => return .Unknown }
+    if button < above || !is_button((button - above).to_u8()) { return .Unknown }
+    if number(mut parts, 65535).is_some() && number(mut parts, 65535).is_some() { .Unused } else { .Unknown }
+}
+
+/// Whether crossterm knows the button in `cb`, held with the modifiers there too.
+fn is_button(cb: u8) -> bool {
+    let button = cb & 3 | (cb & 0xC0) >> 4
+    if cb & 0x20 != 0 { button <= 5 } else { button <= 7 }
+}

@@ -1,0 +1,148 @@
+/// Starting the engine. Codex kills a tool call's process group when the call returns, so the engine starts from a
+/// launcher in a new session.
+namespace cli.client
+
+const START_WITHIN: u64 = 10 * SECOND
+const MAX_LOG: u64 = 10 * 1024 * 1024
+
+@derive(Eq, Show)
+pub enum Blocked {
+    Network { signal: str },
+    /// Connections to the engine's port on 127.0.0.1.
+    Loopback { port: u16 },
+}
+
+/// What says that a sandbox keeps this process off the network, if anything does. `sent` is what sending a datagram
+/// answered.
+pub fn sandbox_signal(env: daemon.Env, sent: () -> Option<std.sys.IoError>) -> Option<str> {
+    if env.get("CODEX_SANDBOX_NETWORK_DISABLED") == Option.Some("1") { return .Some("CODEX_SANDBOX_NETWORK_DISABLED=1") }
+    match sent() {
+        .Some(e) => if e.kind is .Denied { .Some("sending a UDP datagram failed: ${daemon.files.why(e)}") } else { .None },
+        .None => .None,
+    }
+}
+
+/// Sends a datagram to TEST-NET-1, which routes nowhere, so only a sandbox or a host firewall denies the send itself.
+pub fn send_udp() -> Option<std.sys.IoError> needs { std.sys.Net } {
+    let sent: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(0))?
+        let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), 9), [0])?
+    }
+    match sent { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+pub fn sandbox_error(blocked: Blocked, env: daemon.Env) -> core.Error {
+    let agent = env.sandbox_harness()
+    let (message, signal) = match blocked {
+        .Network { signal } => ("this sandbox blocks network access, so torrential cannot reach peers", signal.clone()),
+        .Loopback { port } => ("this sandbox blocks the connection to the engine at 127.0.0.1:$port", "connect: operation not permitted"),
+    }
+    let hint = match agent {
+        .Some(.ClaudeCode) => "add \"torrential *\" to sandbox.excludedCommands in ~/.claude/settings.json, or approve running torrential outside the sandbox",
+        .Some(.Codex) => "in interactive Codex, rerun with sandbox_permissions \"require_escalated\" and prefix_rule [\"torrential\"]; unattended Codex (codex exec) has approvals off, so torrential cannot work there",
+        _ => "run torrential outside the sandbox, or allow it network access",
+    }
+    let harness: Option<str> = match agent {
+        .Some(a) => .Some(match a { .ClaudeCode => "claude-code", .Codex => "codex", .Gemini => "gemini", .Cursor => "cursor", .Other => "agent" }),
+        .None => .None,
+    }
+    core.Error.new(.SandboxNetworkBlocked, message).detailed(core.Details { sandbox: .Some(core.Sandbox { signal, harness }) }).hinted(hint)
+}
+
+fn unavailable(why: str, paths: daemon.Paths) -> core.Error { core.Error.new(.DaemonUnavailable, why).hinted("see ${paths.log()}") }
+
+/// Starts the engine and waits until it answers.
+pub fn start_engine(paths: daemon.Paths, env: daemon.Env) -> Conn needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
+    if sandbox_signal(env, { => send_udp() }) is .Some(signal) { fail sandbox_error(.Network { signal }, env) }
+    try { paths.make_state()? } catch { e => fail core.Error.new(.StateCorrupt, "cannot create ${paths.state}: ${daemon.files.why(e)}") }
+    let _ = try std.sys.Fs.remove(paths.startup_error())
+    let exe = try { env.binary()? } catch { e => fail unavailable(e.message, paths) }
+    let ran: std.sys.Output = try { launcher(exe)? } catch { e => fail unavailable("cannot start the engine: ${daemon.files.why(e)}", paths) }
+    let said = core.text.trim(ran.stdout)
+    let pid = match core.text.parse_u32(said) {
+        .Some(pid) => if (ran.status is .Code { code: 0 }) { pid } else { fail unavailable("the engine launcher failed: $said", paths) },
+        .None => fail unavailable("the engine launcher failed: $said", paths),
+    }
+    let started = poll(START_WITHIN, { => started_or_failed(paths, env, pid)? })?
+    if started is .Some(conn) { return conn }
+    // The engine this started gave way to one that holds the state folder and does not answer.
+    if holder(paths.lock()) is .Some(other) {
+        if other != pid {
+            fail core.Error.new(.DaemonUnavailable, "another engine (pid $other) holds ${paths.state} and does not answer")
+                .hinted("stop it, then run the command again")
+                .then("torrential engine stop")
+        }
+    }
+    fail unavailable("the engine did not start within ${START_WITHIN / SECOND}s", paths)
+}
+
+/// The engine once it answers. An engine that exited fails with why, which it leaves in its state folder.
+fn started_or_failed(paths: daemon.Paths, env: daemon.Env, pid: u32) -> Option<Conn> needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
+    if existing(paths, env)? is .Some(conn) { return .Some(conn) }
+    if daemon.process.alive(pid) { return .None }
+    match (try paths.recorded_startup_error()) {
+        .Ok(.Some(error)) => fail error,
+        .Ok(.None) => .None,
+        .Err(_) => fail unavailable("the engine failed to start", paths),
+    }
+}
+
+/// Whether Blood starts a program in a session of its own. On Windows that would give it no console, and the engine hears that
+/// it should stop through one. There a program none of whose streams is this one's gets a console of its own with no window,
+/// so neither the terminal closing nor its Ctrl-C stops it.
+fn on_its_own() -> bool { !(std.os.target() is .Windows) }
+
+/// Runs `torrential daemon launch` of `exe` in a session of its own, and answers what it said and how it ended.
+fn launcher(exe: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = ["daemon", "launch"]
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true, detached: on_its_own() }
+    std.sys.spawn_io(cmd, options)?.close()?
+}
+
+/// `torrential daemon launch`: starts the engine in a session of its own, and prints its process ID.
+pub fn launch_stage(env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } {
+    if !(std.os.target() is .Windows) { close_inherited() }
+    match (try launched(env)) {
+        .Ok(pid) => { cli.output.say("$pid\n"); 0 }
+        .Err(e) => { cli.output.say("${e.message}\n"); daemon.exit.code(.DaemonUnavailable) }
+    }
+}
+
+fn launched(env: daemon.Env) -> u32 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
+    let paths = daemon.Paths.from_process(env)?
+    let log = paths.log()
+    let size: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(log))
+    if size is .Some(s) { if s.len > MAX_LOG { let _ = try std.sys.Fs.rename(log, paths.previous_log()) } }
+    let cmd = std.sys.command(env.binary()?)
+    cmd.args = ["daemon", "run"]
+    let into = std.sys.Stream.File { path: log, append: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: into.clone(), stderr: into, own_group: false, reset_sigpipe: true, detached: on_its_own() }
+    try { daemon.process.let_go(std.sys.spawn_io(cmd, options)?)? } catch { e => fail core.Error.internal(daemon.files.why(e)) }
+}
+
+/// Closes what this process holds open but its three streams, which an agent's pipes are among. The engine would keep
+/// them open for as long as it runs.
+fn close_inherited() needs { std.sys.Fs, std.os.Libc } {
+    let open: Vec<i32> = []
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("/dev/fd")
+    if listed is .Some(entries) {
+        for e in entries { if core.text.parse_u32(e.name) is .Some(n) { if n <= 2147483647 { open.push(n.to_i32()) } } }
+    } else {
+        for n in 3..std.num.min(std.os.nofile_soft_limit(), 65536) { open.push(n.to_i32()) }
+    }
+    for fd in open { if fd > 2 { std.os.close_quiet(std.os.from_raw(fd)) } }
+}
+
+/// The process that holds the engine's lock at `path`, which wrote its ID there, when one does.
+pub fn holder(path: str) -> Option<u32> needs { std.sys.Fs } {
+    let held: Option<bool> = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        try { std.sys.Fs.lock(fd, .SharedNonBlocking)?; false } catch { e => e.kind is .WouldBlock }
+    }
+    if held != Option.Some(true) { return .None }
+    core.text.parse_u32(core.text.trim(daemon.files.text(daemon.pid_file(path)) ?? return .None))
+}

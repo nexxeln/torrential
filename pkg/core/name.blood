@@ -1,0 +1,83 @@
+/// How release names split into words and years. The title reader, quality, cut and architecture tags,
+/// language markers and the search's relevance all split names this way.
+namespace core.name
+
+/// A year as a name writes it: four digits from 1900 to 2099.
+pub fn year(token: str) -> Option<u16> {
+    if token.len() != 4 || !core.text.is_digits(token) { return .None }
+    let y = core.text.parse_u64(token) ?? 0
+    if y >= 1900 && y < 2100 { .Some(y.to_u16()) } else { .None }
+}
+
+/// The words of a name: its runs of letters and digits, in any script.
+pub fn words(name: str) -> Vec<str> { [w.to_owned() for w in word_views(name)] }
+
+/// `words` without the copies.
+pub fn word_views(name: str) -> Vec<view str> {
+    let out: Vec<view str> = Vec.with_capacity(16)
+    let from: u64 = 0
+    let at: u64 = 0
+    let b: [u8] = name
+    while at < b.len {
+        if core.text.is_plain(b[at]) {
+            at += 1
+            continue
+        }
+        let end = at + std.text.scalar_len(b[at])
+        if !core.text.is_alphanumeric(std.text.scalar_at(name, at)) {
+            if at > from {
+                let part: view str = name[from..at]
+                out.push(part)
+            }
+            from = end
+        }
+        at = end
+    }
+    if at > from {
+        let part: view str = name[from..at]
+        out.push(part)
+    }
+    out
+}
+
+/// The tags of a name, in lower case: its runs of ASCII letters and digits. Tags are ASCII, so any other
+/// character ends one.
+pub fn tags(name: str) -> Vec<str> {
+    let lower = core.text.ascii_lower(name)
+    [t.to_owned() for t in tag_views(lower)]
+}
+
+/// The tags of a name whose ASCII letters are in lower case already, without a copy of each.
+pub fn tag_views(lower: str) -> Vec<view str> {
+    let out: Vec<view str> = Vec.with_capacity(16)
+    let b: [u8] = lower
+    let from: u64 = 0
+    for i in 0..b.len {
+        if !is_tag(b[i]) {
+            if i > from {
+                let part: view str = lower[from..i]
+                out.push(part)
+            }
+            from = i + 1
+        }
+    }
+    if b.len > from {
+        let part: view str = lower[from..b.len]
+        out.push(part)
+    }
+    out
+}
+
+@inline
+fn is_tag(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' }
+
+/// Whether `run` stands in `tags`, one after the other.
+pub fn says(tags: Vec<str>, run: [str]) -> bool {
+    if run.len > tags.len() { return false }
+    for i in 0..=tags.len() - run.len {
+        let all = true
+        for j in 0..run.len { if tags[i + j] != run[j] { all = false } }
+        if all { return true }
+    }
+    false
+}

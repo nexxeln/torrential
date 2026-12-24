@@ -1,0 +1,230 @@
+/// Opening a connection for a request. A connection of another request that comes free meanwhile is taken
+/// instead.
+namespace fetch
+
+/// A connection for a request, and whether it carried another one before.
+priv struct Opened { priv stream: Stream, priv kept: bool }
+
+/// A request that waits for a connection to `key`.
+priv struct Waiter { priv ticket: u64, priv key: str, priv waker: std.sys.Waker }
+
+/// What one opening waits on.
+priv struct Opening {
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent> = []
+    /// The kept connections that will do. None waits for a new one alone.
+    priv key: Option<str>
+    priv ticket: u64 = 0
+    /// Rings when a connection to `key` comes free. Empty without a key.
+    priv waker: Vec<std.sys.Waker> = []
+    /// The one that was taken.
+    priv freed: Vec<Stream> = []
+}
+
+/// What the poller of an opening calls its events. The dials count from 0.
+priv const FREED: u64 = 1 << 62
+priv const SAID: u64 = FREED + 1
+
+/// A connection in its TLS handshake.
+priv struct Line { priv stream: Stream, priv hand: Hand }
+
+/// A connection to `place`, encrypted if that is asked for, or one kept for `key` that comes free first.
+priv fn open_stream(client: Client, place: Place, key: Option<str>, alpn: Vec<str>, until: u64) -> Opened
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { Error } {
+    if place.proxy is .Some(_) { return Opened { stream: open_through(client, place, alpn, until)?, kept: false } }
+    let o = Opening { poll: std.sys.Poll.open() ?? fail unreachable("cannot open a poller"), key: key.clone() }
+    let got: Result<Option<Stream>, Error> = try {
+        enlist(client, mut o)?
+        if o.freed.is_empty() {
+            let found: Vec<std.sys.SocketAddr> = look_up(client, place.host, place.port, until)?
+            take_freed(client, mut o)
+            open_direct(client, place, found, mut o, alpn, until)?
+        } else { .None }
+    }
+    // Once one is taken nothing else is waited for, so there is never a new one too.
+    if end_opening(client, move o) is .Some(stream) {
+        match move got { .Ok(.Some(other)) => other.close(), .Ok(.None) | .Err(_) => () }
+        return Opened { stream, kept: true }
+    }
+    match move got {
+        .Ok(.Some(stream)) => Opened { stream, kept: false }
+        .Ok(.None) => fail unreachable("no connection")
+        .Err(e) => fail e
+    }
+}
+
+/// Asks to be told when a connection to its key comes free, and takes one that already has.
+priv fn enlist(client: Client, mut o: Opening) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let key: str = match o.key { .Some(key) => key.clone(), .None => return }
+    if o.waker.is_empty() {
+        let waker: std.sys.Waker = o.poll.waker(std.sys.Token { raw: FREED }) ?? fail unreachable("cannot open a poller")
+        o.waker.push(waker)
+        o.ticket = client.tickets.fetch_add(1, .Relaxed)
+    }
+    let mine: Vec<Waiter> = [Waiter { ticket: o.ticket, key, waker: o.waker[0].share() }]
+    client.waiting.with { mut waiting => for one in move std.mem.replace<Vec<Waiter>>(mut mine, []) { waiting.push(one) } }
+    release_all(move mine)
+    take_freed(client, mut o)
+}
+
+/// Takes a kept connection, if there is one.
+priv fn take_freed(client: Client, mut o: Opening) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !o.freed.is_empty() { return }
+    if o.key is .Some(key) { if reuse(client, key) is .Some(kept) { o.freed.push(kept) } }
+}
+
+priv fn release_all(move waiters: Vec<Waiter>) {
+    for one in move waiters {
+        let Waiter { waker, .. } = one
+        waker.release()
+    }
+}
+
+priv fn waiter_for(waiting: Vec<Waiter>, key: str) -> Option<u64> { waiting.find_index { w => w.key == key } }
+
+/// Tells the first request that waits for `key` that a connection came free.
+priv fn tell_waiting(client: Client, key: str) {
+    let told: Option<Waiter> = client.waiting.with { mut waiting =>
+        match waiter_for(waiting, key) { .Some(at) => try waiting.remove(at), .None => .None }
+    }
+    match move told {
+        .Some(Waiter { waker, .. }) => {
+            waker.wake()
+            waker.release()
+        }
+        .None => ()
+    }
+}
+
+/// Stops waiting, and answers with the connection that was taken.
+priv fn end_opening(client: Client, move o: Opening) -> Option<Stream> needs { std.sys.Net, std.sys.Poll } {
+    let Opening { poll, key, ticket, waker, freed, .. } = o
+    if key is .Some(key) {
+        let mine: Option<Waiter> = client.waiting.with { mut waiting =>
+            let i: Option<u64> = waiting.find_index { w => w.ticket == ticket }
+            match i { .Some(at) => try waiting.remove(at), .None => .None }
+        }
+        match move mine {
+            .Some(Waiter { waker: own, .. }) => own.release()
+            // It was told of a connection it did not take, so the next in line is.
+            .None => if freed.is_empty() { tell_waiting(client, key) }
+        }
+    }
+    for one in move waker { one.release() }
+    std.sys.Poll.close(mut poll) ?? ()
+    let took: Option<Stream> = try freed.remove(0)
+    for left in move freed { left.close() }
+    took
+}
+
+/// Waits, and answers with what is ready. Nothing is when `until` came, or when a connection came free, which is then taken.
+priv fn listen_in(client: Client, mut o: Opening, until: u64) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !wait_ready(mut o.poll, mut o.events, until)? { return [] }
+    let ready: Vec<u64> = [event.token.raw for event in o.events]
+    if !ready.contains(FREED) { return ready }
+    take_freed(client, mut o)
+    // Another request was quicker.
+    if o.freed.is_empty() { enlist(client, mut o)? }
+    if o.freed.is_empty() { ready } else { [] }
+}
+
+/// A new connection to one of `found`. `None` when a kept one was taken.
+priv fn open_direct(client: Client, place: Place, found: Vec<std.sys.SocketAddr>, mut o: Opening, alpn: Vec<str>, until: u64) -> Option<Stream>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !o.freed.is_empty() { return .None }
+    let race = Race { order: by_turns(found) }
+    let won: Result<Option<std.os.Fd>, Error> = try { race_on(client, mut race, mut o, until)? }
+    let Race { dials, .. } = race
+    close_dials(move dials)
+    match move won {
+        .Err(e) => fail e
+        .Ok(.None) => .None
+        .Ok(.Some(fd)) => if place.secure { settle(client, line_on(client, move fd, place.host, alpn, until)?, mut o, until)? } else { .Some(stream_of(move fd)?) }
+    }
+}
+
+/// Runs a race. `None` when a kept connection came free first, which is then taken.
+priv fn race_on(client: Client, mut race: Race, mut o: Opening, until: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while o.freed.is_empty() {
+        if race_dials(mut race, mut o.poll, mut o.events, until)? is .Some(fd) { return .Some(fd) }
+        take_freed(client, mut o)
+        if o.freed.is_empty() { enlist(client, mut o)? }
+    }
+    .None
+}
+
+/// Starts a handshake on a connected socket.
+priv fn line_on(client: Client, move fd: std.os.Fd, host: str, alpn: Vec<str>, until: u64) -> Line
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let stream: Stream = stream_of(move fd)?
+    let hand: Hand = match move hand_for(host, alpn) {
+        .Ok(hand) => hand
+        .Err(e) => {
+            stream.close()
+            fail e
+        }
+    }
+    let begun: Result<bool, Error> = try { shake(client, mut stream, mut hand, until)? }
+    let line = Line { stream, hand }
+    match move begun {
+        .Ok(_) => line
+        .Err(e) => {
+            close_line(move line)
+            fail e
+        }
+    }
+}
+
+priv fn close_line(move line: Line) needs { std.sys.Net, std.sys.Poll } {
+    let Line { stream, hand } = line
+    end_hand(move hand)
+    stream.close()
+}
+
+/// Goes through the handshake of `line` until its connection is ready. `None` when a kept one was taken.
+priv fn settle(client: Client, move line: Line, mut o: Opening, until: u64) -> Option<Stream>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let up: Result<bool, Error> = try {
+        try { std.sys.Poll.register_fd(mut o.poll, line.stream.fd.borrow(), std.sys.Token { raw: SAID }, std.sys.Interest.of(.Readable))? } catch { e => fail socket_failed(e) }
+        let up: bool = false
+        while !up {
+            let ready: Vec<u64> = listen_in(client, mut o, until)?
+            if !o.freed.is_empty() { break }
+            if ready.is_empty() { fail Error.Timeout }
+            if !ready.contains(SAID) { continue }
+            hear(mut line.stream, until)?
+            up = shake(client, mut line.stream, mut line.hand, until)?
+        }
+        up
+    }
+    match move up {
+        .Ok(true) => {
+            let Line { stream, hand } = line
+            end_hand(move hand)
+            .Some(stream)
+        }
+        .Ok(false) => {
+            close_line(move line)
+            .None
+        }
+        .Err(e) => {
+            close_line(move line)
+            fail e.clone()
+        }
+    }
+}
+
+/// A new connection to `place` through its proxy, one step after another.
+priv fn open_through(client: Client, place: Place, alpn: Vec<str>, until: u64) -> Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { Error } {
+    let stream: Stream = reach(client, place, until)?
+    if !place.secure { return stream }
+    let done: Result<(), Error> = try { encrypt(client, mut stream, place.host, alpn, until)? }
+    match move done {
+        .Ok(_) => stream
+        .Err(e) => {
+            stream.close()
+            fail e.clone()
+        }
+    }
+}

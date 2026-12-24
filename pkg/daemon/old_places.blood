@@ -1,0 +1,83 @@
+/// Where 0.8.1 put the files of a finished download, when that is not where this torrential looks.
+///
+/// Unless `LANG` ends in `.UTF-8`, libtorrent wrote `.` for each character outside ASCII, so a folder named with one or two of
+/// them became `.` or `..`, and the files went into the folder that holds it or the one above. Such files stay where they are, and
+/// a finished download goes on using them there. Every other download writes to a folder of its own. Nothing on record says which
+/// torrential finished a download: a person can go back to 0.8.1 for a while. So a file counts as this one's when it is not
+/// where this torrential puts it, and one of exactly its size is where 0.8.1 did.
+namespace daemon.old_places
+
+/// The files of a finished download for the engine, which takes no path with `..` in it: the lowest folder that holds them all,
+/// and the places of the files and of the parts file's folder below it.
+@derive(Eq, Show)
+pub struct Places { pub folder: str, pub files: Vec<str>, pub parts: str }
+
+/// Whether 0.8.1 can have put a file of `m` somewhere else than this torrential does.
+pub fn possible(m: daemon.Metainfo, dir: str) -> bool needs { daemon.Disk } {
+    for f in m.files { if differs(m, f, dir) { return true } }
+    false
+}
+
+fn differs(m: daemon.Metainfo, file: daemon.MetaFile, dir: str) -> bool needs { daemon.Disk } {
+    daemon.layout.path_before(m, file, dir) != daemon.files.join(daemon.Disk.on_disk(dir), daemon.Disk.on_disk(daemon.layout.listed(m, file)))
+}
+
+/// Which of the `wanted` files are whole where 0.8.1 put them, and not where this torrential would. Where two have the same place,
+/// the first has it.
+pub fn find(m: daemon.Metainfo, dir: str, wanted: Vec<bool>) -> Vec<bool> needs { daemon.Disk } {
+    let out: Vec<bool> = Vec.filled(m.files.len(), false)
+    let taken: std.Set<str> = std.Set.new()
+    for f in m.files { if !differs(m, f, dir) { let _ = taken.insert(daemon.layout.path_before(m, f, dir)) } }
+    for i in 0..m.files.len() {
+        let file = m.files[i].clone()
+        file.old = false
+        if !wanted[i] || !differs(m, file, dir) { continue }
+        let place = daemon.layout.path_before(m, file, dir)
+        if daemon.exists(daemon.layout.path(m, file, dir)) || !holds(place, file.size) { continue }
+        out[i] = taken.insert(place)
+    }
+    out
+}
+
+fn holds(path: str, size: u64) -> bool needs { daemon.Disk } {
+    match (try daemon.Disk.entry(path)) { .Ok(.Some(e)) => e.kind == host.Kind.File && e.len == size, _ => false }
+}
+
+/// The places of all files of `m`, or None when the engine cannot be told of one.
+pub fn places(m: daemon.Metainfo, dir: str) -> Option<Places> needs { daemon.Disk, host.Calls, host.FolderCalls } {
+    let files: Vec<str> = []
+    for f in m.files { files.push(real(daemon.layout.path(m, f, dir))?) }
+    let kept = daemon.layout.parts_before(m, dir)
+    let parts = real(if daemon.exists(kept) { kept } else { daemon.layout.parts(m, dir) })?
+    let folder = daemon.files.parent(parts)?
+    for f in files { while !below(f, folder) { folder = daemon.files.parent(folder)? } }
+    let inside: Vec<str> = []
+    for f in files { inside.push(rest(f, folder)) }
+    let at = daemon.files.parent(parts)?
+    let away = if at == folder { "" } else { rest(at, folder) }
+    let all = Places { folder, files: inside, parts: away }
+    // The engine would write each such character as `.` again.
+    if !plain(all.folder) || !plain(all.parts) { return .None }
+    for f in all.files { if !plain(f) { return .None } }
+    .Some(all)
+}
+
+fn plain(path: str) -> bool {
+    for c in path.chars() { if c >= 0x80 { return false } }
+    true
+}
+
+fn below(path: str, folder: str) -> bool { folder == "/" || path.starts_with("$folder/") }
+
+fn rest(path: str, folder: str) -> str { path[(if folder == "/" { 1 } else { folder.len() + 1 })..path.len()].clone() }
+
+/// `path` with every link and `..` on the way to it followed, as far as there are folders. Its last part stays as it is.
+fn real(path: str) -> Option<str> needs { host.Calls, host.FolderCalls } {
+    let left = daemon.files.name(path)?
+    let at = daemon.files.parent(path)?
+    loop {
+        if host.real_path(at) is .Some(folder) { return .Some(daemon.files.join(folder, left)) }
+        left = daemon.files.join(daemon.files.name(at)?, left)
+        at = daemon.files.parent(at)?
+    }
+}

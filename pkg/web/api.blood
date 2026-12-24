@@ -1,0 +1,391 @@
+/// What the engine says over its HTTP API, on this app's own origin. The core has the types it shares
+/// with the engine's other clients; the ones here are the web app's alone.
+namespace web.api
+
+/// A failed request's error: the engine's, or one this app names when the engine cannot answer.
+@derive(Eq, Show, core.Wire)
+pub struct Error {
+    pub code: str
+    pub message: str
+    @core.Wire(omit_empty: true) pub hint: Option<str> = .None
+}
+
+/// The engine did not answer, or a proxy in front of it answered for it.
+pub const ENGINE_UNREACHABLE: str = "engine_unreachable"
+/// The video stream from the engine broke off.
+pub const STREAM_FAILED: str = "stream_failed"
+/// The video stream ended before the end of the file.
+pub const STREAM_ENDED_EARLY: str = "stream_ended_early"
+
+pub fn unreachable() -> Error {
+    Error {
+        code: ENGINE_UNREACHABLE,
+        message: "Cannot reach the torrential engine.",
+        hint: .Some("Run torrential web in a terminal to start it, then try again."),
+    }
+}
+
+struct Failure { error: Error }
+impl web.wire.Wire for Failure { fn of(mut r: web.wire.Reader, v: u32) -> Failure { Failure { error: web.wire.need(mut r, v, "error") } } }
+
+/// How a request ended.
+pub enum Reply {
+    /// It had an answer, whole.
+    Answer { status: u64, body: str },
+    /// A line, or a piece, of a stream that goes on.
+    Text(str),
+    /// A stream ended where it should.
+    End,
+    /// The network failed, or the answer broke off.
+    Broken,
+}
+
+/// The error a failed answer carries. The engine names every failure, so a server error without a name is
+/// a proxy in front of an engine that is not running.
+pub fn error_of(status: u64, body: str) -> Error needs { web.js.Js } {
+    let named: Option<Error> = match web.wire.read<Failure>(body) { .Some(f) => .Some(f.error.clone()), .None => .None }
+    if named is .Some(e) { return e }
+    if status >= 500 { unreachable() } else { Error { code: "internal", message: web.text.glue(["the engine answered ", web.text.whole(status)]) } }
+}
+
+/// What the reply holds, or why there is none.
+pub fn Reply.read<T: web.wire.Wire>(r: Reply) -> T needs { web.js.Js } fails { Error } {
+    match r {
+        .Answer { status, body } => {
+            if status < 200 || status >= 300 { fail error_of(status, body) }
+            match web.wire.read<T>(body) { .Some(v) => v, .None => fail unreachable() }
+        }
+        .Text(line) => match web.wire.read<T>(line) { .Some(v) => v, .None => fail unreachable() },
+        _ => fail unreachable(),
+    }
+}
+
+/// One file of a torrent, as the engine serves it.
+@derive(Eq, Show, core.Wire)
+pub struct Streamed {
+    pub index: u32
+    pub path: str
+    pub size: u64
+    pub url: str
+    /// Where the file starts in the torrent, in bytes.
+    pub offset: u64
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct PlayInfo {
+    pub id: str
+    pub name: str
+    pub job: core.Job
+    pub files: Vec<core.TorrentFile>
+    pub total_size: u64
+    pub video: Streamed
+    pub subtitles: Vec<Streamed>
+}
+
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "lowercase")
+pub enum Readiness { Ready, Fetch, Missing }
+
+@derive(Eq, Show, core.Wire)
+pub struct VideoTrack {
+    pub stream: u32
+    pub codec: str
+    /// The RFC 6381 codec string. None when MP4 cannot carry the codec.
+    pub mime: Option<str>
+    pub width: u32
+    pub height: u32
+    pub bit_depth: u8
+    pub hdr: bool
+    pub fps: Option<f64>
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct AudioTrack {
+    pub stream: u32
+    pub codec: str
+    pub channels: u32
+    pub language: Option<str>
+    pub title: Option<str>
+    pub default: bool
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct SubtitleTrack {
+    pub stream: u32
+    pub codec: str
+    pub language: Option<str>
+    pub title: Option<str>
+    pub default: bool
+    pub forced: bool
+    /// False for picture subtitles, which cannot become WebVTT.
+    pub text: bool
+}
+
+/// Seconds.
+@derive(Eq, Show, core.Wire)
+pub struct Chapter { pub start: f64, pub end: f64, pub title: Option<str> }
+
+@derive(Eq, Show, core.Wire)
+pub struct MediaInfo {
+    /// Seconds.
+    pub duration: Option<f64>
+    pub container: str
+    pub video: Option<VideoTrack>
+    pub audio: Vec<AudioTrack>
+    pub subtitles: Vec<SubtitleTrack>
+    /// A type for `canPlayType`, when browsers read the file's container.
+    pub direct: Option<str>
+    /// Whether the engine can convert the file as it plays.
+    pub ffmpeg: Readiness
+    /// The file's own chapters, in order.
+    pub chapters: Vec<Chapter>
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct OnlineTitle { pub name: str, pub year: Option<u32>, pub season: Option<u32>, pub episode: Option<u32> }
+
+@derive(Eq, Show, core.Wire)
+pub struct OnlineSubtitle { pub id: str, pub language: str, pub name: Option<str>, pub exact: bool, pub source: str }
+
+@derive(Eq, Show, core.Wire)
+pub struct OnlineSubtitles {
+    /// What the names in the torrent say the video is.
+    pub title: Option<OnlineTitle>
+    pub subtitles: Vec<OnlineSubtitle>
+    /// The search had the file's hash. Until it does, asking again once both ends of the file have
+    /// downloaded can find subtitles timed for this exact file.
+    pub hashed: bool
+}
+
+/// How much of each equal run of a file's bytes is on disk, as `0` to `8`.
+@derive(Eq, Show, core.Wire)
+pub struct FilePieces { pub pieces: str }
+
+@derive(Eq, Show, core.Wire)
+pub struct Version {
+    pub version: str
+    /// What the update board says, if anything.
+    pub notice: Option<str>
+}
+
+/// What a search found.
+@derive(Eq, Show, core.Wire)
+pub struct Results {
+    /// Ranked, filtered, and cut to the search's limit.
+    pub releases: Vec<core.Release>
+    /// Matching releases before the limit.
+    pub total: u32
+    /// Hidden by the adult filter.
+    pub hidden_adult: u32
+    pub sources: Vec<core.SourceReport>
+}
+
+/// One line of a search stream. `Update` repeats with the results so far as each source answers.
+@derive(Eq, Show, core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
+pub enum SearchMessage {
+    Update { result: Results, pending: Vec<str> },
+    Done { result: Results },
+    Error { error: Error },
+}
+
+@derive(Eq, Show, core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
+pub enum FfmpegMessage {
+    Progress { done: u64, size: u64 },
+    Ready,
+    Error { error: Error },
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct TitleSearch {
+    pub titles: Vec<core.TitleCard>
+    /// Title lookups are off in config.yaml.
+    pub offline: bool = false
+}
+
+/// The screen that pressed play and what its browser decodes.
+@derive(Eq, Show, core.Wire)
+pub struct Viewer {
+    /// The screen in device pixels.
+    pub width: u32
+    pub height: u32
+    /// Device pixels to a CSS pixel.
+    pub scale: f64
+    pub playback: core.Playback
+    @core.Wire(omit_empty: true) pub decoders: Option<core.Decoders> = .None
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct PlayTitle {
+    /// `tt0063350`, `tt0903747:3:5`, or a series for its next episode.
+    pub video: str
+    /// Play only this release.
+    @core.Wire(omit_empty: true) pub source: Option<str> = .None
+    /// The download that stalled.
+    @core.Wire(omit_empty: true) pub replace: Option<str> = .None
+    /// The download the person switches away from to `source`, which stops once the new one plays.
+    @core.Wire(omit_empty: true) pub leaving: Option<str> = .None
+    @core.Wire(omit_empty: true) pub viewer: Option<Viewer> = .None
+}
+
+pub fn PlayTitle.wire(p: PlayTitle) -> str needs { web.js.Js } {
+    let w = web.wire.Writer.new()
+    w.text("video", p.video)
+    w.known_text("source", p.source)
+    w.known_text("replace", p.replace)
+    w.known_text("leaving", p.leaving)
+    if p.viewer is .Some(v) {
+        let screen = web.wire.Writer.new()
+        screen.count("width", v.width)
+        screen.count("height", v.height)
+        screen.number("scale", v.scale)
+        screen.text("playback", web.playback_word(v.playback))
+        if v.decoders is .Some(d) {
+            let each = web.wire.Writer.new()
+            each.text("h264", web.decoding_word(d.h264))
+            each.text("hevc", web.decoding_word(d.hevc))
+            each.text("av1", web.decoding_word(d.av1))
+            screen.raw("decoders", each.done())
+        }
+        w.raw("viewer", screen.done())
+    }
+    w.done()
+}
+
+/// One line of a title play's stream. The last is `Playing` or `Failed`.
+@derive(Eq, Show, core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
+pub enum PlayMessage {
+    Resolved { video: core.VideoRef, title: core.TitleCard, episode: Option<core.EpisodeInfo> },
+    Searched { found: u32, sources: Vec<core.SourceReport> },
+    Trying { rank: u32, of: u32, release: core.Release },
+    Check { check: core.Check },
+    Skipped { release: core.ReleaseId, reason: core.Skip },
+    /// `hears` is the languages its audio should be in, best first. Empty when they are not known.
+    Playing { video: core.VideoRef, release: core.Release, play: PlayInfo, resume_at: Option<f64>, hears: Vec<core.Language> },
+    Failed { error: Error, tried: Vec<core.Tried> },
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct Position {
+    pub video: str
+    /// Seconds.
+    pub position: f64
+    pub duration: Option<f64>
+    pub release: Option<str>
+    /// A word the tab made up for the video it plays. A tab that sends none is one tab.
+    pub tab: str
+    /// The tab started or resumed the video since its last save, so it keeps the place.
+    pub starts: bool
+}
+
+pub fn Position.wire(p: Position) -> str needs { web.js.Js } {
+    let w = web.wire.Writer.new()
+    w.text("video", p.video)
+    w.number("position", p.position)
+    w.raw("duration", match p.duration { .Some(d) => web.text.number(d), .None => "null" })
+    w.raw("release", match p.release { .Some(r) => web.wire.quoted(r), .None => "null" })
+    w.text("tab", p.tab)
+    w.flag("starts", p.starts)
+    w.done()
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct Saved {
+    pub watched: core.Watched
+    /// False while another screen keeps the place.
+    pub kept: bool
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct Offer {
+    /// Rows of `1` and `0`, without the quiet zone.
+    pub qr: Vec<str>
+    @core.Wire(flatten: true) pub offer: core.PairingOffer
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct DeviceList { pub devices: Vec<core.Device>, pub offer: Option<Offer>, pub unreachable: Option<str> }
+
+@derive(Eq, Show, core.Wire)
+pub struct Me { pub asker: str }
+
+@derive(Eq, Show, core.Wire)
+pub struct CastStart {
+    /// A TV's ID. Without it, the only TV on the network.
+    @core.Wire(omit_empty: true) pub tv: Option<str> = .None
+    /// A film or an episode to play, or with `ref`, the one the torrent holds.
+    @core.Wire(omit_empty: true) pub video: Option<str> = .None
+    /// For a film or an episode, the one release to try.
+    @core.Wire(omit_empty: true) pub source: Option<str> = .None
+    /// A download or search result ID, an infohash, a magnet link, or the URL of a .torrent file.
+    @core.Wire(rename: "ref", omit_empty: true) pub reference: Option<str> = .None
+    @core.Wire(omit_empty: true) pub file: Option<u32> = .None
+    @core.Wire(omit_empty: true) pub subtitle: Option<u32> = .None
+    @core.Wire(omit_empty: true) pub start_at: Option<f64> = .None
+}
+
+pub fn CastStart.wire(c: CastStart) -> str needs { web.js.Js } {
+    let w = web.wire.Writer.new()
+    w.known_text("ref", c.reference)
+    w.known_count("file", c.file)
+    w.known_text("video", c.video)
+    w.known_text("source", c.source)
+    w.known_count("subtitle", c.subtitle)
+    w.known_text("tv", c.tv)
+    w.known_number("start_at", c.start_at)
+    w.done()
+}
+
+/// Results a search answers with at most.
+pub const SEARCH_LIMIT: u32 = 50
+/// Equal runs of a file's bytes in `FilePieces`.
+pub const PIECE_RUNS: u64 = 200
+/// How long a pairing code works.
+pub const PAIRING_MINUTES: u64 = 10
+/// Seconds of video one thumbnail stands for.
+pub const THUMBNAIL_EVERY: f64 = 10.0
+/// Bytes a thumbnail needs on disk each side of its frame.
+pub const THUMBNAIL_MARGIN_BYTES: f64 = 8388608.0
+/// The share of a large file a thumbnail needs on disk each side of its frame.
+pub const THUMBNAIL_MARGIN_SHARE: f64 = 0.02
+
+/// A same-origin image URL. Answers 404 when the catalog has no such picture.
+pub fn art_url(id: str, kind: core.ArtKind) -> str {
+    let query = match kind {
+        .Poster => web.text.glue(["?id=", web.text.form(id), "&kind=poster"]),
+        .Background => web.text.glue(["?id=", web.text.form(id), "&kind=background"]),
+        .Logo => web.text.glue(["?id=", web.text.form(id), "&kind=logo"]),
+        .Thumbnail(e) => web.text.glue(["?id=", web.text.form(id), "&kind=thumbnail&season=", web.text.whole(e.season.to_u64()), "&episode=", web.text.whole(e.episode.to_u64())]),
+    }
+    web.text.glue(["/api/title/art", query])
+}
+
+/// A fragmented MP4 of the file from `t` seconds on, for a Media Source buffer. Its timestamps are the
+/// file's own: video starts at the keyframe at or before `t`, audio at `t`. The audio is AAC
+/// (`mp4a.40.2`). The video is the file's own, or with `convert`, H.264 High (`avc1.640028`) for a codec
+/// the browser cannot decode.
+pub fn stream_url(id: str, file: u32, t: f64, audio: Option<u32>, convert: bool) -> str {
+    let video = if convert { "h264" } else { "copy" }
+    let query = web.text.glue(["?id=", web.text.form(id), "&file=", web.text.whole(file.to_u64()), "&t=", web.text.fixed(t, 3), "&video=", video])
+    let heard = match audio { .Some(a) => web.text.glue(["&audio=", web.text.whole(a.to_u64())]), .None => "" }
+    web.text.glue(["/api/stream", query, heard])
+}
+
+/// WebVTT, sent as cues are read: the subtitle track with this stream index inside video `file`, from `t`
+/// seconds on.
+pub fn embedded_subtitle_url(id: str, file: u32, stream: u32, t: f64) -> str {
+    web.text.glue(["/api/subtitles?id=", web.text.form(id), "&file=", web.text.whole(file.to_u64()), "&stream=", web.text.whole(stream.to_u64()), "&t=", web.text.fixed(t, 3)])
+}
+
+/// WebVTT of a subtitle file of the torrent, converted whole.
+pub fn subtitle_file_url(id: str, file: u32) -> str { web.text.glue(["/api/subtitles?id=", web.text.form(id), "&file=", web.text.whole(file.to_u64())]) }
+
+/// WebVTT of one `OnlineSubtitle` of video `file`, whole.
+pub fn online_subtitle_url(id: str, file: u32, subtitle: str) -> str {
+    web.text.glue(["/api/subtitles/online/fetch?id=", web.text.form(id), "&file=", web.text.whole(file.to_u64()), "&subtitle=", web.text.form(subtitle)])
+}
+
+/// A JPEG of the frame at the start of the `THUMBNAIL_EVERY` seconds that hold `t`, 240 pixels wide. Ask
+/// only where the file has downloaded: the engine answers 404 rather than fetch pieces for a picture.
+pub fn thumbnail_url(id: str, file: u32, t: f64) -> str needs { web.js.Js } {
+    let at = std.f64.floor(t / THUMBNAIL_EVERY) * THUMBNAIL_EVERY
+    web.text.glue(["/api/thumbnail?id=", web.text.form(id), "&file=", web.text.whole(file.to_u64()), "&t=", web.text.number(at)])
+}

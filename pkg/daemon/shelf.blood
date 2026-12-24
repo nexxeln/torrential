@@ -1,0 +1,107 @@
+/// Where a person stopped each film and episode, and the titles they saved.
+namespace daemon
+
+/// Watch positions and the library, on a connection of its own to the engine's database.
+pub linear struct Shelf { priv conn: Conn, priv path: str }
+
+pub fn Shelf.open(db: Db) -> Shelf needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Shelf.on(Conn.own(db)?, db) }
+
+/// The shelf on the connection `conn` to `db`.
+pub fn Shelf.on(move conn: Conn, db: Db) -> Shelf { Shelf { conn: move conn, path: db.path.clone() } }
+
+pub fn Shelf.close(move s: Shelf) needs { std.sys.Fs } {
+    let Shelf { conn, path: _ } = move s
+    conn.close()
+}
+
+fn Shelf.put(mut s: Shelf, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { core.Error } {
+    match (try s.conn.execute(sql, params)) { .Ok(_) => {}, .Err(e) => fail sql_error(s.path, e) }
+}
+
+fn real_or_null(x: Option<f64>) -> bsqlite.OwnedVal { match x { .Some(x) => .Real(x), .None => .Null } }
+
+/// Saves where a film or episode stopped. Saving the same video again replaces its row with one after every
+/// other, and a save that names no release keeps the one saved before.
+pub fn Shelf.watch(mut s: Shelf, w: core.Watched) needs { std.sys.Fs } fails { core.Error } {
+    let video = w.video.text()
+    let done: Result<(), bsqlite.Error> = try {
+        s.conn.transaction<()>({ mut tx =>
+            let release: bsqlite.OwnedVal = .Null
+            if w.release is .Some(id) { release = text(id.text()) } else {
+                release = tx.value("SELECT release FROM watched WHERE video = ?1", [text(video)])? ?? .Null
+            }
+            tx.run("INSERT OR REPLACE INTO watched (video, title, position, duration, release, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", [text(video), text(w.video.title.text()), .Real(w.position), real_or_null(w.duration), release, .Int(w.at)])?
+        })?
+    }
+    if done is .Err(e) { fail sql_error(s.path, e) }
+}
+
+/// Forgets where `video` stopped, so it plays from the beginning and leaves the lists of what was watched.
+pub fn Shelf.forget(mut s: Shelf, video: core.VideoRef) needs { std.sys.Fs } fails { core.Error } {
+    s.put("DELETE FROM watched WHERE video = ?1", [text(video.text())])?
+}
+
+/// Every film or episode of `title` with a position, the most recently watched last. Of two saved in the same
+/// second, the one saved last counts as the latest.
+pub fn Shelf.watched(mut s: Shelf, title: core.TitleId) -> Vec<core.Watched> needs { std.sys.Fs } fails { core.Error } {
+    s.read("SELECT video, position, duration, release, updated_at FROM watched WHERE title = ?1 ORDER BY updated_at, rowid", [text(title.text())])?
+}
+
+/// The most recently watched film or episode of each title, the most recent first.
+pub fn Shelf.recent(mut s: Shelf, most: u64) -> Vec<core.Watched> needs { std.sys.Fs } fails { core.Error } {
+    s.read("SELECT video, position, duration, release, updated_at FROM (SELECT *, row_number() OVER (PARTITION BY title ORDER BY updated_at DESC, rowid DESC) AS n, rowid AS r FROM watched) WHERE n = 1 ORDER BY updated_at DESC, r DESC LIMIT ?1", [.Int(most.to_i64())])?
+}
+
+fn Shelf.read(mut s: Shelf, sql: str, params: [bsqlite.OwnedVal]) -> Vec<core.Watched> needs { std.sys.Fs } fails { core.Error } {
+    let out: Vec<core.Watched> = []
+    for r in rows(s.path, s.conn, sql, params)? {
+        let video = r.text(0) ?? ""
+        let found: Option<core.VideoRef> = try core.VideoRef.parse(video)
+        let of = match found { .Some(v) => v, .None => fail s.unreadable("video $video") }
+        let release: Option<core.ReleaseId> = match r.text(3) {
+            .Some(text) => match core.ReleaseId.of_text(text) { .Some(id) => .Some(id), .None => fail s.unreadable("release $text") },
+            .None => .None,
+        }
+        out.push(core.Watched { video: of, position: r.real(1) ?? 0.0, duration: r.real(2), release, at: r.int(4) ?? 0 })
+    }
+    out
+}
+
+fn Shelf.unreadable(s: Shelf, what: str) -> core.Error { core.Error.new(.StateCorrupt, "${s.path} has an unreadable $what") }
+
+/// The error for the number `n` in the column `at` that is too large or too small for what it counts.
+fn Shelf.out_of_range(s: Shelf, n: i64, at: u64) -> core.Error {
+    core.Error.new(.StateCorrupt, "${s.path}: Integer $n out of range at index $at").hinted("see ${daemon.files.join(daemon.files.parent(s.path) ?? "", "engine.log")}")
+}
+
+pub fn Shelf.is_saved(mut s: Shelf, title: core.TitleId) -> bool needs { std.sys.Fs } fails { core.Error } {
+    !rows(s.path, s.conn, "SELECT 1 FROM library WHERE title = ?1", [text(title.text())])?.is_empty()
+}
+
+/// The saved titles, the most recently saved first.
+pub fn Shelf.saved(mut s: Shelf) -> Vec<core.TitleCard> needs { std.sys.Fs } fails { core.Error } {
+    let cards: Vec<core.TitleCard> = []
+    for r in rows(s.path, s.conn, "SELECT title, kind, name, year, rating FROM library ORDER BY saved_at DESC, rowid DESC", [])? {
+        let word = r.text(1) ?? ""
+        let kind: core.TitleKind = match word { "film" => .Film, "series" => .Series, _ => fail s.unreadable("kind $word") }
+        let id = match core.TitleId.of_text(r.text(0) ?? "") { .Some(id) => id, .None => fail s.unreadable("saved title") }
+        let year: Option<u16> = match r.int(3) { .Some(y) => if y >= 0 && y <= 65535 { .Some(y.to_u16()) } else { fail s.out_of_range(y, 3) }, .None => .None }
+        let rating: Option<f64> = match r.real(4) { .Some(x) => .Some(core.one_decimal(x)), .None => .None }
+        cards.push(core.TitleCard { id, kind, name: r.text(2) ?? "", year, rating })
+    }
+    cards
+}
+
+/// Saves `card` in the library, keeping when it was first saved, so the library lists the title even when the
+/// catalog cannot be reached.
+pub fn Shelf.save_title(mut s: Shelf, card: core.TitleCard, now: i64) needs { std.sys.Fs } fails { core.Error } {
+    let kind = match card.kind { .Film => "film", .Series => "series" }
+    let year: bsqlite.OwnedVal = match card.year { .Some(y) => .Int(y.to_i64()), .None => .Null }
+    // Every version before this one kept a rating with the precision of an f32.
+    let rating: Option<f64> = match card.rating { .Some(x) => .Some(x.to_f32().to_f64()), .None => .None }
+    s.put("INSERT INTO library (title, kind, name, year, rating, saved_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (title) DO UPDATE SET kind = excluded.kind, name = excluded.name, year = excluded.year, rating = excluded.rating", [text(card.id.text()), text(kind), text(card.name), year, real_or_null(rating), .Int(now)])?
+}
+
+pub fn Shelf.unsave_title(mut s: Shelf, title: core.TitleId) needs { std.sys.Fs } fails { core.Error } {
+    s.put("DELETE FROM library WHERE title = ?1", [text(title.text())])?
+}

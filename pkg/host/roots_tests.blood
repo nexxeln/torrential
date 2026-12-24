@@ -1,0 +1,98 @@
+/// The certificates 0.8.1 finds in a PEM text, and where it looks for them.
+namespace host
+
+/// A block of the bytes `n`, 1, 2 in base64.
+fn block(n: u8) -> str { "-----BEGIN CERTIFICATE-----\n${std.enc.base64_str([n, 1, 2], .Standard)}\n-----END CERTIFICATE-----\n" }
+
+fn as_bytes(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    std.slice.to_vec(bytes)
+}
+
+/// The first byte of each certificate in `text`.
+fn read_in(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = any_in(as_bytes(text), { der => out.push(if der.is_empty() { 0 } else { der[0] }); false })
+    out
+}
+
+test "a certificate that is broken costs only itself" {
+    assert read_in("${block(1)}words\n${block(2)}") == [1, 2]
+    assert read_in("-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n${block(2)}") == [2]
+    assert read_in("-----BEGIN CERTIFICATE----\nAQEC\n-----END CERTIFICATE-----\n${block(2)}") == [2]
+    // The end is missing, so the next one goes on in this one.
+    assert read_in("-----BEGIN CERTIFICATE-----\nAQE=\n${block(2)}${block(3)}") == [3]
+    assert read_in("${block(1)}-----BEGIN CERTIFICATE-----\nAQEC\n") == [1]
+    assert read_in("-----BEGIN CERTIFICATE-----\nAQEC\n-----END X-----\n${block(2)}${block(3)}") == [3]
+    // Another kind of block is none, and one with nothing in it is one that no server's can match.
+    assert read_in("-----BEGIN TRUSTED CERTIFICATE-----\nAQEC\n-----END TRUSTED CERTIFICATE-----\n${block(2)}") == [2]
+    assert read_in("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n${block(2)}") == [0, 2]
+}
+
+/// What is read of a certificate with `body` between lines that end as on Windows.
+fn one(body: str) -> Vec<u8> { read_in("-----BEGIN CERTIFICATE----- \r\n$body\r\n-----END CERTIFICATE-----\r\n") }
+
+test "blanks do not count in a certificate, and its padding may be missing but not wrong" {
+    for right in ["AQEC", " A QE\tC", "AQ==", "AQ", "AQE=", "AQE", "AR=="] { assert one(right) == [1] }
+    for wrong in ["A", "AQ=", "AQE==", "====", "AQ==AQEC", "AQE*", "AQECA"] { assert one(wrong).is_empty() }
+}
+
+test "the variables name the places, even when one of them is empty" {
+    assert Places.named(.None, .None).is_none() && Places.named(.None, .Some("")).is_none() && Places.named(.None, .Some("::")).is_none()
+    assert Places.named(.Some(""), .None) == .Some(Places { file: .Some(""), folders: [] })
+    assert Places.named(.Some("/a"), .Some(":/b::/c d")) == .Some(Places { file: .Some("/a"), folders: ["/b", "/c d"] })
+}
+
+test "the certificates of a file and of folders count together, each once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("roots")?
+        defer dir.close()?
+        let root = dir.path()
+        std.sys.Fs.create_dir_mode("$root/one", 0o755)?
+        std.sys.Fs.create_dir_mode("$root/one/below", 0o755)?
+        std.sys.Fs.write("$root/bundle", as_bytes("${block(3)}${block(1)}"))?
+        std.sys.Fs.write("$root/one/a", as_bytes("${block(2)}${block(1)}"))?
+        std.sys.Fs.write("$root/one/below/b", as_bytes(block(9)))?
+        std.sys.Fs.symlink("$root/gone", "$root/one/c")?
+        std.sys.Fs.symlink("$root/one/a", "$root/one/d")?
+        let all = Places { file: .Some("$root/bundle"), folders: ["$root/none", "$root/one"] }
+        assert [der[0] for der in all.certificates()] == [1, 2, 3]
+        // It asks about no file under a second name, and stops at the first yes.
+        let asked: Vec<u8> = []
+        assert !(Places { file: .None, folders: ["$root/one"] }).any({ der => asked.push(der[0]); false }) && asked == [2, 1]
+        asked = []
+        assert all.any({ der => asked.push(der[0]); true }) && asked == [3]
+        assert (Places { file: .Some("$root/none"), folders: [] }).certificates().is_empty()
+    }
+}
+
+/// A machine that trusts the certificates 7 and 8, the latter by a PEM text when `pem` says so.
+layer Stored(pem: bool): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if pem { .Pem { bytes: std.bytes.Bytes.from_vec(as_bytes("${block(7)}${block(8)}")) } } else { .Der { certs: [[7, 1, 2], [8, 1, 2]], ca_only: true, denied: [[9, 1, 2]] } }
+    }
+}
+
+test "trackers are checked against the named certificates and always the machine's" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("trackers")?
+        defer dir.close()?
+        let file = "${dir.path()}/bundle"
+        std.sys.Fs.write(file, as_bytes(block(3)))?
+        provide { Stored(true) } {
+            provide { TrackerRoots(.Some(file.clone()), .None) } { assert std.sys.TlsRoots.system_roots()? == std.sys.RootSource.Der { certs: [[3, 1, 2], [7, 1, 2], [8, 1, 2]] } }
+            provide { TrackerRoots(.Some("$file.gone"), .None) } { assert std.sys.TlsRoots.system_roots()? == std.sys.RootSource.Der { certs: [[7, 1, 2], [8, 1, 2]] } }
+            provide { TrackerRoots(.None, .None) } { assert std.sys.TlsRoots.system_roots()? is .Pem { .. } }
+        }
+        provide { Stored(false) } {
+            provide { TrackerRoots(.Some(file.clone()), .None) } { assert std.sys.TlsRoots.system_roots()? == std.sys.RootSource.Der { certs: [[3, 1, 2], [7, 1, 2], [8, 1, 2]], ca_only: true, denied: [[9, 1, 2]] } }
+        }
+    }
+}
+
+test "on Windows the listed certificates count beside the machine's, and what it distrusts stays so" {
+    let list = as_bytes("# a name\n${block(8)}words\n${block(9)}")
+    let machine = std.sys.RootSource.Der { certs: [[7, 1, 2], [8, 1, 2]], ca_only: true, denied: [[9, 1, 2]] }
+    assert and_listed(machine, list) == std.sys.RootSource.Der { certs: [[7, 1, 2], [8, 1, 2], [9, 1, 2]], ca_only: true, denied: [[9, 1, 2]] }
+    provide { std.sys.Host, Mozilla } { assert mozilla().is_empty() == !(std.os.target() is .Windows) }
+}

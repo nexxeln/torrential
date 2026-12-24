@@ -1,0 +1,437 @@
+/// A TV's remote: arrow keys move focus to the nearest control on screen, Enter picks a radio button, and Back
+/// leaves the page. Focus settles on each new page, except in the player, which places it itself, and is never
+/// lost to a control that leaves the page.
+namespace web
+
+@derive(Copy, Eq)
+pub enum Way { Up, Down, Left, Right }
+
+@derive(Copy)
+pub struct Spot { left: f64, top: f64, right: f64, bottom: f64 }
+
+fn middle(from: f64, to: f64) -> f64 { (from + to) / 2.0 }
+
+/// Which of `boxes` an arrow press `way` moves to from `from`. Left and Right stay in the row. Up and Down go to
+/// another row, one that starts higher or lower, so a taller card beside `from` is not above it. They take the
+/// nearest box, count a box off to the side as twice as far as its gap, and among boxes in line prefer the one
+/// whose left edge lines up, so Down from a wide search field lands on the first card under it.
+fn nearest(from: Spot, way: Way, boxes: [Spot]) -> Option<u64> {
+    let vertical = way == Way.Up || way == Way.Down
+    let on = way == Way.Down || way == Way.Right
+    let sign = if on { 1.0 } else { -1.0 }
+    let best: Option<u64> = .None
+    let least = std.f64.INFINITY
+    for i in 0..boxes.len {
+        let b = boxes[i]
+        let ahead = if vertical {
+            sign * (b.top - from.top) > 1.0 && sign * (middle(b.top, b.bottom) - middle(from.top, from.bottom)) > 1.0
+        } else {
+            sign * (middle(b.left, b.right) - middle(from.left, from.right)) > 1.0 && std.f64.min(b.bottom, from.bottom) - std.f64.max(b.top, from.top) > 0.0
+        }
+        if !ahead { continue }
+        let gap = if vertical {
+            if on { b.top - from.bottom } else { from.top - b.bottom }
+        } else {
+            if on { b.left - from.right } else { from.left - b.right }
+        }
+        let overlap = if vertical {
+            std.f64.min(b.right, from.right) - std.f64.max(b.left, from.left)
+        } else {
+            std.f64.min(b.bottom, from.bottom) - std.f64.max(b.top, from.top)
+        }
+        let line_up = if vertical { apart(b.left, from.left) } else { apart(middle(b.top, b.bottom), middle(from.top, from.bottom)) }
+        let score = std.f64.max(0.0, gap) + 2.0 * std.f64.max(0.0, -overlap) + 0.02 * line_up
+        if score < least {
+            best = .Some(i)
+            least = score
+        }
+    }
+    best
+}
+
+/// How far `a` is from `b`.
+pub fn apart(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
+
+@derive(Copy)
+pub enum RemoteMsg {
+    Pressed,
+    /// Something took the focus.
+    Focused,
+    /// The page's elements changed.
+    Changed,
+    /// Puts focus on the first thing a page shows once it is there, so a remote always has a place to start.
+    Settle,
+    /// The page has nothing but a search field.
+    GiveUp,
+}
+
+/// What had the focus last, and where its middle was.
+struct Last { element: web.js.Val, href: str, x: f64, y: f64 }
+
+pub struct Remote {
+    last: Option<Last> = .None
+    /// Where the control an arrow has just moved to is. The browser tells of its focus next.
+    landed: Option<Spot> = .None
+    /// A new page has nothing to focus yet.
+    settling: bool = false
+    timer: Option<Timer> = .None
+}
+
+const FOCUSABLE: str = ":is(a[href], button:not(:disabled), input:not(:disabled):not([type=hidden]), select:not(:disabled), textarea:not(:disabled), [tabindex]):not([tabindex^='-'])"
+/// Fields that use Left and Right to move the caret or change a value.
+const SIDEWAYS: str = "input:not([type=radio]):not([type=checkbox]), textarea, [role=slider]"
+const TEXT: str = "input:not([type=radio]):not([type=checkbox]):not([type=range]), textarea"
+const CHOICES: str = "input[type=radio], input[type=checkbox]"
+
+pub fn web.js.Val.is(v: web.js.Val, selector: str) -> bool needs { web.js.Js } { v.call("matches", [web.js.text(selector)]).truthy() }
+
+fn body() -> web.js.Val needs { Page } { web.js.document().get("body") }
+
+/// The element with focus. The whole page has it when none of its elements does.
+fn active() -> Option<web.js.Val> needs { Page } {
+    let element = web.js.document().get("activeElement")
+    if !element.exists() || element.same(body()) { .None } else { .Some(element) }
+}
+
+const EDGES: str = "left top right bottom"
+
+fn rect(element: web.js.Val) -> Spot needs { Page } {
+    let r: [f64; 4] = [0.0; 4]
+    element.measure("getBoundingClientRect", EDGES, mut r)
+    Spot { left: r[0], top: r[1], right: r[2], bottom: r[3] }
+}
+
+/// A radio button drawn as its label is where its label is.
+fn spot_of(element: web.js.Val) -> Spot needs { Page } {
+    if element.is(CHOICES) {
+        let label = element.call("closest", [web.js.text("label")])
+        if label.exists() { return rect(label) }
+    }
+    rect(element)
+}
+
+fn computed(element: web.js.Val, property: str) -> str needs { Page } {
+    web.js.GLOBAL.call("getComputedStyle", [element]).get(property).to_text()
+}
+
+/// What can take the focus, and where each is.
+struct Controls { all: web.js.Val, spots: Vec<Spot> }
+
+/// Nowhere. No arrow leads to it.
+const AWAY: Spot = Spot { left: std.f64.NAN, top: std.f64.NAN, right: std.f64.NAN, bottom: std.f64.NAN }
+
+/// Measures the controls in `scope` in one call to the browser. One of no size is `AWAY`. Whether one is visible
+/// and not inert is asked only of the one that is picked.
+fn controls(scope: web.js.Val) -> Controls needs { Page } {
+    let all = scope.call("querySelectorAll", [web.js.text(FOCUSABLE)])
+    let n = all.get_number("length").to_u64()
+    let edges: Vec<f64> = [0.0 for _ in 0..n * 4]
+    all.measure_each("getBoundingClientRect", EDGES, mut edges)
+    let choices = scope.call("querySelector", [web.js.text(CHOICES)]).exists()
+    let spots: Vec<Spot> = []
+    for i in 0..n {
+        let b = Spot { left: edges[i * 4], top: edges[i * 4 + 1], right: edges[i * 4 + 2], bottom: edges[i * 4 + 3] }
+        if choices { b = spot_of(all.at(i)) }
+        spots.push(if b.right - b.left > 0.0 && b.bottom - b.top > 0.0 { b } else { AWAY })
+    }
+    Controls { all, spots }
+}
+
+/// The `i`th control if it can take the focus. Otherwise it is `AWAY` from now on.
+fn Controls.pick(mut c: Controls, i: u64) -> Option<web.js.Val> needs { Page } {
+    let element = c.all.at(i)
+    if !element.within("[inert]") && computed(element, "visibility") != "hidden" { return .Some(element) }
+    c.spots[i] = AWAY
+    .None
+}
+
+fn Spot.is_away(s: Spot) -> bool { s.left != s.left }
+
+/// The first control on the page, but for one in the search field when `outside`.
+fn Controls.first(mut c: Controls, outside: bool) -> Option<web.js.Val> needs { Page } {
+    for i in 0..c.spots.len() {
+        if c.spots[i].is_away() { continue }
+        if c.pick(i) is .Some(element) { if !outside || !element.within("search") { return .Some(element) } }
+    }
+    .None
+}
+
+/// Scrolls the list that holds `element`, such as the player's files panel, just far enough to show it.
+fn reveal(element: web.js.Val) needs { Page } {
+    let list = element.get("parentElement")
+    while list.exists() {
+        let overflow = computed(list, "overflowY")
+        let scrolls = std.text.contains(overflow, "auto") || std.text.contains(overflow, "scroll")
+        if scrolls && list.get_number("scrollHeight") > list.get_number("clientHeight") {
+            let (inner, outer) = (rect(element), rect(list))
+            let top = list.get_number("scrollTop")
+            if inner.top < outer.top {
+                list.set("scrollTop", web.js.num(top - (outer.top - inner.top)))
+            } else if inner.bottom > outer.bottom {
+                list.set("scrollTop", web.js.num(top + (inner.bottom - outer.bottom)))
+            }
+            return
+        }
+        list = list.get("parentElement")
+    }
+}
+
+pub fn focus_still(element: web.js.Val) needs { web.js.Js } { let _ = element.call("focus", [web.js.object([("preventScroll", web.js.TRUE)])]) }
+
+/// Focuses `element`, and answers where it is when it did not have to move. On a page it scrolls toward the middle of the screen when near an edge. In the player,
+/// where scrolling the whole screen would move the picture, only its own list scrolls.
+fn land(element: web.js.Val, page: bool) -> Option<Spot> needs { Page } {
+    if !page {
+        focus_still(element)
+        reveal(element)
+        return .None
+    }
+    let _ = element.call("focus", [])
+    let b = rect(element)
+    let height = web.js.GLOBAL.get_number("innerHeight")
+    let margin = height * 0.15
+    if b.top < margin || b.bottom > height - margin {
+        let _ = element.call("scrollIntoView", [web.js.object([("block", web.js.text("center")), ("inline", web.js.text("nearest"))])])
+        return .None
+    }
+    .Some(b)
+}
+
+/// The first thing to focus on a page: what it shows, rather than its search field.
+fn first_in(scope: web.js.Val) -> Option<web.js.Val> needs { Page } {
+    let c = controls(scope)
+    c.first(true)
+}
+
+/// Where arrow keys move focus from the element with focus, or None when they do something else there: an open
+/// panel or dialog keeps focus to itself, the player seeks with them until one of its controls has focus, and
+/// menus and fields use their own.
+fn scope_of(from: Option<web.js.Val>, way: Way, in_player: bool) -> Option<web.js.Val> needs { Page } {
+    if from is .Some(f) {
+        if f.within("[role=menu]") || (way == Way.Left || way == Way.Right) && f.is(SIDEWAYS) { return .None }
+    }
+    let overlays = web.js.document().call("querySelectorAll", [web.js.text("[data-overlay]")])
+    let n = overlays.get_number("length").to_u64()
+    if n > 0 { return .Some(overlays.at(n - 1)) }
+    let player = if in_player { web.js.find("[data-player]") } else { web.js.UNDEFINED }
+    if player.exists() {
+        return if from is .Some(f) && player.call("contains", [f]).truthy() { .Some(player) } else { .None }
+    }
+    .Some(body())
+}
+
+fn way_of(key: str) -> Option<Way> {
+    match key { "ArrowUp" => .Some(.Up), "ArrowDown" => .Some(.Down), "ArrowLeft" => .Some(.Left), "ArrowRight" => .Some(.Right), _ => .None }
+}
+
+fn swallow(ev: web.js.Val) needs { Page } {
+    let _ = ev.call("preventDefault", [])
+    let _ = ev.call("stopPropagation", [])
+}
+
+fn App.remote_pressed(mut a: App, ev: web.js.Val) needs { Page } {
+    let press = web.keys.Press.of(ev)
+    if press.held { return }
+    let from = active()
+    if way_of(press.key) is .Some(way) {
+        let within = match scope_of(from, way, a.route.is_player()) { .Some(s) => s, .None => return }
+        // The page's own arrow keys, such as the poster grid's, stand down: one rule moves focus everywhere.
+        let _ = ev.call("stopPropagation", [])
+        let page = within.same(body())
+        let target: Option<web.js.Val> = .None
+        if from is .Some(f) {
+            let c = controls(within)
+            let here = spot_of(f)
+            while target.is_none() { if nearest(here, way, c.spots) is .Some(i) { target = c.pick(i) } else { break } }
+        } else {
+            let main = if page { web.js.find("main") } else { within }
+            target = first_in(if main.exists() { main } else { within })
+            if target.is_none() {
+                let c = controls(within)
+                target = c.first(false)
+            }
+        }
+        if target is .Some(t) {
+            let _ = ev.call("preventDefault", [])
+            a.remote.landed = land(t, page)
+        }
+        return
+    }
+    if press.key == "Enter" {
+        if from is .Some(f) && f.is(CHOICES) {
+            // Only the choice hears it, not a list that plays its selected row on Enter.
+            swallow(ev)
+            let _ = f.call("click", [])
+        }
+        return
+    }
+    if !press.is_back() { return }
+    // The player answers Back itself, and the first page has nowhere to go back to.
+    let nowhere = match a.route { .Home { query } => query.is_empty(), _ => a.route.is_player() }
+    // An open list, such as Play on TV, closes itself on Back.
+    if nowhere || web.js.find("[data-overlay]").exists() { return }
+    // Escape in a search field with text clears it, and the field does that itself.
+    if from is .Some(f) && press.key == "Escape" && f.get("tagName").to_text() == "INPUT" && f.get("value").truthy() { return }
+    swallow(ev)
+    if from is .Some(f) && f.is(TEXT) {
+        let _ = f.call("blur", [])
+        return
+    }
+    if a.route is .Home { .. } { navigate(mut a, "/", true) } else { go_back(mut a, "/") }
+}
+
+pub fn App.remote_start(mut a: App) needs { Page } {
+    if !a.tv { return }
+    a.hear("keydown", .Remote(.Pressed), true)
+    a.hear("focusin", .Remote(.Focused), false)
+    let (changed, _) = a.slots.always(.Remote(.Changed))
+    let watcher = web.js.GLOBAL.get("MutationObserver").make([changed])
+    let _ = watcher.call("observe", [body(), web.js.object([("childList", web.js.TRUE), ("subtree", web.js.TRUE)])])
+}
+
+/// The address names another page.
+pub fn App.remote_arrived(mut a: App) needs { Page } {
+    if !a.tv { return }
+    a.remote_settled()
+    if !a.route.is_player() { a.then(.Remote(.Settle)) }
+}
+
+fn App.remote_settled(mut a: App) needs { Page } {
+    a.remote.settling = false
+    a.clear(a.remote.timer)
+    a.remote.timer = .None
+}
+
+/// Whether something on the page has the focus, now if not before.
+fn place_focus() -> bool needs { Page } {
+    if active().is_some() { return true }
+    let main = web.js.find("main")
+    if !main.exists() { return false }
+    match first_in(main) {
+        .Some(found) => {
+            let _ = found.call("focus", [])
+            true
+        }
+        .None => false,
+    }
+}
+
+/// When the control with focus leaves the page, as a list re-sorts or a stale answer gives way to a new one,
+/// focus goes to the control now nearest where it was instead of falling back to the top.
+fn App.remote_rescue(a: App) needs { Page } {
+    if a.remote.last is .Some(last) {
+        if last.href != a.href || last.element.get("isConnected").truthy() || active().is_some() { return }
+        let c = controls(body())
+        loop {
+            let best: Option<u64> = .None
+            let least = std.f64.INFINITY
+            for i in 0..c.spots.len() {
+                let b = c.spots[i]
+                let away = std.f64.hypot(middle(b.left, b.right) - last.x, middle(b.top, b.bottom) - last.y)
+                if away < least {
+                    best = .Some(i)
+                    least = away
+                }
+            }
+            match best {
+                .Some(i) => if c.pick(i) is .Some(element) {
+                    focus_still(element)
+                    return
+                },
+                .None => return,
+            }
+        }
+    }
+}
+
+pub fn App.remote_heard(mut a: App, m: RemoteMsg, ev: web.js.Val) needs { Page } {
+    a.quiet = true
+    match m {
+        .Pressed => a.remote_pressed(ev),
+        .Focused => {
+            let element = ev.get("target")
+            if !element.get("getBoundingClientRect").exists() { return }
+            let b = match a.remote.landed { .Some(spot) => spot, .None => rect(element) }
+            a.remote.landed = .None
+            if a.remote.last is .Some(before) { before.element.release() }
+            a.remote.last = .Some(Last { element: element.keep(), href: a.href.clone(), x: middle(b.left, b.right), y: middle(b.top, b.bottom) })
+        }
+        .Changed => {
+            a.remote_rescue()
+            if a.remote.settling && place_focus() { a.remote_settled() }
+        }
+        .Settle => if !place_focus() {
+            a.remote.settling = true
+            a.remote.timer = a.after(3000.0, .Remote(.GiveUp))
+        },
+        .GiveUp => {
+            a.remote.settling = false
+            a.remote.timer = .None
+            if active().is_none() { let _ = web.js.find("main :is($TEXT)").call("focus", []) }
+        }
+    }
+}
+
+fn spot(left: f64, top: f64, width: f64, height: f64) -> Spot { Spot { left, top, right: left + width, bottom: top + height } }
+
+/// A search field over two rows of posters, three and then one, as on the home page.
+fn field_spot() -> Spot { spot(0.0, 0.0, 600.0, 48.0) }
+fn poster_spots() -> Vec<Spot> {
+    [spot(0.0, 100.0, 180.0, 270.0), spot(210.0, 100.0, 180.0, 270.0), spot(420.0, 100.0, 180.0, 270.0), spot(0.0, 400.0, 180.0, 270.0)]
+}
+
+test "down from a wide field lands on the first poster under it, not the one under its middle" {
+    assert nearest(field_spot(), .Down, poster_spots()) == .Some(0)
+}
+
+test "right and left move along a row of posters and stop at its end" {
+    let p = poster_spots()
+    assert nearest(p[0], .Right, p) == .Some(1)
+    assert nearest(p[1], .Left, p) == .Some(0)
+    assert nearest(p[2], .Right, p) == .None
+}
+
+test "right from a poster stays in its row even when a poster below is closer to its middle" {
+    let p = poster_spots()
+    assert nearest(p[3], .Right, p) == .None
+}
+
+test "down from the end of a row with fewer posters under it goes to the last of them" {
+    let p = poster_spots()
+    assert nearest(p[2], .Down, p) == .Some(3)
+}
+
+test "up from the first row goes back to the field" {
+    let p = poster_spots()
+    assert nearest(p[1], .Up, [field_spot(), p[0], p[1], p[2], p[3]]) == .Some(0)
+}
+
+test "a button drawn inside the right end of its row is reached with right, and the row again with left" {
+    let row = spot(0.0, 0.0, 600.0, 56.0)
+    let forget = spot(572.0, 14.0, 28.0, 28.0)
+    assert nearest(row, .Right, [forget]) == .Some(0)
+    assert nearest(forget, .Left, [row]) == .Some(0)
+}
+
+test "down from a narrow button prefers the full row under it to a control off to the side above that row" {
+    let sources = spot(0.0, 0.0, 100.0, 36.0)
+    let season = spot(480.0, 60.0, 120.0, 44.0)
+    let episode = spot(0.0, 120.0, 600.0, 90.0)
+    assert nearest(sources, .Down, [season, episode]) == .Some(1)
+}
+
+test "up from a poster whose name wraps to two lines skips the shorter poster beside it" {
+    let shorter = spot(210.0, 400.0, 180.0, 310.0)
+    let taller = spot(420.0, 400.0, 180.0, 330.0)
+    let above = spot(420.0, 100.0, 260.0, 200.0)
+    assert nearest(taller, .Up, [shorter, above]) == .Some(1)
+    assert nearest(shorter, .Down, [taller]) == .None
+}
+
+test "up from a full-width row reaches a small control at the right end of the line above it before the field over that" {
+    let field = spot(0.0, 0.0, 1344.0, 72.0)
+    let video = spot(1100.0, 84.0, 90.0, 44.0)
+    let everything = spot(1200.0, 84.0, 144.0, 44.0)
+    let row = spot(0.0, 150.0, 1344.0, 90.0)
+    assert nearest(row, .Up, [field, video, everything]) == .Some(1)
+}

@@ -1,0 +1,176 @@
+/// Switches of a cast from one source of a film to another, through the whole engine to a fake TV on real sockets.
+namespace daemon
+
+const FIRST: str = "Night.1968.1080p.mkv"
+const SECOND_FILE: str = "Night.1968.720p.mkv"
+
+/// Night of the Living Dead on the TV from the first of two sources, twenty minutes in. No one shares the second until the
+/// swarm publishes it.
+fn twenty_minutes_on(ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served, daemon.cast.Stage } fails { core.Error } {
+    swarm.publish(full_hd())
+    expect(cast_on(ctx, the_night()?)?.download == hex_of(full_hd()))
+    let _ = at_position(ctx, 1200)?
+}
+
+fn hex_of(t: daemon.fake.TorrentFile) -> Option<str> { .Some(t.info_hash.id().hex()) }
+
+fn switched(ctx: Ctx, to: daemon.fake.TorrentFile) -> core.Cast fails { core.Error } { ctx.casts.switch_to(.None, .Some(.Torrent(to.info_hash.id())))? }
+
+/// Waits until the TV is told to play the second source.
+fn second_on_screen() needs { daemon.cast.Stage, std.sys.Clock } fails { core.Error } {
+    telly_until("the new source", { => daemon.cast.Stage.screen().uri.ends_with("/$SECOND_FILE") })?
+}
+
+@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
+@tag("home")
+@timeout(ms: 60000)
+test "a switch over the network plays the old source until the new one starts, and goes on from the same place" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try switch_goes_on(r, ctx, swarm, t) })? })? } }
+}
+
+fn switch_goes_on(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
+    twenty_minutes_on(ctx, swarm)?
+    swarm.publish(hd_ready())
+    swarm.set_rate(0)
+    expect(switched(ctx, hd_ready())?.switching == .Some(.Torrent(hd_ready().info_hash.id())))
+    nap(1500)
+    let waiting = at_position(ctx, 1230)?
+    // It plays on.
+    expect(waiting.state == .Playing && waiting.download == hex_of(full_hd()) && daemon.cast.files_sent() == [FIRST])
+
+    swarm.set_rate(100 * GI)
+    second_on_screen()?
+    let after = cast_until(ctx, "the switch", { c => c.switching.is_none() })?
+    expect(after.download == hex_of(hd_ready()) && after.switch_error.is_none())
+    telly_until("the seek to the same place", { => sent_actions().contains("Seek") })?
+    expect(sent_body("Seek").contains("<Target>0:20:30</Target>") && !sent_actions().contains("Stop"))
+    let _ = cast_until(ctx, "the place", { c => c.position == .Some(1230.0) })?
+    let _ = control(ctx, .Stop)?
+    expect(kept_place(ctx)? == length_in(1230.0))
+}
+
+@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
+@tag("home")
+@timeout(ms: 60000)
+test "a source the TV refuses over the network gives way to the one it played" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try switch_refused(r, ctx, swarm, t) })? })? } }
+}
+
+fn switch_refused(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
+    twenty_minutes_on(ctx, swarm)?
+    daemon.cast.Stage.way("refuses", "720p.mkv")
+    swarm.publish(hd_ready())
+    let _ = switched(ctx, hd_ready())?
+    let back = cast_until(ctx, "the old source again", { c => c.switch_error.is_some() })?
+    expect(back.download == hex_of(full_hd()) && back.switching.is_none())
+    let _ = cast_until(ctx, "the old source playing", { c => c.state == .Playing })?
+    telly_until("the seek to where it was", { => sent_actions().contains("Seek") })?
+    expect(sent_body("Seek").contains("<Target>0:20:00</Target>"))
+    let told = daemon.cast.files_sent()
+    expect(told[told.len() - 1] == FIRST)
+    let _ = control(ctx, .Stop)?
+    expect(kept_place(ctx)? == length_in(1200.0))
+}
+
+@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
+@tag("home")
+@timeout(ms: 60000)
+test "a source the TV takes over the network and does not play gives way to the one it played" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try switch_unplayed(r, ctx, swarm, t) })? })? } }
+}
+
+fn switch_unplayed(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
+    twenty_minutes_on(ctx, swarm)?
+    daemon.cast.Stage.way("cannot_play", "720p.mkv")
+    swarm.publish(hd_ready())
+    let _ = switched(ctx, hd_ready())?
+    second_on_screen()?
+    nap(8000)
+    let back = cast_until(ctx, "the old source again", { c => c.switch_error.is_some() })?
+    expect(back.download == hex_of(full_hd()))
+    expect(match back.switch_error { .Some(e) => e.message == "Fake TV took the new source but did not play it", .None => false })
+    let _ = cast_until(ctx, "the old source playing", { c => c.state == .Playing })?
+    expect(daemon.cast.files_sent() == [FIRST, SECOND_FILE, FIRST])
+    let _ = control(ctx, .Stop)?
+    expect(kept_place(ctx)? == length_in(1200.0))
+}
+
+@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
+@tag("home")
+@timeout(ms: 60000)
+test "a second switch over the network right after the first gives way to the source that played last" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try switch_twice(r, ctx, swarm, t) })? })? } }
+}
+
+fn switch_twice(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
+    twenty_minutes_on(ctx, swarm)?
+    swarm.publish(hd_ready())
+    let _ = switched(ctx, hd_ready())?
+    let _ = cast_until(ctx, "the first switch", { c => c.switching.is_none() && c.download == hex_of(hd_ready()) })?
+
+    daemon.cast.Stage.way("cannot_play", "1080p.mkv")
+    let _ = switched(ctx, full_hd())?
+    let after = cast_until(ctx, "the way back", { c => c.switch_error.is_some() && c.state == .Playing })?
+    expect(after.download == hex_of(hd_ready()) && daemon.cast.files_sent() == [FIRST, SECOND_FILE, FIRST, SECOND_FILE])
+}
+
+@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
+@tag("home")
+@timeout(ms: 60000)
+test "a switch over the network given up, or to a source that does not start, leaves the cast as it was" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try switch_given_up(r, ctx, swarm, t) })? })? } }
+}
+
+fn switch_given_up(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
+    twenty_minutes_on(ctx, swarm)?
+    let _ = switched(ctx, hd_ready())?
+    let kept_on = ctx.casts.switch_to(.None, .None)?
+    expect(kept_on.switching.is_none() && kept_on.download == hex_of(full_hd()))
+    swarm.publish(hd_ready())
+    nap(2000)
+    // A switch given up never reaches the TV.
+    expect(daemon.cast.files_sent() == [FIRST])
+
+    daemon.cast.Stage.way("cannot_play", "720p.mkv")
+    let _ = switched(ctx, hd_ready())?
+    second_on_screen()?
+    let _ = cast_until(ctx, "the new source starting", { c => c.state == .Loading })?
+    expect(ctx.casts.switch_to(.None, .None)?.switching.is_none())
+    let back = cast_until(ctx, "the source before", { c => c.state == .Playing })?
+    expect(back.download == hex_of(full_hd()) && back.switch_error.is_none())
+    expect(daemon.cast.files_sent() == [FIRST, SECOND_FILE, FIRST])
+
+    let _ = switched(ctx, made(0xc3, "Something.Else.2001", [("Else.mkv", MI)]))?
+    let refused = cast_until(ctx, "a switch that failed", { c => c.switch_error.is_some() })?
+    expect(refused.state == .Playing && refused.download == hex_of(full_hd()) && daemon.cast.files_sent().len() == 3)
+    let _ = control(ctx, .Stop)?
+}
+
+@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
+@tag("home")
+@timeout(ms: 60000)
+test "a switch over the network given up never puts its source back on when the one before fails" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try switch_stays_up(r, ctx, swarm, t) })? })? } }
+}
+
+fn switch_stays_up(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
+    twenty_minutes_on(ctx, swarm)?
+    swarm.publish(hd_ready())
+    daemon.cast.Stage.way("cannot_play", "720p.mkv")
+    let _ = switched(ctx, hd_ready())?
+    second_on_screen()?
+    let _ = cast_until(ctx, "the new source starting", { c => c.state == .Loading })?
+
+    daemon.cast.Stage.way("refuses", "1080p.mkv")
+    let _ = ctx.casts.switch_to(.None, .None)?
+    let over = cast_until(ctx, "the end", { c => c.ended() })?
+    expect(match over.state { .Ended { error } => error.is_some(), _ => false })
+    let told = [name.clone() for name in daemon.cast.files_sent() if name == SECOND_FILE]
+    expect(told.len() == 1)
+}

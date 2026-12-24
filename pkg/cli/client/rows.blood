@@ -1,0 +1,124 @@
+/// Cells, rows and short IDs that more than one command prints.
+namespace cli.client
+
+/// The short ID of each of `ids`, long enough to tell them apart.
+pub fn short_ids(ids: Vec<core.TorrentId>) -> Vec<str> { core.shortest_unique_prefixes(ids, core.SHORT_ID) }
+
+/// The short ID of each search result. Torrents and locators are told apart by the `u`, so each kind is short among
+/// its own.
+pub fn release_ids(releases: Vec<core.Release>) -> Vec<str> {
+    let torrents: Vec<core.TorrentId> = []
+    let locators: Vec<core.TorrentId> = []
+    for r in releases { match r.id { .Torrent(id) => torrents.push(id), .Locator(bytes) => locators.push(core.TorrentId { bytes }) } }
+    let (of_torrents, of_locators) = (short_ids(torrents), short_ids(locators))
+    let (torrent, locator) = (0u64, 0u64)
+    let out: Vec<str> = []
+    for r in releases {
+        match r.id {
+            .Torrent(_) => { out.push(of_torrents[torrent].clone()); torrent += 1 }
+            .Locator(_) => { out.push("u${of_locators[locator]}"); locator += 1 }
+        }
+    }
+    out
+}
+
+pub fn short_ref(id: str) -> str {
+    let lead: u64 = if id.starts_with("u") { 1 } else { 0 }
+    id[0..std.num.min<u64>(id.len(), lead + core.SHORT_ID)].clone()
+}
+
+/// A search result as a row: its ID, seeds, size, quality, age, source, flags, and name.
+pub fn release_row(r: core.Release, id: str, video: bool, now: i64) -> Vec<cli.output.Cell> {
+    let source = match r.sources.len() { 0 => cli.output.NONE, 1 => r.sources[0].clone(), n => "${r.sources[0]}+${n - 1}" }
+    let quality = r.quality().text()
+    let unknown = if video || r.category == Option.Some(core.Category.Video) { cli.output.UNKNOWN } else { cli.output.NONE }
+    let flags = core.text.join([f.short() for f in r.flags], ",")
+    [
+        cli.output.styled(id, .Accent),
+        cli.output.cell(match r.seeders { .Some(n) => "$n", .None => cli.output.UNKNOWN }),
+        cli.output.cell(cli.output.size(r.size)),
+        if quality == "" { cli.output.styled(unknown, .Muted) } else { cli.output.cell(quality) },
+        cli.output.cell(cli.output.age(r.published, now)),
+        cli.output.styled(source, .Muted),
+        if flags == "" { cli.output.styled(cli.output.NONE, .Muted) } else { cli.output.styled(flags, .Mint) },
+        cli.output.cell(r.name),
+    ]
+}
+
+pub fn ranked_for(p: core.Profile) -> str {
+    match p.overrides() { .Some(o) => "${p.describe()} · overrides: $o", .None => p.describe() }
+}
+
+pub fn selection(s: core.Selection) -> str {
+    match s { .All => "all", .Patterns(list) => core.text.join([core.text.sanitize(p) for p in list], " ") }
+}
+
+pub fn state_cell(s: core.JobStatus) -> cli.output.Cell {
+    cli.output.styled(s.name(), match s {
+        .Downloading | .Metadata | .Checking | .Done { .. } => .Mint,
+        .Queued | .Paused => .Accent,
+        .Error { .. } => .Error,
+    })
+}
+
+/// The state a person reads for a download: `waiting` while the network interface it needs is down, else its status.
+pub fn state_name(job: core.Job) -> str { if job.waiting_for.is_some() { "waiting" } else { job.status.name() } }
+
+pub fn job_state_cell(job: core.Job) -> cli.output.Cell {
+    if job.waiting_for.is_some() { cli.output.styled(state_name(job), .Accent) } else { state_cell(job.status) }
+}
+
+/// The line that says why downloads wait, once for all of them.
+pub fn waiting_line(jobs: [core.Job]) -> Option<str> {
+    for job in jobs {
+        if job.waiting_for is .Some(name) { return .Some("waiting for ${core.text.sanitize(name)}, the torrent_interface in config.yaml, to come up") }
+    }
+    .None
+}
+
+pub fn next_for_stopped(s: core.JobStatus, id: str) -> Option<str> {
+    match s {
+        .Error { error } => if error.next.is_some() { error.next.clone() } else if error.code == .TooLarge { .None } else { .Some("torrential resume $id") },
+        .Paused => .Some("torrential resume $id"),
+        _ => .None,
+    }
+}
+
+pub fn is_downloading(job: core.Job) -> bool { job.status is .Downloading && job.waiting_for.is_none() }
+
+pub fn job_row(id: str, job: core.Job) -> Vec<cli.output.Cell> {
+    let active = job.status is .Metadata | .Checking | .Downloading
+    let downloading = is_downloading(job)
+    [
+        cli.output.styled(id, .Accent),
+        job_state_cell(job),
+        cli.output.cell(cli.output.percent(job.progress)),
+        cli.output.cell(cli.output.size(job.progress.size)),
+        cli.output.cell(if downloading { core.units.rate(job.progress.down_rate) } else { cli.output.NONE }),
+        cli.output.cell(if active { "${job.progress.peers}" } else { cli.output.NONE }),
+        cli.output.cell(if downloading { cli.output.eta(job.progress.eta) } else { cli.output.NONE }),
+        cli.output.cell_or_unknown(job.name),
+    ]
+}
+
+/// The `get` that starts this download as it was asked for.
+pub fn rerun_get(id: str, s: core.Selection, dir: Option<str>) -> str {
+    let out = "torrential get $id"
+    if s is .Patterns(list) { for p in list { out.push(" --files ${cli.output.shell_word(core.text.sanitize(p))}") } }
+    if dir is .Some(d) { out.push(" --dir $d") }
+    out
+}
+
+pub fn failed_sources(reports: Vec<core.SourceReport>) -> Vec<str> {
+    [
+        "${s.source}: ${cli.output.source_outcome(s.outcome)}" for s in reports if !s.outcome.is_ok()
+    ]
+}
+
+/// Seconds as a player's clock, or `?` for a value no clock shows.
+pub fn clock(seconds: f64) -> str {
+    if !(seconds >= 0.0) || seconds >= 18446744073709551616.0 { return cli.output.UNKNOWN }
+    let whole = std.f64.trunc(seconds)
+    let up: u64 = if std.f64.round_ties_even((seconds - whole) * 1000000000.0) >= 1000000000.0 { 1 } else { 0 }
+    core.units.clock(whole.to_u64() + up)
+}

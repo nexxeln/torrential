@@ -1,0 +1,18 @@
+namespace tui
+
+@derive(Copy, Eq, Show)
+pub enum ColorMode {
+    TrueColor,
+    Ansi256,
+    Ansi16,
+    NoColor,
+}
+
+/// The colours a terminal takes, from what `var` says of its environment.
+pub fn ColorMode.detect(env: (str) -> Option<str>) -> ColorMode {
+    if (env("NO_COLOR") ?? "").len() > 0 { return .NoColor }
+    let depth = env("COLORTERM") ?? ""
+    if depth == "truecolor" || depth == "24bit" { return .TrueColor }
+    let term = env("TERM") ?? ""
+    if term.contains("256color") { .Ansi256 } else if term == "dumb" { .NoColor } else { .Ansi16 }
+}

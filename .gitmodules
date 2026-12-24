@@ -1,3 +1,6 @@
 [submodule "vendor/libtorrent"]
 	path = vendor/libtorrent
 	url = https://github.com/arvidn/libtorrent.git
+[submodule "vendor/btorrent"]
+	path = vendor/btorrent
+	url = https://github.com/nexxeln/btorrent.git

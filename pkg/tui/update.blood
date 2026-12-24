@@ -1,0 +1,803 @@
+/// What each key, answer and moment does to the state of the downloads page, and what it asks for.
+namespace tui
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Quit,
+    Help,
+    Search,
+    Titles,
+    Downloads,
+    Results,
+    NextSection,
+    PreviousSection,
+    Back,
+    Move(Move),
+    Open,
+    Collapse,
+    Download,
+    Play,
+    Sort,
+    TogglePause,
+    Verify,
+    Remove,
+    OpenFolder,
+    CopyPath,
+    Pick,
+    PickAll,
+    Ranking,
+    Upgrade,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Move { Up, Down, PageUp, PageDown, First, Last }
+
+/// How far a move goes, with `page` rows to a page.
+pub fn Move.by(m: Move, page: i64) -> i64 {
+    match m {
+        .Up => -1,
+        .Down => 1,
+        .PageUp => -page,
+        .PageDown => page,
+        .First => std.i64.MIN / 2,
+        .Last => std.i64.MAX / 2,
+    }
+}
+
+/// A part of the downloads page that Tab goes to.
+@derive(Copy, Eq, Show)
+enum Section { Query, Downloads, Results }
+
+const RESULT_LIMIT: u16 = 50
+
+/// Takes in `msg`, and returns what to do about it. `now` and `clock` are set before.
+pub fn State.update(mut s: State, move msg: Msg) -> Vec<Effect> {
+    let before = s.anchor()
+    let expired = match s.toast { .Some(t) => t.until <= s.now, .None => false }
+    if expired { s.toast = .None }
+    let effects = s.prefetch_due()
+    for e in move s.take_in(move msg) { effects.push(move e) }
+    s.plan_prefetch()
+    s.settle(before)
+    s.settle_titles()
+    effects
+}
+
+fn State.take_in(mut s: State, move msg: Msg) -> Vec<Effect> {
+    match move msg {
+        .Key(key) => return s.key(key),
+        .Watch(event) => return s.watch(move event),
+        .Files { item, result } => return s.files_arrived(item, move result),
+        .Started { release, result } => return s.started(release, move result),
+        .Changed { id, action, result } => s.changed(id, action, result),
+        .Saved { edit, result } => return s.saved(edit, move result),
+        .Resize(w, h) => s.size = (w, h),
+        .Tick => {}
+        .WatchLost(error) => {
+            if !(s.engine is .Unreachable(_)) { s.say(.Error, "Cannot reach the engine: ${error.message}") }
+            s.engine = .Unreachable(move error)
+        }
+        .FreeSpace(free) => s.free_space = free,
+        .SearchUpdate { search, result, pending } => s.merge(search, move result, .Running(move pending)),
+        .SearchDone { search, result } => match move result {
+            .Ok(result) => s.merge(search, move result, .Done),
+            .Err(error) => s.search_failed(search, move error),
+        },
+        .Played(result) => match result {
+            .Ok(player) => s.say(.Success, "Playing in $player"),
+            .Err(error) => s.say(.Error, "Playback failed: ${error.message}"),
+        },
+        .Preferences(preferences) => if s.preferences.is_none() { s.preferences = .Some(move preferences) },
+        .Machine(machine) => if s.machine.is_none() { s.machine = .Some(move machine) },
+        .NewerVersion(latest) => if s.upgrade.is_none() { s.upgrade = .Some(.Available(move latest)) },
+        .Upgraded(result) => s.upgraded(result),
+        .Home { ask, result } => s.home_arrived(ask, move result),
+        .FoundTitles { search, result } => s.titles_found(search, move result),
+        .Title { ask, result } => s.title_arrived(ask, move result),
+        .PlayStep(step) => s.play_step(step),
+        .TitlePlayed(result) => s.title_played(move result),
+    }
+    []
+}
+
+/// A result's files are fetched once the cursor stays on it, when a file says what they are without peers.
+fn State.plan_prefetch(mut s: State) {
+    let wanted: Option<core.ReleaseId> = .None
+    if s.cursor is .Some(.Result(id)) {
+        if s.focus != .Query && !s.files.contains(id) {
+            if s.release(id) is .Some(r) { if r.torrent_url.is_some() { wanted = .Some(id) } }
+        }
+    }
+    let .Some(id) = wanted else {
+        s.prefetch = .None
+        return
+    }
+    if s.prefetch is .Some(p) { if p.0 == id { return } }
+    s.prefetch = .Some((id, s.now + PREFETCH_AFTER))
+}
+
+fn State.prefetch_due(mut s: State) -> Vec<Effect> {
+    let .Some(p) = s.prefetch else { return [] }
+    if p.1 > s.now { return [] }
+    s.prefetch = .None
+    s.files.insert(p.0, .Loading { since: s.now, then_download: false })
+    [.Files(.Result(p.0))]
+}
+
+/// The item under the cursor, and the row of the screen it is on.
+fn State.anchor(s: State) -> Option<(Item, i32)> {
+    if s.ranking.is_some() { return .None }
+    let .Some(item) = s.cursor else { return .None }
+    match tui.layout.measure(s, tui.layout.list_height(s), .Some(item)).item {
+        .Some(at) => .Some((item, at.0.to_i32() - s.scroll.to_i32())),
+        .None => .None,
+    }
+}
+
+/// Scrolls so that the cursor shows, and so that the item under it stays on its row while others come and go.
+fn State.settle(mut s: State, before: Option<(Item, i32)>) {
+    let viewport = tui.layout.list_height(s)
+    if s.in_tree() { s.edit_tree { mut t => t.settle(tui.layout.tree_rows(t.visible().len(), viewport)) } }
+    if s.cursor is .Some(.Download(id)) {
+        if tui.layout.in_files(s, id) {
+            if s.job(id) is .Some(i) {
+                let rows = tui.layout.download_file_rows(s, s.downloads[i], viewport).0
+                s.download_files.modify(id) { mut files => files.settle(rows) }
+            }
+        }
+    }
+    let page = tui.layout.measure(s, viewport, s.cursor)
+    let scroll = s.scroll.to_i32()
+    if before is .Some(b) {
+        if page.item is .Some(l) && s.cursor == Option.Some(b.0) { scroll = l.0.to_i32() - b.1 }
+    }
+    s.scroll = tui.layout.settle(page.total, if s.ranking.is_some() { page.ranking } else { page.item }, scroll, viewport)
+}
+
+fn State.key(mut s: State, key: Key) -> Vec<Effect> {
+    if key.released { return [] }
+    s.touched = true
+    s.follow_top = false
+    if key.ctrl && key.code is .Char('c') {
+        s.quit = true
+        return []
+    }
+    if s.confirm is .Some(id) { return s.confirm_key(id, key) }
+    if s.ranking.is_some() { return s.ranking_key(key) }
+    if key.code is .F(1) { return s.act(.Help) }
+    if s.page == .Titles { return s.titles_key(key) }
+    if s.focus == .Query { return s.query_key(key) }
+    match s.binding(key) { .Some(action) => s.act(action), .None => [] }
+}
+
+fn State.binding(s: State, key: Key) -> Option<Action> {
+    if key.ctrl || key.alt { return .None }
+    let download = s.cursor is .Some(.Download(_))
+    let picking = s.focus == .Files && !download
+    match key.code {
+        .Char('q') => .Some(.Quit),
+        .Char('?') => .Some(.Help),
+        .Char('/') => .Some(.Search),
+        .Char('t') => .Some(.Titles),
+        .Char('d') => .Some(.Downloads),
+        .Char('r') => .Some(.Results),
+        .Tab => .Some(.NextSection),
+        .BackTab => .Some(.PreviousSection),
+        .Esc => .Some(.Back),
+        .Down | .Char('j') => .Some(.Move(.Down)),
+        .Up | .Char('k') => .Some(.Move(.Up)),
+        .PageDown => .Some(.Move(.PageDown)),
+        .PageUp => .Some(.Move(.PageUp)),
+        .Home | .Char('g') => .Some(.Move(.First)),
+        .End | .Char('G') => .Some(.Move(.Last)),
+        .Enter if picking && s.tree_ready() => .Some(.Download),
+        .Enter | .Right | .Char('l') => .Some(.Open),
+        .Left | .Char('h') => .Some(.Collapse),
+        .Char(' ') if picking => .Some(.Pick),
+        .Char('a') if picking => .Some(.PickAll),
+        .Char('D') => .Some(.Download),
+        .Char('P') => .Some(.Play),
+        .Char('s') => .Some(.Sort),
+        .Char('S') => .Some(.Ranking),
+        .Char('U') => .Some(.Upgrade),
+        .Char(' ') | .Char('p') if download => .Some(.TogglePause),
+        .Char('v') if download => .Some(.Verify),
+        .Char('x') if download => .Some(.Remove),
+        .Char('o') if download => .Some(.OpenFolder),
+        .Char('y') if download => .Some(.CopyPath),
+        _ => .None,
+    }
+}
+
+pub fn State.act(mut s: State, action: Action) -> Vec<Effect> {
+    match action {
+        .Quit => s.quit = true,
+        .Help => s.help = !s.help,
+        .Search => {
+            s.focus = .Query
+            s.query.caret = std.text.char_count(s.query.text)
+        }
+        .Titles => return s.show_titles(),
+        .Downloads => return s.enter(.Downloads),
+        .Results => return s.enter(.Results),
+        .NextSection => return s.cycle(1),
+        .PreviousSection => return s.cycle(-1),
+        .Back => s.back(),
+        .Move(m) => return s.move_cursor(m),
+        .Open => return s.open(),
+        .Collapse => {
+            if s.in_tree() {
+                s.edit_tree { mut t => t.fold() }
+            } else if s.focus == .Files {
+                s.focus = .List
+            } else {
+                s.collapsed = true
+            }
+        }
+        .Download => if s.cursor is .Some(.Result(id)) { return s.download(id) },
+        .Play => if s.cursor is .Some(item) {
+            s.say(.Info, "Starting the player…")
+            return [.Play(item)]
+        },
+        .Sort => {
+            s.sort = s.sort.next()
+            s.say(.Info, "Sorted by ${s.sort.label()}")
+        }
+        .TogglePause => if s.selected_job() is .Some(i) {
+            let id = s.downloads[i].id
+            if s.downloads[i].status is .Done { .. } {
+                s.say(.Info, "This download is done.")
+                return []
+            }
+            return s.job_action(id, if s.downloads[i].status is .Paused | .Error { .. } { .Resume } else { .Pause })
+        },
+        .Verify => if s.selected_job() is .Some(i) { return s.job_action(s.downloads[i].id, .Verify) },
+        .Remove => if s.selected_job() is .Some(i) { s.confirm = .Some(s.downloads[i].id) },
+        .OpenFolder => if s.selected_job() is .Some(i) {
+            let dir = s.downloads[i].dir.clone()
+            s.say(.Info, "Opened ${tui.format.home_path(dir, s.home)}")
+            return [.Open(dir)]
+        },
+        .CopyPath => if s.selected_job() is .Some(i) {
+            let path = match s.downloads[i].path { .Some(p) => p.clone(), .None => s.downloads[i].dir.clone() }
+            s.say(.Success, "Copied path")
+            return [.Copy(path)]
+        },
+        .Pick => if s.in_tree() { s.edit_tree { mut t => t.toggle() } },
+        .PickAll => if s.in_tree() { s.edit_tree { mut t => t.toggle_all() } },
+        .Ranking => {
+            s.ranking = .Some(Ranking.new(match s.preferences { .Some(p) => p.clone(), .None => core.Preferences {} }))
+            s.help = false
+            s.focus = .List
+        }
+        .Upgrade => {
+            // An update that is on its way or done is forgotten here, as in 0.8.1.
+            if s.upgrade.take() is .Some(.Available(latest)) {
+                s.upgrade = .Some(.Installing(latest.clone()))
+                return [.Upgrade]
+            }
+        }
+    }
+    []
+}
+
+fn State.upgraded(mut s: State, result: Result<Option<str>, core.Error>) {
+    match result {
+        .Ok(.Some(_)) => {
+            s.upgrade = .Some(.Installed)
+            s.quit = true
+        }
+        .Ok(.None) => {
+            s.upgrade = .None
+            s.say(.Info, "torrential is up to date.")
+        }
+        .Err(error) => {
+            if s.upgrade.take() is .Some(.Installing(latest)) { s.upgrade = .Some(.Available(latest.clone())) }
+            s.say(.Error, "Update failed: ${error.message}")
+        }
+    }
+}
+
+fn State.ranking_key(mut s: State, key: Key) -> Vec<Effect> {
+    let .Some(ranking) = s.ranking.take() else { return [] }
+    match key.code {
+        .Char('q') => s.quit = true,
+        .Up | .Char('k') => ranking.move_row(-1),
+        .Down | .Char('j') => ranking.move_row(1),
+        .Left | .Char('h') => ranking.choose(-1),
+        .Right | .Char('l') => ranking.choose(1),
+        .Enter => return if ranking.picks != ranking.saved { [.SavePreferences(ranking.edit())] } else { [] },
+        .Esc | .Char('S') => return [],
+        _ => {}
+    }
+    s.ranking = .Some(move ranking)
+    []
+}
+
+/// Says what was saved, and searches again to rank with it. Words typed since the last search stay.
+fn State.saved(mut s: State, edit: Edit, move result: Result<core.Preferences, core.Error>) -> Vec<Effect> {
+    match move result {
+        .Ok(preferences) => s.preferences = .Some(move preferences),
+        .Err(error) => {
+            s.say(.Error, "Save failed: ${error.message}")
+            return []
+        }
+    }
+    let changes = edit.changes()
+    let texts: Vec<str> = []
+    let n = changes.len()
+    while n > 0 {
+        let listed = core.text.join(changes.slice(0, n), ", ")
+        texts.push(if n == changes.len() { "Saved $listed." } else { "Saved $listed and ${changes.len() - n} more." })
+        n -= 1
+    }
+    texts.push("Saved ${core.units.count(changes.len(), "change")}.")
+    let room: u16 = match tui.layout.screen(s.size) { .Some(screen) => screen.right - screen.at.content - 16, .None => 0 }
+    s.say(.Success, tui.format.first_fit(texts, room.to_u64()) ?? "Saved.")
+    let text = match s.search { .Some(search) => search.text.clone(), .None => return [] }
+    let typed: Option<Input> = if s.filtering() { .Some(s.query.clone()) } else { .None }
+    let effects = s.search_for(text)
+    if typed is .Some(query) { s.query = query.clone() }
+    effects
+}
+
+/// Where the download under the cursor is in `downloads`.
+fn State.selected_job(s: State) -> Option<u64> { match s.cursor { .Some(.Download(id)) => s.job(id), _ => .None } }
+
+/// Whether the result under the cursor shows its files.
+fn State.tree_ready(s: State) -> bool {
+    let .Some(.Result(id)) = s.cursor else { return false }
+    match s.files.get_view(id) { .Some(files) => files is .Ready(_), .None => false }
+}
+
+/// Whether the cursor is in a file tree.
+fn State.in_tree(s: State) -> bool { s.focus == .Files && s.tree_ready() }
+
+/// Changes the file tree of the result under the cursor.
+fn State.edit_tree(mut s: State, f: (mut Tree) -> ()) {
+    let .Some(.Result(id)) = s.cursor else { return }
+    let files = s.files.remove(id)
+    if move files is .Some(.Ready(tree)) {
+        f(mut tree)
+        s.files.insert(id, .Ready(move tree))
+    }
+}
+
+fn State.back(mut s: State) {
+    if s.help {
+        s.help = false
+    } else if s.focus == .Files {
+        s.focus = .List
+    } else {
+        let _ = s.act(.Search)
+    }
+}
+
+fn State.select(mut s: State, item: Item) -> Vec<Effect> {
+    s.focus = .List
+    if s.cursor == Option.Some(item) { return [] }
+    s.cursor = .Some(item)
+    s.collapsed = false
+    s.follow_top = false
+    s.resort()
+    match item { .Download(id) => s.refresh_files(id, true), .Result(_) => [] }
+}
+
+fn State.move_cursor(mut s: State, m: Move) -> Vec<Effect> {
+    let delta = m.by(10)
+    if s.in_tree() {
+        s.edit_tree { mut t => t.move_by(delta) }
+        return []
+    }
+    if s.focus == .Files && s.cursor is .Some(.Download(id)) {
+        if s.download_files.modify(id, { mut files => files.move_by(delta) }) { return [] }
+    }
+    let items = s.items()
+    if items.is_empty() { return [] }
+    let last = items.len() - 1
+    let at: Option<u64> = match s.cursor { .Some(c) => try items.index_of(c), .None => .None }
+    let to: u64 = match at {
+        .None => if m == .Last { last } else { 0 },
+        .Some(at) => match m {
+            .First => 0,
+            .Last => last,
+            .Down => std.num.min(at + 1, last),
+            .Up => at.saturating_sub(1),
+            .PageDown => s.page_from(items, at, true),
+            .PageUp => s.page_from(items, at, false),
+        },
+    }
+    s.select(items[to])
+}
+
+/// The item a page below the one at `at`, or a page above it, by the rows they are on.
+fn State.page_from(s: State, items: Vec<Item>, at: u64, down: bool) -> u64 {
+    let viewport = tui.layout.list_height(s)
+    let placed = tui.layout.blocks(s, viewport)
+    let from = match tui.layout.measure(s, viewport, .Some(items[at])).item { .Some(l) => l.0.to_i32(), .None => return at }
+    let page = std.num.max(viewport.to_i32() - 2, 1)
+    let target = if down { from + page } else { from - page }
+    let found: u64 = if down { at } else { 0 }
+    // The rows have the items in their order, and leave out those that are folded away.
+    let i: u64 = 0
+    for b in placed {
+        let item: Item = match b.block { .Download(id) => .Download(id), .Result(id) => .Result(id), _ => continue }
+        while items[i] != item { i += 1 }
+        let top = b.top.to_i32()
+        if down && top <= target { found = i }
+        if !down && top >= target {
+            found = i
+            break
+        }
+    }
+    let to = if down { std.num.max(found, at + 1) } else { std.num.min(found, at.saturating_sub(1)) }
+    std.num.min(to, items.len() - 1)
+}
+
+fn State.cycle(mut s: State, step: i64) -> Vec<Effect> {
+    let sections: Vec<Section> = [.Query]
+    if !s.downloads.is_empty() { sections.push(.Downloads) }
+    if !s.results().is_empty() { sections.push(.Results) }
+    let here: Section = match s.cursor {
+        _ if s.focus == .Query => .Query,
+        .None => .Query,
+        .Some(.Download(_)) => .Downloads,
+        .Some(.Result(_)) => .Results,
+    }
+    let n = sections.len().to_i64()
+    let at = (sections.index_of(here) ?? 0).to_i64()
+    s.enter(sections[((at + step + n) % n).to_u64()])
+}
+
+fn State.enter(mut s: State, section: Section) -> Vec<Effect> {
+    match section {
+        .Query => {
+            s.act(.Search)
+            []
+        }
+        .Downloads => {
+            if s.downloads.is_empty() {
+                s.say(.Info, "No downloads yet. Press / to search.")
+                return []
+            }
+            s.resort()
+            s.select(.Download(s.downloads[0].id))
+        }
+        .Results => {
+            let ids = s.result_ids()
+            if ids.is_empty() {
+                s.say(.Info, "No results yet. Press / to search.")
+                return []
+            }
+            s.select(.Result(ids[0]))
+        }
+    }
+}
+
+fn State.open(mut s: State) -> Vec<Effect> {
+    if s.in_tree() {
+        s.edit_tree { mut t => t.unfold() }
+        return []
+    }
+    if s.collapsed {
+        s.collapsed = false
+        return []
+    }
+    match s.cursor {
+        .Some(.Result(id)) => s.open_files(id, false),
+        .Some(.Download(id)) => {
+            let several = match s.download_files.get_view(id) { .Some(f) => f.picked().len() > 1, .None => false }
+            if several { s.focus = .Files }
+            []
+        }
+        .None => [],
+    }
+}
+
+/// Goes into a result's files, which are fetched first, or stays and downloads them once they are here.
+fn State.open_files(mut s: State, id: core.ReleaseId, then_download: bool) -> Vec<Effect> {
+    s.collapsed = false
+    let known: Option<Files> = s.files.lookup(id)
+    if known is .Some(.Ready(_)) {
+        s.focus = .Files
+        return []
+    }
+    s.focus = if then_download { .List } else { .Files }
+    if known is .Some(.Loading { since, then_download: wants }) {
+        s.files.insert(id, .Loading { since, then_download: wants || then_download })
+        return []
+    }
+    s.files.insert(id, .Loading { since: s.now, then_download })
+    [.Files(.Result(id))]
+}
+
+fn State.download(mut s: State, id: core.ReleaseId) -> Vec<Effect> {
+    if s.files.get_view(id) is .Some(files) {
+        if files is .Ready(tree) {
+            if tree.picked_count() == 0 {
+                s.say(.Warning, "Nothing picked. Press space to pick a file.")
+                return []
+            }
+            // Explicit paths also let an existing download expand to every file.
+            let selection = tree.selection()
+            s.focus = .List
+            return [.Get { release: id, files: .Some(selection) }]
+        }
+    }
+    s.open_files(id, true)
+}
+
+fn State.job_action(mut s: State, id: core.TorrentId, action: core.JobAction) -> Vec<Effect> {
+    if s.pending.contains(id) { return [] }
+    s.pending.insert(id, action)
+    [.Job { id, action }]
+}
+
+fn State.query_key(mut s: State, key: Key) -> Vec<Effect> {
+    match key.code {
+        .Enter => return s.run_search(),
+        .Esc if s.help => s.help = false,
+        .Esc if !s.items().is_empty() => return s.enter_list(),
+        .Esc if s.query.text.is_empty() => return s.show_titles(),
+        .Down | .Tab => return s.enter_list(),
+        .BackTab => return s.cycle(-1),
+        .Esc => s.query = Input {},
+        _ => s.query.edit(key),
+    }
+    []
+}
+
+fn State.enter_list(mut s: State) -> Vec<Effect> {
+    let items = s.items()
+    if s.cursor is .Some(cursor) {
+        if items.contains(cursor) {
+            s.focus = .List
+            return match cursor { .Download(id) => s.refresh_files(id, true), .Result(_) => [] }
+        }
+    }
+    let ids = s.result_ids()
+    if !ids.is_empty() { return s.select(.Result(ids[0])) }
+    if items.is_empty() { [] } else { s.select(items[0]) }
+}
+
+fn State.run_search(mut s: State) -> Vec<Effect> {
+    let text = core.text.sanitize(core.text.trim(s.query.text))
+    if text.is_empty() { [] } else { s.search_for(text) }
+}
+
+fn State.search_for(mut s: State, text: str) -> Vec<Effect> {
+    let id = s.next_search
+    s.next_search += 1
+    s.search = .Some(Search { id, text: text.clone(), phase: .Running([]) })
+    s.query = Input.of(text)
+    s.files.clear()
+    s.sort = .BestMatch
+    s.focus = .List
+    s.follow_top = true
+    if s.cursor is .Some(.Result(_)) { s.cursor = .None }
+    [.Search { search: id, query: core.SearchQuery { limit: RESULT_LIMIT, ..core.SearchQuery.new(text) } }]
+}
+
+fn State.search_failed(mut s: State, id: u64, move error: core.Error) {
+    let .Some(search) = s.search.take() else { return }
+    if search.id == id { search.phase = .Failed(move error) }
+    s.search = .Some(move search)
+}
+
+fn State.merge(mut s: State, id: u64, move result: core.SearchResult, move phase: SearchPhase) {
+    let .Some(search) = s.search.take() else { return }
+    if search.id != id {
+        s.search = .Some(move search)
+        return
+    }
+    search.ranked_for = ranked_for(result)
+    search.phase = move phase
+    search.elapsed_ms = result.elapsed_ms
+    s.preferences = .Some(result.query.profile.preferences.clone())
+    if result.query.profile.detected is .Some(machine) { s.machine = .Some(machine.clone()) }
+    search.releases = move result.releases
+    search.sources = move result.sources
+    s.search = .Some(move search)
+    if s.follow_top && s.focus != .Query {
+        let ids = s.result_ids()
+        if !ids.is_empty() && s.cursor != Option.Some(Item.Result(ids[0])) {
+            s.cursor = .Some(.Result(ids[0]))
+            s.collapsed = false
+        }
+    }
+}
+
+fn State.watch(mut s: State, move event: core.Event) -> Vec<Effect> {
+    match move event {
+        .Snapshot { jobs } => {
+            let back = !(s.engine is .Ready)
+            s.engine = .Ready
+            s.note_arrivals(jobs)
+            s.downloads = move jobs
+            s.resort()
+            for id in s.pending.keys() { if s.job(id).is_none() { s.pending.remove(id) } }
+            let effects: Vec<Effect> = []
+            if !s.touched && s.focus == .Query && s.cursor.is_none() && !s.downloads.is_empty() {
+                effects = s.select(.Download(s.downloads[0].id))
+            }
+            effects.push(.FreeSpace)
+            if back && s.page == .Titles { effects.push(s.ask_home()) }
+            effects
+        }
+        .Job { job } => {
+            let id = job.id
+            s.note_arrival(job)
+            s.put_job(move job)
+            let effects: Vec<Effect> = []
+            if s.cursor == Option.Some(Item.Download(id)) && !s.collapsed { effects = s.refresh_files(id, false) }
+            let stale = match s.free_space_at { .Some(at) => s.now.saturating_sub(at) >= 5 * SECOND, .None => true }
+            if stale {
+                s.free_space_at = .Some(s.now)
+                effects.push(.FreeSpace)
+            }
+            effects
+        }
+        .Removed { id } => {
+            if core.TorrentId.of_hex(id) is .Some(id) { s.forget(id) }
+            []
+        }
+        .Heartbeat { .. } | .SearchUpdate { .. } => [],
+    }
+}
+
+/// Takes in a download as it is now. One that is already listed keeps its place, even where it no longer sorts.
+fn State.put_job(mut s: State, move job: core.Job) {
+    match s.job(job.id) {
+        .Some(i) => s.downloads[i] = move job,
+        .None => {
+            s.downloads.push(move job)
+            s.resort()
+        }
+    }
+}
+
+/// Drops a download. The cursor goes to the item after it, or before it at the end.
+fn State.forget(mut s: State, id: core.TorrentId) {
+    if s.cursor == Option.Some(Item.Download(id)) {
+        let items = s.items()
+        let at = items.index_of(.Download(id)) ?? 0
+        s.cursor = if at + 1 < items.len() { .Some(items[at + 1]) } else if at > 0 { .Some(items[at - 1]) } else { .None }
+        s.collapsed = false
+    }
+    s.downloads.retain({ j => j.id != id })
+    s.download_files.remove(id)
+    s.pending.remove(id)
+    s.arrived.remove(id)
+    s.resort()
+}
+
+/// Asks for a download's files, at most once a second, and only while they change or as the cursor comes to it.
+fn State.refresh_files(mut s: State, id: core.TorrentId, just_selected: bool) -> Vec<Effect> {
+    let i = match s.job(id) { .Some(i) => i, .None => return [] }
+    if s.downloads[i].progress.size.is_none() { return [] }
+    let changing = s.downloads[i].status is .Downloading | .Checking
+    if s.download_files.get_view(id) is .Some(f) {
+        if !(just_selected || changing) || s.now.saturating_sub(f.asked) < SECOND { return [] }
+    }
+    let now = s.now
+    if !s.download_files.modify(id, { mut f => f.asked = now }) { s.download_files.insert(id, DownloadFiles { asked: now }) }
+    [.Files(.Download(id))]
+}
+
+fn State.files_arrived(mut s: State, item: Item, move result: Result<core.FilesReply, core.Error>) -> Vec<Effect> {
+    let id = match item {
+        .Result(id) => id,
+        .Download(id) => {
+            if result is .Ok(reply) { s.download_files.modify(id) { mut f => f.files = reply.files.clone() } }
+            return []
+        }
+    }
+    let known: Option<Files> = s.files.lookup(id)
+    if known is .Some(.Ready(_)) { return [] }
+    let then_download = known is .Some(.Loading { then_download: true, .. })
+    match move result {
+        .Ok(reply) => {
+            let name = reply.name.clone()
+            if name.is_none() { if s.release(id) is .Some(r) { name = .Some(r.name.clone()) } }
+            s.files.insert(id, .Ready(Tree.new(name ?? "", move reply.files)))
+            if then_download { return s.download(id) }
+        }
+        .Err(error) => {
+            if then_download { s.say(.Error, "Download failed: ${error.message}") }
+            s.files.insert(id, .Failed(move error))
+        }
+    }
+    []
+}
+
+fn State.started(mut s: State, release: core.ReleaseId, move result: Result<core.GetReply, core.Error>) -> Vec<Effect> {
+    match move result {
+        .Ok(reply) => {
+            let name = match s.release(release) {
+                .Some(r) => r.name.clone(),
+                .None => match reply.job.name { .Some(name) => name.clone(), .None => release.text()[0..6].clone() },
+            }
+            let text = match reply.outcome {
+                .Existing => "Already in downloads. Press d to view it.",
+                .Updated => "Updated file selection for $name",
+                _ => "Started $name",
+            }
+            s.say(.Success, text)
+            s.note_arrival(reply.job)
+            s.put_job(move reply.job)
+            [.FreeSpace]
+        }
+        .Err(error) => {
+            s.say(.Error, "Download failed: ${error.message}")
+            []
+        }
+    }
+}
+
+fn State.changed(mut s: State, id: core.TorrentId, action: core.JobAction, result: Result<Vec<core.Change>, core.Error>) {
+    s.pending.remove(id)
+    let job = s.job(id)
+    let name = id.hex()[0..6].clone()
+    let dir: Option<str> = .None
+    if job is .Some(i) {
+        if s.downloads[i].name is .Some(n) { name = n.clone() }
+        dir = .Some(tui.format.home_path(s.downloads[i].dir, s.home))
+    }
+    match result {
+        .Ok(changes) => {
+            let text = match action {
+                .Pause => "Paused $name",
+                .Resume => "Resumed $name",
+                .Verify => "Verifying $name",
+                .Remove => {
+                    s.forget(id)
+                    removed(changes, dir, s.home)
+                }
+            }
+            s.say(.Success, text)
+        }
+        .Err(error) => {
+            let verb = match action { .Pause => "Pause", .Resume => "Resume", .Verify => "Verify", .Remove => "Remove" }
+            s.say(.Error, "$verb failed: ${error.message}")
+        }
+    }
+}
+
+/// Where the files of a removed download are.
+fn removed(changes: Vec<core.Change>, dir: Option<str>, home: Option<str>) -> str {
+    if !changes.is_empty() {
+        if !changes[0].deleted.is_empty() { return "Removed from the list, and its files were deleted." }
+        if !changes[0].kept.is_empty() {
+            let kept: view core.Kept = changes[0].kept[0]
+            return "Removed from the list. ${tui.format.home_path(kept.path, home)} stays: ${kept.reason}"
+        }
+    }
+    match dir {
+        .Some(dir) => "Removed from the list. Files are kept in $dir.",
+        .None => "Removed from the list. Files are kept on disk.",
+    }
+}
+
+fn State.confirm_key(mut s: State, id: core.TorrentId, key: Key) -> Vec<Effect> {
+    match key.code {
+        .Enter | .Char('x') | .Char('y') => {
+            s.confirm = .None
+            s.job_action(id, .Remove)
+        }
+        .Esc | .Char('n') | .Char('q') => {
+            s.confirm = .None
+            []
+        }
+        _ => [],
+    }
+}
+
+/// What the results are ranked for: the whole profile for videos, the architecture for software.
+fn ranked_for(result: core.SearchResult) -> Option<RankedFor> {
+    let profile: view core.Profile = result.query.profile
+    if result.is_video() { return .Some(RankedFor { profile: profile.describe(), overrides: profile.overrides() }) }
+    for r in result.releases {
+        if !core.Arch.named_in(r.name).is_empty() { return .Some(RankedFor { profile: profile.describe_arch(), overrides: .None }) }
+    }
+    .None
+}

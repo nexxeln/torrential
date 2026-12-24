@@ -1,0 +1,215 @@
+namespace cli.args
+
+/// The indent of a line in the help, and of what an argument says when it stands on a line of its own.
+const TAB: u64 = 2
+const BELOW: u64 = 10
+/// The room before an option's long name, which its short name fills.
+const SHORT: u64 = 4
+
+/// Folds text at spaces, a piece at a time, so that no line is wider than `width` unless one word is.
+struct Folder { width: u64, line: u64 = 0, indent: Option<str> = .None }
+
+/// Adds `text` to `out`, folded. A line after a fold starts as the line it was part of does.
+fn Folder.add(mut f: Folder, mut out: str, text: str) {
+    let from: u64 = 0
+    while from < text.len() {
+        let to = std.text.find_from(text, "\n", from) ?? text.len()
+        let end = if to < text.len() { to + 1 } else { to }
+        if from > 0 { f.line = 0; f.indent = .None }
+        f.add_line(mut out, text[from..end].clone())
+        from = end
+    }
+}
+
+fn Folder.add_line(mut f: Folder, mut out: str, text: str) {
+    let parts = spaced_words(text)
+    let leads = f.indent.is_none()
+    if leads { f.indent = .Some(if parts.len() > 0 && core.text.trim(parts[0]).is_empty() { parts[0].clone() } else { "" }) }
+    let indent = f.indent ?? ""
+    let gap = ""
+    for i in 0..parts.len() {
+        let bare = std.text.trim_end(parts[i])
+        let width = std.text.char_count(bare)
+        if leads && width > 0 {
+            leads = false
+        } else if f.width < f.line + width {
+            gap = "\n$indent"
+            f.line = indent.len()
+        }
+        out.push(gap)
+        out.push(bare)
+        gap = parts[i][bare.len()..].clone()
+        f.line += width + gap.len()
+    }
+    out.push(gap)
+}
+
+/// The words of `line`, each with the spaces after it.
+fn spaced_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 1..line.len() {
+        if line.byte(i) != ' ' && line.byte(i - 1) == ' ' {
+            out.push(line[from..i].clone())
+            from = i
+        }
+    }
+    if from < line.len() { out.push(line[from..].clone()) }
+    out
+}
+
+fn folded(text: str, width: u64) -> str {
+    let out = ""
+    let f = Folder { width }
+    f.add(mut out, text)
+    std.text.trim_end(out)
+}
+
+fn spaces(n: u64) -> str { std.text.repeat(" ", n) }
+
+/// Writes the help of one command.
+struct Page { out: str = "", width: u64, long: bool, color: bool }
+
+fn Page.bold(p: Page, text: str) -> str { if p.color { "\u{1b}[1m$text\u{1b}[0m" } else { text.clone() } }
+
+fn Page.heading(p: Page, text: str) -> str { if p.color { "\u{1b}[1m\u{1b}[4m$text\u{1b}[0m" } else { text.clone() } }
+
+/// The help of `spec`, which the words `path` name, at most `width` wide. `long` is `--help`, which says more
+/// than `-h` for a command whose choices need it.
+pub fn help(spec: Spec, path: str, long: bool, width: u64, color: bool) -> str {
+    let p = Page { width, long: long && spec.has_long_help(), color }
+    p.out.push(folded(spec.about, width))
+    p.out.push("\n\n${p.heading("Usage:")} ${p.bold(path)} [OPTIONS]")
+    for a in spec.args { if a.is_placed() { p.out.push(" ${a.text()}") } }
+    if shown(spec.commands) { p.out.push(if spec.needs_command { " <COMMAND>" } else { " [COMMAND]" }) }
+    p.out.push("\n\n")
+    let between = ""
+    if shown(spec.commands) {
+        p.out.push("${p.heading("Commands:")}\n")
+        p.commands(spec.commands)
+        between = "\n\n"
+    }
+    let placed = [a.clone() for a in spec.args if a.is_placed()]
+    if placed.len() > 0 {
+        p.out.push("$between${p.heading("Arguments:")}\n")
+        p.arguments(placed)
+        between = "\n\n"
+    }
+    let options = [a.clone() for a in spec.args if !a.is_placed()]
+    core.sort_by(mut options, { a, b => if a.order == b.order { a.long.cmp(b.long) } else { a.order.cmp(b.order) } })
+    p.out.push("$between${p.heading("Options:")}\n")
+    p.arguments(options)
+    if !spec.after.is_empty() { p.out.push("\n\n${folded(spec.after, width)}") }
+    p.out.push("\n")
+    p.out.clone()
+}
+
+fn shown(commands: Vec<Spec>) -> bool {
+    for c in commands { if !c.hidden { return true } }
+    false
+}
+
+/// Whether text of `size` needs lines of its own, below a name that takes `longest` of the line's width.
+fn Page.goes_below(p: Page, longest: u64, size: u64) -> bool {
+    let taken = longest + TAB * 2
+    p.width >= taken && taken * 5 > p.width * 2 && size > p.width - taken
+}
+
+fn Page.commands(mut p: Page, commands: Vec<Spec>) {
+    let longest: u64 = 2
+    for c in commands { if !c.hidden { longest = std.num.max<u64>(longest, c.name.len()) } }
+    let below = false
+    for c in commands {
+        if !c.hidden && p.goes_below(longest, std.text.char_count(c.about) + aliases(c).len()) { below = true }
+    }
+    let between = ""
+    for c in commands {
+        if c.hidden { continue }
+        p.out.push("$between  ${p.bold(c.name)}")
+        if !below { p.out.push(spaces(longest + TAB - c.name.len())) }
+        let alias = aliases(c)
+        p.says(if alias.is_empty() { c.about.clone() } else { "${c.about} $alias" }, below, longest)
+        between = "\n"
+    }
+}
+
+fn aliases(c: Spec) -> str { if c.alias.is_empty() { "" } else { "[alias: ${c.alias}]" } }
+
+fn Page.arguments(mut p: Page, list: Vec<Arg>) {
+    let longest: u64 = 2
+    for a in list { longest = std.num.max<u64>(longest, room(a)) }
+    let below = p.long
+    for a in list { if p.goes_below(longest, std.text.char_count(a.help) + p.notes(a).len()) { below = true } }
+    for i in 0..list.len() {
+        if i > 0 { p.out.push(if below && p.long { "\n\n" } else { "\n" }) }
+        p.argument(list[i], below, longest)
+    }
+}
+
+/// The width of an argument's names.
+fn room(a: Arg) -> u64 { a.text().len() + (if a.is_placed() { 0u64 } else { SHORT }) }
+
+/// The default and the choices of an argument, in brackets.
+fn Page.notes(p: Page, a: Arg) -> str {
+    let out: Vec<str> = []
+    if !a.default.is_empty() { out.push("[default: ${a.default}]") }
+    if a.choices.len() > 0 && !(p.long && explains(a)) {
+        out.push("[possible values: ${core.text.join([c.name.clone() for c in a.choices], ", ")}]")
+    }
+    core.text.join(out, if p.long { "\n" } else { " " })
+}
+
+fn Page.argument(mut p: Page, a: Arg, below: bool, longest: u64) {
+    p.out.push("  ")
+    if a.is_placed() {
+        p.out.push(a.text())
+    } else {
+        p.out.push(if a.short.is_empty() { "    " } else { "${p.bold("-${a.short}")}, " })
+        p.out.push(p.bold("--${a.long}"))
+        if a.takes_value() { p.out.push(" <${a.value_name}>") }
+    }
+    if !below { p.out.push(spaces(longest + TAB - room(a))) }
+    let text = if p.long && !a.long_help.is_empty() { a.long_help.clone() } else { a.help.clone() }
+    let notes = p.notes(a)
+    if !p.long && !notes.is_empty() { text = if text.is_empty() { notes.clone() } else { "$text $notes" } }
+    p.says(text, below, longest)
+    let after = !text.is_empty()
+    if p.long && explains(a) {
+        p.choices(a, after)
+        after = true
+    }
+    if p.long && !notes.is_empty() {
+        p.out.push(if after { "\n\n${spaces(BELOW)}" } else { "" })
+        p.out.push(indented(folded(notes, less(p.width, BELOW)), BELOW))
+    }
+}
+
+fn less(width: u64, taken: u64) -> u64 { if width > taken { width - taken } else { 0 } }
+
+/// `text` with every line after the first moved in by `by`.
+fn indented(text: str, by: u64) -> str { text.replace("\n", "\n${spaces(by)}") }
+
+/// Writes what an argument or a command says, beside its name or on the lines below it.
+fn Page.says(mut p: Page, text: str, below: bool, longest: u64) {
+    if below { p.out.push("\n${spaces(BELOW)}") }
+    let taken = if below { BELOW } else { longest + TAB * 2 }
+    p.out.push(indented(folded(text, less(p.width, taken)), taken))
+}
+
+fn Page.choices(mut p: Page, a: Arg, after: bool) {
+    let longest: u64 = 0
+    for c in a.choices { longest = std.num.max<u64>(longest, c.name.len()) }
+    if after { p.out.push("\n\n${spaces(BELOW)}") }
+    p.out.push("Possible values:")
+    let taken = BELOW + TAB
+    let width = if p.width > taken { p.width - taken } else { std.u64.MAX / 2 }
+    for c in a.choices {
+        // The name and what follows it fold as two pieces, because each has a style of its own.
+        let line = ""
+        let f = Folder { width }
+        f.add(mut line, c.name)
+        let rest = ""
+        f.add(mut rest, ": ${spaces(longest - c.name.len())}${c.help}")
+        p.out.push("\n${spaces(BELOW)}- ${p.bold(c.name)}${indented(std.text.trim_end(rest), taken)}")
+    }
+}

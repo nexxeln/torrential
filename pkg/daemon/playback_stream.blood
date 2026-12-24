@@ -1,0 +1,133 @@
+/// Which files of a torrent a play opens, and when it can start.
+namespace daemon.playback
+
+/// Plan for this share of the current rate, since a rate measured over a few seconds swings as peers come and go.
+const MARGIN: f64 = 0.9
+
+/// Seconds of video on disk before playback starts.
+const HEAD_BUFFER: f64 = 10.0
+
+@derive(Eq, Show)
+pub struct Playable {
+    pub video: u32
+    /// Ordered by path.
+    pub subtitles: Vec<u32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Start {
+    Now,
+    /// Whole seconds, rounded up.
+    Wait(u64),
+    /// Bytes are missing and no peer is sending any.
+    Stalled,
+}
+
+/// The video a play in `plays` opens, as `Plays.preferred` chooses among the videos that are not samples, plus the
+/// subtitle files that belong with it.
+pub fn pick(files: Vec<core.TorrentFile>, plays: core.Plays) -> Option<Playable> {
+    let features = features(files)
+    let count = features.len()
+    let candidates = if count == 0 { [i for i in 0..files.len() if is_kind(files[i].path, .Video)] } else { features }
+    let listed = [(files[i].size, files[i].path.clone()) for i in candidates]
+    let video = candidates[plays.preferred(listed)?]
+    .Some(Playable { video: files[video].index, subtitles: [files[i].index for i in subtitles(files, video, count)] })
+}
+
+/// The file a person chose to watch, plus the subtitle files that belong with it. When some of them carry the
+/// video's name, as each episode's do in a season, only those belong.
+pub fn around(files: Vec<core.TorrentFile>, video: u32) -> Option<Playable> {
+    let at = files.find_index { f => f.index == video }?
+    let path = files[at].path.clone()
+    let belong = subtitles(files, at, features(files).len())
+    let name = match core.text.rsplit_once(path, "/") { .Some(p) => p.1, .None => path }
+    let stem = core.text.lower(match core.text.rsplit_once(name, ".") { .Some(p) => p.0, .None => name })
+    let named = [i for i in belong if core.text.lower(files[i].path).contains(stem)]
+    .Some(Playable { video, subtitles: [files[i].index for i in (if named.is_empty() { belong } else { named })] })
+}
+
+/// The file of `episode` in a pack, plus the subtitle files that belong with it: the largest video, not a sample,
+/// whose own name, folder, or torrent reads as that episode. A file of several episodes, as `S01E01E02`, is only
+/// its first, since the second starts partway in.
+pub fn episode(files: Vec<core.TorrentFile>, torrent: str, episode: core.Episode) -> Option<Playable> {
+    around(files, largest(files, [i for i in features(files) if core.episode_in(files[i].path, torrent) == Option.Some(episode)])?)
+}
+
+/// The file of `episode` in a pack whose files count episodes from the series' first on, where `number` is the
+/// episode's: `[Group] Title - 29.mkv` for the fifth episode of a second season that follows a first of 24. A file
+/// counts so when its own name gives that number and no season, and the nearest folder that names a season, or else
+/// the torrent, names the episode's. So `Show.S02E29.mkv`, `S02E29.mkv`, a file under `S03` or `S01`, and an extra
+/// that has no number of its own are never taken for it.
+pub fn counted(files: Vec<core.TorrentFile>, torrent: str, episode: core.Episode, number: u32) -> Option<Playable> {
+    around(files, largest(files, [i for i in features(files) if counts(files[i].path, torrent, episode, number)])?)
+}
+
+fn counts(path: str, torrent: str, episode: core.Episode, number: u32) -> bool {
+    let parts = core.text.split(path, "/")
+    if core.counted_in(parts[parts.len() - 1]) != Option.Some(number) { return false }
+    let i = parts.len() - 1
+    while i > 0 {
+        i -= 1
+        if core.seasons_in(parts[i]) is .Some(s) { return s.0 <= episode.season && episode.season <= s.1 }
+    }
+    match core.seasons_in(torrent) { .Some(s) => s.0 <= episode.season && episode.season <= s.1, .None => true }
+}
+
+/// The index of the largest of the files at `places`, the last of several as large.
+fn largest(files: Vec<core.TorrentFile>, places: Vec<u64>) -> Option<u32> {
+    let best: Option<u64> = .None
+    for i in places {
+        if best is .Some(b) { if files[i].size < files[b].size { continue } }
+        best = .Some(i)
+    }
+    .Some(files[best?].index)
+}
+
+/// The places of the videos that are not samples.
+fn features(files: Vec<core.TorrentFile>) -> Vec<u64> {
+    [i for i in 0..files.len() if is_kind(files[i].path, .Video) && !is_sample(files[i].path)]
+}
+
+/// The places of the subtitle files that belong with the one at `video`, ordered by path, in a torrent with
+/// `features` videos.
+fn subtitles(files: Vec<core.TorrentFile>, video: u64, features: u64) -> Vec<u64> {
+    let home = folder(files[video].path)
+    let out = [i for i in 0..files.len() if is_kind(files[i].path, .Subtitle)
+        && (features <= 1 || folder(files[i].path) == home || in_subtitle_folder(files[i].path))]
+    out.sort_by { a, b => std.text.cmp(files[a].path, files[b].path) }
+    out
+}
+
+/// When playback can start so it never catches up with the download.
+pub fn start(size: u64, runtime: std.time.Duration, have: u64, rate: u64) -> Start {
+    if have >= size { return .Now }
+    if rate == 0 { return .Stalled }
+    let seconds = (runtime.ns / 1_000_000_000).to_f64() + (runtime.ns % 1_000_000_000).to_f64() / 1e9
+    let speed = rate.to_f64() * MARGIN
+    let share = size.to_f64() * HEAD_BUFFER / seconds
+    let head = if share < size.to_f64() { share } else { size.to_f64() }
+    let rest = (size - have).to_f64() / speed - seconds
+    let first = (head - have.to_f64()) / speed
+    let wait = if rest > first { rest } else { first }
+    if wait > 0.0 { .Wait(std.f64.ceil(wait).to_u64()) } else { .Now }
+}
+
+fn is_kind(path: str, kind: core.FileKind) -> bool {
+    match core.FileType.of(path) { .Some(t) => t.kind == Option.Some(kind), .None => false }
+}
+
+/// Whether the file at `path` is a sample clip, by its own name or a folder's.
+pub fn is_sample(path: str) -> bool {
+    for part in core.text.split(path, "/") { if core.text.ascii_lower(part).starts_with("sample") { return true } }
+    false
+}
+
+fn folder(path: str) -> str { match core.text.rsplit_once(path, "/") { .Some(p) => p.0, .None => "" } }
+
+/// Whether the file is in a folder that holds the subtitles for every video in the torrent.
+fn in_subtitle_folder(path: str) -> bool {
+    for part in core.text.split(folder(path), "/") {
+        match core.text.ascii_lower(part) { "sub" | "subs" | "subtitle" | "subtitles" => return true, _ => () }
+    }
+    false
+}

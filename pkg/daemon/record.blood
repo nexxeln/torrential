@@ -1,0 +1,12 @@
+/// The small files torrential keeps beside its database, read with `search.json`, so that a damaged one is described in the
+/// words of 0.8.1.
+namespace daemon.record
+
+pub trait Record { fn read(mut r: search.json.Reader) -> Self fails { search.Unread } }
+
+pub fn of<T: Record>(bytes: [u8]) -> T fails { search.Unread } {
+    let r = search.json.Reader.new(bytes)
+    let read = T.read(mut r)?
+    r.end()?
+    read
+}

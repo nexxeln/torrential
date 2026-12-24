@@ -1,0 +1,96 @@
+/// The original tests of the parts a release's rank is made of.
+namespace search
+
+fn server() -> core.Machine {
+    core.Machine { os: .Linux, display: .None, arch: .Some(.X86_64), language: core.Language.from_locale("C.UTF-8") }
+}
+
+fn playing_in(player: core.Player, preferences: core.Preferences) -> core.Profile { core.Profile { player, preferences: preferences.clone(), ..mac() } }
+
+/// Whether a release of each Mbit/s fits.
+fn fits_at(profile: core.Profile) -> Vec<bool> { [fits(profile, .Some(1), core.Quality {}, .Some(mbps)) for mbps in [8.0f64, 8.1, 22.0, 41.0]] }
+
+test "a browser takes no more Mbit than the band of its screen" {
+    let tv = core.Preferences { screen: .Some(.Tv4k) }
+    let phone = core.Player.Device(core.Viewer.measured(1170, 2532, 3.0, .Hevc))
+    let tv_4k = core.Player.Device(core.Viewer.measured(3840, 2160, 1.0, .HevcHdr))
+    let here = core.Player.Browser { playback: .Hevc, measured: .None, decoders: .None }
+    assert fits_at(playing_in(phone, tv)) == [true, false, false, false]
+    assert fits_at(playing_in(tv_4k, core.Preferences {})) == [true, true, true, false]
+    assert fits_at(playing_in(here, core.Preferences {})) == [true, true, false, false]
+    // The screen in config.yaml.
+    assert fits_at(playing_in(here, tv)) == [true, true, true, false]
+    assert fits_at(playing_in(.External, core.Preferences {})) == [true, true, true, true]
+    // An unknown bitrate.
+    assert fits(playing_in(phone, core.Preferences {}), .Some(1), core.Quality {}, .None)
+}
+
+test "an SDR display ranks HDR as unplayable and a full disk ranks big files out" {
+    let on_sdr = core.Profile { detected: .Some(machine("en-IN", .Some(core.Display { width: 1920, height: 1080, hdr: false }), .Arm64)) }
+    let full = core.Profile { room: .Some(4_000_000_000), ..mac() }
+    assert !fits(on_sdr, .Some(1), core.Quality.parse("Film 2160p HDR x265"), .None)
+    assert fits(on_sdr, .Some(1), core.Quality.parse("Film 2160p x265"), .None)
+    assert fits(full, .Some(4_000_000_000), core.Quality.parse("Film"), .None)
+    assert !fits(full, .Some(4_000_000_001), core.Quality.parse("Film"), .None)
+    // An unknown size fits.
+    assert fits(full, .None, core.Quality {}, .None)
+}
+
+/// How close 2160p, 1080p, 720p, SD and an unknown resolution are.
+fn closeness_order(profile: core.Profile) -> Vec<u64> {
+    let resolutions: Vec<Option<core.Resolution>> = [.Some(.P2160), .Some(.P1080), .Some(.P720), .Some(.Sd), .None]
+    [closeness(profile, r) for r in resolutions]
+}
+
+test "closeness runs same then lower then higher with unknown last" {
+    assert closeness_order(mac()) == [2, 0, 1, 3, 255]
+    assert closeness_order(on_screen(.Tv4k, mac())) == [0, 1, 3, 5, 255]
+    assert closeness_order(on_screen(.Phone, mac())) == [4, 2, 0, 1, 255]
+    assert closeness_order(core.Profile { detected: .Some(server()) }) == [0, 0, 0, 0, 0]
+}
+
+fn decoding_order(player: core.Player) -> Vec<u64> {
+    let codecs: Vec<Option<VideoCodec>> = [.Some(.Modern(.H264)), .Some(.Modern(.Hevc)), .Some(.Modern(.Av1)), .Some(.Old), .None]
+    [decoding(player, c) for c in codecs]
+}
+
+test "a codec decodes as the browser reported and old codecs last" {
+    let reported = core.Decoders { h264: .Hardware, hevc: .Software, av1: .No }
+    assert decoding_order(.Browser { playback: .HevcHdr, measured: .None, decoders: .Some(reported) }) == [0, 1, 2, 2, 0]
+    assert decoding_order(.Browser { playback: .HevcHdr, measured: .None, decoders: .None }) == [0, 0, 0, 2, 0]
+    // The player here opens any codec.
+    assert decoding_order(.External) == [0, 0, 0, 0, 0]
+}
+
+test "an Ogg, AVI or MPEG file is in an older container" {
+    let old: Vec<bool> = [
+        old_container(.Some(VideoFile { name: name.clone(), size: 1, width: 1, height: 1, codec: .None }))
+        for name in ["a.mp4", "a.mkv", "a.webm", "a.mov", "a.ogv", "a.avi", "a.mpg", "a.wmv"]
+    ]
+    assert old == [false, false, false, false, true, true, true, true]
+    // A release whose files are not known.
+    assert !old_container(.None)
+}
+
+test "the host architecture ranks first" {
+    let named: Vec<Vec<core.Arch>> = [[.Arm64], [], [.X86_64], [.X86_64, .Arm64]]
+    let on_arm: Vec<u64> = [arch_rank(mac(), n) for n in named]
+    let nowhere: Vec<u64> = [arch_rank(core.Profile {}, n) for n in named]
+    assert on_arm == [0, 1, 1, 0]
+    assert nowhere == [0, 0, 0, 0]
+}
+
+fn language_order(locale: str) -> Vec<u64> {
+    let profile = core.Profile { detected: .Some(machine(locale, .None, .Arm64)) }
+    let own = english()
+    let spanish: Vec<core.Language> = match core.Language.from_locale("es") { .Some(l) => [l], .None => [] }
+    let both = spanish.clone()
+    for l in own { both.push(l.clone()) }
+    [language_rank(profile, []), language_rank(profile, own), language_rank(profile, spanish), language_rank(profile, both)]
+}
+
+test "the system language ranks first and another last" {
+    assert language_order("en-IN") == [0, 0, 2, 0]
+    assert language_order("es_MX.UTF-8") == [1, 1, 0, 0]
+    assert language_order("ja-JP") == [1, 1, 2, 1]
+}

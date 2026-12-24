@@ -1,0 +1,276 @@
+/// What this package does on Windows, where a folder is held by a handle and every path is UTF-16.
+namespace host
+
+/// Windows says a file is in use in two ways: it is open without sharing, or part of it is locked.
+const SHARING_VIOLATION: u32 = 32
+const LOCK_VIOLATION: u32 = 33
+
+const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+
+const READ_ATTRIBUTES: u32 = 0x80
+const GENERIC_READ_FILE: u32 = 0x12_0089
+const DELETE: u32 = 0x1_0000
+/// Others may read and write it, and with the last they may move and delete it too.
+const SHARE_USE: u32 = 3
+const SHARE_ALL: u32 = 7
+/// Opening a folder takes the first, and the second opens a link itself.
+const BACKUP_SEMANTICS: u32 = 0x0200_0000
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000
+
+/// The error for what Windows last said went wrong with `path`. A file in use is `EBUSY`, which is what `is_locked`
+/// looks for.
+fn failure(code: u32, path: str) -> std.sys.IoError {
+    std.sys.io_of(if code == SHARING_VIOLATION || code == LOCK_VIOLATION { std.os.EBUSY } else { std.sys.win32_error_to_errno(code) }, path)
+}
+
+/// `path` as Windows reads it: UTF-16, with a zero at its end.
+fn wide(path: str) -> Vec<u16> fails { std.sys.IoError } {
+    if path.is_empty() || path.contains("\0") { fail std.sys.io(.Invalid, path) }
+    std.sys.to_win32_wide_path(path)
+}
+
+/// Opens what `path` names. `share` says what others may do with it meanwhile.
+fn open_handle(path: str, access: u32, share: u32, follow: bool) -> u64 needs { FolderCalls } fails { std.sys.IoError } {
+    let name = wide(path)?
+    if std.os.target() is .Windows {
+        let flags = if follow { BACKUP_SEMANTICS } else { BACKUP_SEMANTICS | OPEN_REPARSE_POINT }
+        // 3 opens only what is there.
+        let handle = FolderCalls.CreateFileW(name, access, share, 0, 3, flags, 0)
+        if handle == INVALID_HANDLE { fail failure(FolderCalls.GetLastError(), path) }
+        return handle
+    }
+    fail std.sys.io(.Invalid, path)
+}
+
+fn close_handle(handle: u64) needs { FolderCalls } {
+    if std.os.target() is .Windows { let _ = FolderCalls.CloseHandle(handle) }
+}
+
+/// What the open file or folder `handle` is, as 0.8.1 found it. The disk's serial number and the file's number on it are
+/// there on every file system, where the longer ones Windows also has are not.
+fn entry_of_handle(handle: u64) -> Entry needs { FolderCalls } fails { std.sys.IoError } {
+    // BY_HANDLE_FILE_INFORMATION: the attributes, three times of 8 bytes, the disk, the size, the count of links, and
+    // the file's number, all in parts of 4 bytes with the high part first.
+    let info: [u32; 13] = [0; 13]
+    if std.os.target() is .Windows {
+        if FolderCalls.GetFileInformationByHandle(handle, mut info) == 0 { fail failure(FolderCalls.GetLastError(), "") }
+    }
+    let len = info[8].to_u64() << 32 | info[9].to_u64()
+    Entry {
+        identity: Identity { device: info[7].to_u64(), inode: info[11].to_u64() << 32 | info[12].to_u64() },
+        kind: if info[0] & 0x400 != 0 { .Other } else if info[0] & 0x10 != 0 { .Folder } else { .File },
+        bytes: len,
+        len,
+    }
+}
+
+/// What is at `path`, whoever else has it open.
+fn windows_entry(path: str, follow: bool) -> Entry needs { FolderCalls } fails { std.sys.IoError } {
+    let handle = open_handle(path, READ_ATTRIBUTES, SHARE_ALL, follow)?
+    defer close_handle(handle)
+    entry_of_handle(handle)?
+}
+
+/// Holds the folder at `path` so that it cannot be moved or deleted meanwhile, refusing anything but a folder.
+fn hold(path: str, follow: bool) -> u64 needs { FolderCalls } fails { std.sys.IoError } {
+    let handle = open_handle(path, GENERIC_READ_FILE, SHARE_USE, follow)?
+    errdefer close_handle(handle)
+    if entry_of_handle(handle)?.kind != Kind.Folder { fail std.sys.io(.NotDir, path) }
+    handle
+}
+
+/// Where the open file or folder `handle` is now, as a `\\?\` path.
+fn path_of(handle: u64) -> str needs { FolderCalls } fails { std.sys.IoError } {
+    let room: u64 = 512
+    loop {
+        let out: Vec<u16> = Vec.filled(room, 0)
+        let len: u64 = if std.os.target() is .Windows { FolderCalls.GetFinalPathNameByHandleW(handle, mut out, room.to_u32(), 0).to_u64() } else { 0 }
+        if len == 0 { fail if std.os.target() is .Windows { failure(FolderCalls.GetLastError(), "") } else { std.sys.io(.Invalid, "") } }
+        if len < room { return text_of(out)? }
+        room = len + 1
+    }
+}
+
+/// The text Windows wrote in `units`, up to its first zero.
+fn text_of(units: Vec<u16>) -> str fails { std.sys.IoError } {
+    match (try std.sys.utf16_to_utf8(units)) { .Ok(text) => text, .Err(_) => fail std.sys.io(.Invalid, "") }
+}
+
+/// Whether another program holds the file at `path` open, which stops it from being moved or deleted.
+fn in_use(path: str) -> bool needs { FolderCalls } {
+    match (try open_handle(path, DELETE, SHARE_ALL, false)) {
+        .Ok(handle) => { close_handle(handle); false },
+        .Err(e) => is_locked(e),
+    }
+}
+
+/// Moves the file or folder at `from` to `to` on the same disk, in one step that never replaces what is there.
+fn windows_move(from: str, to: str) needs { FolderCalls } fails { std.sys.IoError } {
+    let (source, dest) = (wide(from)?, wide(to)?)
+    if std.os.target() is .Windows {
+        if FolderCalls.MoveFileExW(source, dest, 0) == 0 { fail failure(FolderCalls.GetLastError(), from) }
+    }
+}
+
+/// `path` from the root of its disk, with each `.` and `..` in it resolved by its text, as Windows does.
+fn full_path(path: str) -> str needs { FolderCalls } fails { std.sys.IoError } {
+    let name = wide(path)?
+    let room: u64 = 512
+    loop {
+        let out: Vec<u16> = Vec.filled(room, 0)
+        let len: u64 = if std.os.target() is .Windows { FolderCalls.GetFullPathNameW(name, room.to_u32(), mut out, 0).to_u64() } else { 0 }
+        if len == 0 { fail if std.os.target() is .Windows { failure(FolderCalls.GetLastError(), path) } else { std.sys.io(.Invalid, path) } }
+        if len < room { return text_of(out)? }
+        room = len + 1
+    }
+}
+
+fn above(path: str) -> Option<str> { try std.path.parent_in(.Windows, path) }
+
+/// Windows resolves `..` by the path's text, so the nearest folder there is found by dropping parts.
+fn windows_lineage(path: str) -> Vec<Identity> needs { FolderCalls } fails { std.sys.IoError } {
+    let at = full_path(path)?
+    let real = loop {
+        match (try real_folder(at)) {
+            .Ok(real) => break real,
+            .Err(e) => if e.kind != std.sys.IoKind.NotFound && e.kind != std.sys.IoKind.NotDir { fail e },
+        }
+        at = match above(at) { .Some(up) => up, .None => fail std.sys.io(.NotFound, path) }
+    }
+    let out: Vec<Identity> = []
+    loop {
+        out.push(windows_entry(real, true)?.identity)
+        real = match above(real) { .Some(up) => up, .None => return out }
+    }
+}
+
+/// Where the folder `path` leads to is.
+fn real_folder(path: str) -> str needs { FolderCalls } fails { std.sys.IoError } {
+    let handle = open_handle(path, READ_ATTRIBUTES, SHARE_ALL, true)?
+    defer close_handle(handle)
+    if entry_of_handle(handle)?.kind != Kind.Folder { fail std.sys.io(.NotDir, path) }
+    path_of(handle)?
+}
+
+fn real_windows_path(path: str) -> str needs { FolderCalls } fails { std.sys.IoError } {
+    let handle = open_handle(path, READ_ATTRIBUTES, SHARE_ALL, true)?
+    defer close_handle(handle)
+    path_of(handle)?
+}
+
+/// Leaves only the owner of the file at `path` any access to it, whatever its folder grants, as mode 0600 does on Unix.
+/// Elsewhere it does nothing.
+pub fn owner_only(path: str) needs { Calls } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let name = wide(path)?
+        // Full access for the file's owner, and no entries inherited from the folder.
+        let rule = std.sys.utf8_to_utf16_nul("D:P(A;;FA;;;OW)")
+        let descriptor: [u64; 1] = [0]
+        if Calls.ConvertStringSecurityDescriptorToSecurityDescriptorW(rule, 1, mut descriptor, 0) == 0 { fail failure(Calls.GetLastError(), path) }
+        defer { let _ = Calls.LocalFree(descriptor[0]) }
+        let (present, defaulted): ([i32; 1], [i32; 1]) = ([0], [0])
+        let list: [u64; 1] = [0]
+        if Calls.GetSecurityDescriptorDacl(descriptor[0], mut present, mut list, mut defaulted) == 0 { fail failure(Calls.GetLastError(), path) }
+        // 1 is a file, and the list of who may use it replaces what the folder would give.
+        let code = Calls.SetNamedSecurityInfoW(name, 1, 0x8000_0004, 0, 0, list[0], 0)
+        if code != 0 { fail failure(code, path) }
+    }
+}
+
+/// Windows says only that a drive is on the network, not what kind it is.
+fn network_drive(path: str) -> Option<str> needs { Calls } fails { std.sys.IoError } {
+    let name = wide(path)?
+    let volume: Vec<u16> = Vec.filled(1024, 0)
+    if std.os.target() is .Windows {
+        if Calls.GetVolumePathNameW(name, mut volume, 1024) == 0 { fail failure(Calls.GetLastError(), path) }
+        // 4 is a remote drive.
+        if Calls.GetDriveTypeW(volume) == 4 { return .Some("network drive") }
+    }
+    .None
+}
+
+fn windows_room(path: str) -> Room needs { Calls } fails { std.sys.IoError } {
+    let name = wide(path)?
+    let (free, total): ([u64; 1], [u64; 1]) = ([0], [0])
+    if std.os.target() is .Windows {
+        if Calls.GetDiskFreeSpaceExW(name, mut free, mut total, 0) == 0 { fail failure(Calls.GetLastError(), path) }
+    }
+    Room { total: total[0], free: free[0] }
+}
+
+/// The computer's DNS host name, as Windows answers for it over mDNS.
+fn computer_name() -> Option<str> needs { NetworkCalls } {
+    let size: [u32; 1] = [256]
+    let out: Vec<u16> = Vec.filled(256, 0)
+    if std.os.target() is .Windows {
+        // 5 is ComputerNamePhysicalDnsHostname. A name of more than 63 characters is none.
+        if NetworkCalls.GetComputerNameExW(5, mut out, mut size) == 0 { return .None }
+    }
+    try text_of(out)
+}
+
+/// The IPv4 addresses of the network adapters that are up.
+fn adapters() -> Vec<Interface> needs { NetworkCalls } {
+    let out: Vec<Interface> = []
+    if std.os.target() is .Windows {
+        let size: [u32; 1] = [16 * 1024]
+        let list: Vec<u64> = Vec.filled(2048, 0)
+        loop {
+            // 2 is IPv4, and 14 leaves out the anycast, multicast and DNS addresses.
+            match NetworkCalls.GetAdaptersAddresses(2, 14, 0, mut list, mut size) {
+                0 => break,
+                // The list has grown past the room for it.
+                111 => list = Vec.filled(size[0].to_u64() / 8 + 1, 0),
+                _ => return out,
+            }
+        }
+        // The list starts where the buffer does, and every pointer in it is null or points into the buffer.
+        let first = true
+        let at: u64 = 0
+        while first || at != 0 {
+            let adapter: [u8; 112] = [0; 112]
+            if first { for i in 0..112u64 { adapter[i] = (list[i / 8] >> (i % 8 * 8) & 0xff).to_u8() } } else { let _ = NetworkCalls.memcpy(mut adapter, at, 112) }
+            first = false
+            at = std.bytes.load_u64_le(adapter, 8)
+            // 1 is an adapter that is up.
+            if std.bytes.load_u32_le(adapter, 104) != 1 { continue }
+            let name: [u8; 16] = [0; 16]
+            let named = std.bytes.load_u64_le(adapter, 16)
+            if named != 0 { let _ = NetworkCalls.strncpy(mut name, named, 15) }
+            let address = std.bytes.load_u64_le(adapter, 24)
+            while address != 0 {
+                let entry: [u8; 32] = [0; 32]
+                let _ = NetworkCalls.memcpy(mut entry, address, 32)
+                address = std.bytes.load_u64_le(entry, 8)
+                let socket = std.bytes.load_u64_le(entry, 16)
+                if socket == 0 { continue }
+                let sa: [u8; 8] = [0; 8]
+                let _ = NetworkCalls.memcpy(mut sa, socket, 8)
+                if sa[0] == 2 && sa[1] == 0 { out.push(Interface { name, ip: std.sys.Ipv4Addr.from_octets([sa[4], sa[5], sa[6], sa[7]]) }) }
+            }
+        }
+    }
+    out
+}
+
+/// The address at this machine's end of the connection `fd`, or at the other end when `other`.
+fn windows_end(fd: std.os.Fd, other: bool) -> std.sys.IpAddr needs { NetworkCalls } fails { std.sys.IoError } {
+    let address: [u8; 128] = [0; 128]
+    let len: [i32; 1] = [128]
+    if std.os.target() is .Windows {
+        let asked = std.os.with_win32_socket(fd.borrow(), { socket =>
+            if other { NetworkCalls.getpeername(socket, mut address, mut len) } else { NetworkCalls.getsockname(socket, mut address, mut len) }
+        })
+        if asked != Option.Some(0) { fail std.sys.io_of(std.os.ENOTCONN, "") }
+    }
+    // The family is 2 for IPv4 and 23 for IPv6. Two bytes of port follow it, and for IPv6 four bytes more.
+    match address[0] {
+        2 => .V4(std.sys.Ipv4Addr.from_octets([address[4], address[5], address[6], address[7]])),
+        23 => {
+            let octets: [u8; 16] = [0; 16]
+            for i in 0..16u64 { octets[i] = address[8 + i] }
+            .V6(std.sys.Ipv6Addr.from_octets(octets))
+        },
+        _ => fail std.sys.io_of(std.os.EAFNOSUPPORT, ""),
+    }
+}

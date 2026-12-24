@@ -1,0 +1,71 @@
+/// Short names for the nodes and attributes the pages are written with.
+namespace web
+
+pub fn el(tag: [u8], classes: [u8], attrs: [web.dom.Attr], kids: [web.dom.Node]) -> web.dom.Node needs { Page } { web.dom.Pen.element(tag, classes, attrs, kids) }
+pub fn box(tag: [u8], classes: [u8], kids: [web.dom.Node]) -> web.dom.Node needs { Page } { el(tag, classes, [], kids) }
+pub fn div(classes: [u8], kids: [web.dom.Node]) -> web.dom.Node needs { Page } { box("div", classes, kids) }
+/// An element that holds words alone.
+pub fn say(tag: [u8], classes: [u8], words: [u8]) -> web.dom.Node needs { Page } { box(tag, classes, [txt(words)]) }
+pub fn txt(words: [u8]) -> web.dom.Node needs { Page } { web.dom.Pen.words(words) }
+
+/// An element that is drawn only when `stamp` differs from the one it was last drawn with. `part_view` has to answer an
+/// element with this tag.
+pub fn part(tag: [u8], key: [u8], what: Piece, a: u64, b: u64) -> web.dom.Node needs { Page } { web.dom.Pen.part(tag, key, what, web.dom.Stamp { a, b }) }
+
+pub fn none() -> web.dom.Node { web.dom.GAP }
+
+pub fn web.dom.Node.keyed(n: web.dom.Node, key: [u8]) -> web.dom.Node needs { Page } {
+    web.dom.Pen.key(n, key)
+    n
+}
+
+pub fn web.dom.Node.with(n: web.dom.Node, a: web.dom.Attr) -> web.dom.Node needs { Page } {
+    web.dom.Pen.also(n, a)
+    n
+}
+
+pub fn set(name: [u8], value: [u8]) -> web.dom.Attr needs { Page } { web.dom.Pen.attr(.Set, name, value) }
+/// The attribute when `there`, and nothing otherwise.
+pub fn set_if(there: bool, name: [u8], value: [u8]) -> web.dom.Attr needs { Page } { if there { set(name, value) } else { web.dom.NO } }
+pub fn style(name: [u8], value: [u8]) -> web.dom.Attr needs { Page } { web.dom.Pen.attr(.Style, name, value) }
+/// What a field holds.
+pub fn holds(value: [u8]) -> web.dom.Attr needs { Page } { web.dom.Pen.attr(.Text, "value", value) }
+pub fn flag(name: [u8], there: bool) -> web.dom.Attr needs { Page } { web.dom.Pen.attr(.Flag, name, if there { "1" } else { "" }) }
+pub fn on(event: [u8], move message: Msg) -> web.dom.Attr needs { Page } { web.dom.Pen.hears(.On, event, move message) }
+/// Sends `message` with the element once it is on the page.
+pub fn ready(move message: Msg) -> web.dom.Attr needs { Page } { web.dom.Pen.hears(.Ready, "", move message) }
+/// Sends `message` when the element has left the page.
+pub fn gone(move message: Msg) -> web.dom.Attr needs { Page } { web.dom.Pen.hears(.Gone, "", move message) }
+pub fn word(b: bool) -> str { if b { "true" } else { "false" } }
+
+/// An icon that says what it is to a screen reader.
+pub fn svg_named(icon: [u8], classes: [u8], label: [u8]) -> web.dom.Node needs { Page } { drawn(icon, classes, set("aria-label", label)) }
+
+pub fn svg(icon: [u8], classes: [u8]) -> web.dom.Node needs { Page } { drawn(icon, classes, web.dom.NO) }
+
+fn drawn(icon: [u8], classes: [u8], label: web.dom.Attr) -> web.dom.Node needs { Page } {
+    let outline = icon[2] == 'l'
+    let paths: Vec<web.dom.Node> = []
+    let from: u64 = if outline { 4 } else { 3 }
+    while from < icon.len {
+        let to = from
+        while to < icon.len && icon[to] != '|' { to += 1 }
+        let even_odd = icon[from] == '='
+        let d = set("d", icon[if even_odd { from + 1 } else { from }..to])
+        paths.push(el("path", "", if outline { [set("stroke-linecap", "round"), set("stroke-linejoin", "round"), d] } else {
+            [set_if(even_odd, "fill-rule", "evenodd"), d, set_if(even_odd, "clip-rule", "evenodd")]
+        }, []))
+        from = to + 1
+    }
+    let side = std.text.from_utf8_lossy(icon[0..2])
+    el("svg", classes, [
+        label,
+        set("xmlns", "http://www.w3.org/2000/svg"),
+        set("viewBox", web.text.glue(["0 0 ", side, " ", side])),
+        set("fill", if outline { "none" } else { "currentColor" }),
+        set_if(outline, "stroke-width", "1.5"),
+        set_if(outline, "stroke", "currentColor"),
+        set("aria-hidden", "true"),
+        set("data-slot", "icon"),
+    ], paths)
+}

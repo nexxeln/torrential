@@ -1,0 +1,190 @@
+/// What the app remembers in this browser: where each video stopped, and how the player was set.
+/// Private windows and full storage refuse writes. The app goes on without memory then.
+///
+/// What is stored may come from any version of the app, so it is read member by member: one that is missing
+/// or odd counts as not there, and the others still do.
+namespace web.storage
+
+fn local() -> web.js.Val needs { web.js.Js } { web.js.GLOBAL.get("localStorage") }
+
+pub fn get(key: str) -> Option<str> needs { web.js.Js } {
+    let kept = local().call("getItem", [web.js.text(key)])
+    if kept.exists() { .Some(kept.to_text()) } else { .None }
+}
+
+pub fn put(key: str, value: str) needs { web.js.Js } { let _ = local().call("setItem", [web.js.text(key), web.js.text(value)]) }
+pub fn forget(key: str) needs { web.js.Js } { let _ = local().call("removeItem", [web.js.text(key)]) }
+
+/// The object under `key`. One that does not read is empty.
+fn read(key: str) -> web.wire.Reader needs { web.js.Js } { web.wire.Reader.of(get(key) ?? "") }
+
+@derive(Eq, Show, std.Json)
+pub struct Position {
+    pub id: str
+    pub file: u32
+    /// The release name and the file's path, to list it without asking the engine.
+    pub name: str
+    pub path: str
+    /// Seconds.
+    pub time: f64
+    pub duration: f64
+    pub finished: bool = false
+    /// Unix milliseconds of the last update.
+    pub at: f64 = 0.0
+}
+
+fn position_of(r: web.wire.Reader, v: u32) -> Position {
+    Position {
+        id: r.words(r.member(v, "id")),
+        file: (r.float(r.member(v, "file")) ?? 0.0).to_u32(),
+        name: r.words(r.member(v, "name")),
+        path: r.words(r.member(v, "path")),
+        time: r.float(r.member(v, "time")) ?? 0.0,
+        duration: r.float(r.member(v, "duration")) ?? 0.0,
+        finished: r.yes(r.member(v, "finished")),
+        at: r.float(r.member(v, "at")) ?? 0.0,
+    }
+}
+
+fn Position.wire(p: Position) -> str needs { web.js.Js } {
+    let w = web.wire.Writer.new()
+    w.text("id", p.id)
+    w.count("file", p.file)
+    w.text("name", p.name)
+    w.text("path", p.path)
+    w.number("time", p.time)
+    w.number("duration", p.duration)
+    w.flag("finished", p.finished)
+    w.number("at", p.at)
+    w.done()
+}
+
+/// How subtitle text is set off from the picture behind it.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+pub enum Backing { Shadow, Outline, Box }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SubtitleStyle {
+    /// A multiple of the normal size.
+    pub scale: f64 = 1.0
+    pub backing: Backing = .Shadow
+    /// How far the lines sit above the bottom edge, as a percentage of the picture's height.
+    pub lift: f64 = 7.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Preferences {
+    pub volume: f64 = 1.0
+    pub muted: bool = false
+    pub speed: f64 = 1.0
+    /// An ISO 639-1 code such as `en`, or None for subtitles off.
+    pub subtitles: Option<str> = .None
+    @std.Json(rename: "subtitleStyle") pub style: SubtitleStyle = SubtitleStyle {}
+    /// The time readout counts down to the end instead of showing the length.
+    @std.Json(rename: "showRemaining") pub show_remaining: bool = false
+}
+
+const POSITIONS: str = "torrential:positions"
+const PREFERENCES: str = "torrential:preferences"
+const OFFSETS: str = "torrential:subtitle-offsets"
+const KEPT: u64 = 200
+
+fn all_positions() -> Vec<(str, Position)> needs { web.js.Js } {
+    let r = read(POSITIONS)
+    [(r.name(v), position_of(r, v)) for v in r.kids(0)]
+}
+
+fn newest_first(move all: Vec<(str, Position)>) -> Vec<(str, Position)> {
+    web.sort(mut all, { a, b => a.1.at > b.1.at })
+    move all
+}
+
+fn object(all: [(str, Position)]) -> str needs { web.js.Js } {
+    let w = web.wire.Writer.new()
+    for m in all { w.raw(m.0, m.1.wire()) }
+    w.done()
+}
+
+pub fn position(id: str, file: u32) -> Option<Position> needs { web.js.Js } {
+    let key = web.text.glue([id, ":", web.text.whole(file.to_u64())])
+    let r = read(POSITIONS)
+    let v = r.member(0, key)
+    if r.there(v) { .Some(position_of(r, v)) } else { .None }
+}
+
+/// Newest first.
+pub fn positions() -> Vec<Position> needs { web.js.Js } { [e.1.clone() for e in newest_first(all_positions())] }
+
+pub fn save_position(entry: Position) needs { web.js.Js, web.Browser } {
+    let all = all_positions()
+    let key = web.text.glue([entry.id, ":", web.text.whole(entry.file.to_u64())])
+    let saved = Position {
+        finished: core.is_finished(entry.time, .Some(entry.duration)), at: std.f64.floor(web.Browser.now() * 1000.0), ..entry.clone()
+    }
+    match all.find_index({ m => m.0 == key }) { .Some(i) => all[i].1 = saved, .None => all.push((key, saved)) }
+    let newest = newest_first(move all)
+    newest.truncate(KEPT)
+    put(POSITIONS, object(newest))
+}
+
+pub fn forget_position(id: str, file: u32) needs { web.js.Js } {
+    let key = web.text.glue([id, ":", web.text.whole(file.to_u64())])
+    let others = [(m.0.clone(), m.1.clone()) for m in all_positions() if m.0 != key]
+    put(POSITIONS, object(others))
+}
+
+fn preferences_of(text: str) -> Preferences needs { web.js.Js } {
+    let p = Preferences {}
+    let r = web.wire.Reader.of(text)
+    p.volume = r.float(r.member(0, "volume")) ?? p.volume
+    p.speed = r.float(r.member(0, "speed")) ?? p.speed
+    p.muted = r.yes(r.member(0, "muted"))
+    p.show_remaining = r.yes(r.member(0, "showRemaining"))
+    let subtitles = r.member(0, "subtitles")
+    if r.kind(subtitles) == web.wire.Kind.Text { p.subtitles = .Some(r.words(subtitles)) }
+    let style = r.member(0, "subtitleStyle")
+    p.style.scale = r.float(r.member(style, "scale")) ?? p.style.scale
+    p.style.lift = r.float(r.member(style, "lift")) ?? p.style.lift
+    p.style.backing = match r.words(r.member(style, "backing")) { "outline" => .Outline, "box" => .Box, _ => .Shadow }
+    p
+}
+
+fn Preferences.wire(p: Preferences) -> str needs { web.js.Js } {
+    let style = web.wire.Writer.new()
+    style.number("scale", p.style.scale)
+    style.text("backing", match p.style.backing { .Shadow => "shadow", .Outline => "outline", .Box => "box" })
+    style.number("lift", p.style.lift)
+    let w = web.wire.Writer.new()
+    w.number("volume", p.volume)
+    w.flag("muted", p.muted)
+    w.number("speed", p.speed)
+    w.raw("subtitles", match p.subtitles { .Some(s) => web.wire.quoted(s), .None => "null" })
+    w.raw("subtitleStyle", style.done())
+    w.flag("showRemaining", p.show_remaining)
+    w.done()
+}
+
+pub fn preferences() -> Preferences needs { web.js.Js } { preferences_of(get(PREFERENCES) ?? "") }
+
+pub fn save_preferences(p: Preferences) needs { web.js.Js } { put(PREFERENCES, p.wire()) }
+
+/// How many seconds later than written a subtitle track shows, for one video file. Negative is earlier.
+/// `track` is the track's key in the subtitle menu.
+pub fn subtitle_offset(id: str, file: u32, track: str) -> f64 needs { web.js.Js } {
+    let name = web.text.glue([id, ":", web.text.whole(file.to_u64()), ":", track])
+    let r = read(OFFSETS)
+    for v in r.kids(0) { if r.name(v) == name { return r.float(v) ?? 0.0 } }
+    0.0
+}
+
+pub fn save_subtitle_offset(id: str, file: u32, track: str, seconds: f64) needs { web.js.Js } {
+    let name = web.text.glue([id, ":", web.text.whole(file.to_u64()), ":", track])
+    // Insertion order is age order, so adding it again keeps the newest.
+    let r = read(OFFSETS)
+    let all: Vec<(str, f64)> = []
+    for v in r.kids(0) { if r.float(v) is .Some(n) { if r.name(v) != name { all.push((r.name(v), n)) } } }
+    if seconds != 0.0 { all.push((name, seconds)) }
+    let w = web.wire.Writer.new()
+    for i in std.num.max<u64>(all.len(), KEPT) - KEPT..all.len() { w.number(all[i].0, all[i].1) }
+    put(OFFSETS, w.done())
+}

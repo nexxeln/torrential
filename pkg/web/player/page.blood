@@ -1,0 +1,877 @@
+/// The page that plays: a torrent's file, or a film or an episode, for which the engine finds a source that plays. It
+/// says what it is waiting for, then plays, and for a title moves to another source when the one that plays stalls or
+/// when the person asks.
+namespace web
+
+/// How long the player says it moved to another source by itself.
+const MOVED_MS: f64 = 6000.0
+/// How long it says how a switch the person asked for went, with a way back.
+const SEEN_MS: f64 = 12000.0
+/// Bytes that a source sends from the playhead before it takes over, several seconds of most films.
+const ENOUGH: f64 = 4194304.0
+/// A playhead that moved on this many seconds while they came is asked for again.
+const NEAR_S: f64 = 10.0
+const ROUNDS: u32 = 3
+/// A source that cannot send them within this is not ready to play from there.
+const WITHIN_MS: f64 = 60000.0
+
+/// The steps between opening a video and having something to play.
+enum Phase {
+    Starting,
+    /// The download runs. Waiting for the first pieces to see what is in the file.
+    Reading,
+    Ready,
+    Failed(web.api.Error),
+}
+
+/// Why the engine is asked for a source.
+@derive(Copy, Eq)
+pub enum Errand {
+    /// The page opened.
+    Open,
+    /// The source that played stalled.
+    Recover,
+    /// The person chose another one, which gets ready while the one before plays.
+    Switch,
+}
+
+fn Errand.at(e: Errand) -> u64 { match e { .Open => 0, .Recover => 1, .Switch => 2 } }
+
+/// A source on its way.
+struct Coming {
+    /// Counts errands, so what a left one still says is not heard.
+    turn: u32 = 0
+    request: u32 = 0
+    ask: Option<web.api.PlayTitle> = .None
+    attempt: Attempt = Attempt {}
+    ended: Option<Ended> = .None
+    begun: Option<Started> = .None
+    /// What the engine first said of the file, while it fetches the ffmpeg that converts it.
+    media: Option<web.api.MediaInfo> = .None
+    fetched: bool = false
+}
+
+/// The source on screen: the first that played, or one that took over from it.
+struct Current {
+    started: Started
+    media: web.api.MediaInfo
+    /// Seconds.
+    start: f64
+    /// Starting at `start` picks up an earlier visit, which the player says, with a way to start over.
+    resumed: bool
+    /// The last frame of the source before, to show until this one's first.
+    poster: str
+    /// The person had paused the source before.
+    held: bool
+}
+
+/// The new source sends its video from the playhead on before it takes over, so that it does not start with a wait.
+struct Prime {
+    round: u32 = 0
+    from: f64 = 0.0
+    got: f64 = 0.0
+    abort: web.js.Val = web.js.UNDEFINED
+    reader: web.js.Val = web.js.UNDEFINED
+    timer: Option<Timer> = .None
+    media: Option<web.api.MediaInfo> = .None
+    /// The audio stream it is asked with.
+    audio: Option<u32> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Primed { Answered, Chunk, Broke, Slow }
+
+pub enum PlayerMsg {
+    Began { turn: u32 },
+    /// What this browser decodes is known, which the engine ranks sources by.
+    Ask { errand: Errand, turn: u32 },
+    Said { errand: Errand, turn: u32 },
+    Read { errand: Errand, turn: u32 },
+    Ffmpeg { errand: Errand, turn: u32 },
+    /// Tells the engine which of two sources plays on.
+    Keep(web.api.PlayTitle),
+    Prime { turn: u32, step: Primed },
+    Back,
+    Retry,
+    /// Looks for another source again.
+    Look,
+    Cancel,
+    Return { id: str },
+}
+
+pub struct Player {
+    /// Counts Try agains, which start the page over.
+    round: u32 = 0
+    /// A release to play instead of letting the engine choose.
+    source: Option<str> = .None
+    /// The source the person chose here, which Try again starts with.
+    chosen: Option<str> = .None
+    /// This tab, to the engine, which keeps a video's place for the screen that started or resumed it last.
+    tab: str = ""
+    phase: Phase = .Starting
+    /// How far the engine's ffmpeg download is, in bytes.
+    fetching: Option<(u64, u64)> = .None
+    coming: Vec<Coming> = [Coming {}, Coming {}, Coming {}]
+    prime: Prime = Prime {}
+    /// What started, before the video of it was read.
+    begun: Option<Started> = .None
+    current: Option<Current> = .None
+    /// The source on screen before the last switch, to go back to.
+    before: Option<Current> = .None
+    recovery: web.recovery.Recovery = .Watching
+    switching: web.switching.Switching = .Idle
+    /// Until when it says that it moved.
+    moved_until: Option<f64> = .None
+    seen_until: Option<f64> = .None
+    /// The language of the audio track the person chose.
+    language: str = ""
+    /// The list of sources was opened, so they are to be found.
+    listed: bool = false
+    video: web.js.Val = web.js.UNDEFINED
+    parts: Vec<web.js.Val> = [web.js.UNDEFINED, web.js.UNDEFINED, web.js.UNDEFINED, web.js.UNDEFINED, web.js.UNDEFINED, web.js.UNDEFINED, web.js.UNDEFINED, web.js.UNDEFINED]
+    /// The text track an iPhone's own player draws.
+    native: web.js.Val = web.js.UNDEFINED
+    air_play: bool = false
+    /// Thumbnails already fetched, as object URLs, newest last.
+    frames: Vec<(str, str)> = []
+}
+
+pub enum Kind { Torrent, Film, Episode }
+
+pub fn App.player_mounted(mut a: App) needs { Page } {
+    a.jobs_follow()
+    let source: Option<str> = match a.route { .Play { source, .. } => source.clone(), _ => .None }
+    let random = web.js.GLOBAL.get("Math").call("random", []).call("toString", [web.js.num(36.0)]).to_text()
+    a.player.tab = random[std.num.min<u64>(2, random.len())..std.num.min<u64>(10, random.len())].clone()
+    a.player.chosen = source.clone()
+    a.player_open(source)
+}
+
+/// Starts the page over, with `source` alone when there is one.
+fn App.player_open(mut a: App, source: Option<str>) needs { Page } {
+    a.stage_leave()
+    a.errands_leave()
+    let old = std.mem.replace(mut a.player, Player {})
+    for part in old.parts { if part.exists() { part.release() } }
+    if old.native.exists() { old.native.release() }
+    a.player = Player {
+        round: old.round + 1, source: source.clone(), chosen: source.clone(), tab: old.tab, frames: old.frames, coming: old.coming,
+    }
+    a.stream_drop(.Player)
+    let turn = a.errand_start(.Open)
+    match a.route {
+        .Watch { target, file } => {
+            let body = {
+                let w = web.wire.Writer.new()
+                w.text("ref", target)
+                w.known_count("file", file)
+                w.done()
+            }
+            a.player.coming[0].request = a.net.send(mut a.slots, web.net.Ask { path: "/api/play", body, scope: a.scope }, .Player(.Began { turn }))
+        }
+        .Play { video, .. } => {
+            a.title_ask(title_of(video))
+            a.errand_ask(.Open, web.api.PlayTitle { video: video.clone(), source: source.clone() })
+        }
+        _ => {}
+    }
+}
+
+pub fn App.player_leave(mut a: App) needs { Page } {
+    a.stage_leave()
+    a.errands_leave()
+    for part in a.player.parts.clone() { if part.exists() { part.release() } }
+    if a.player.native.exists() { a.player.native.release() }
+    a.player = Player { round: a.player.round, frames: a.player.frames.clone(), coming: a.player.coming.clone() }
+    name_tab("torrential")
+}
+
+/// The film or series a video belongs to.
+fn title_of(video: str) -> str { match core.text.split_once(video, ":") { .Some(p) => p.0, .None => video.clone() } }
+
+fn App.errand_start(mut a: App, errand: Errand) -> u32 needs { Page } {
+    let i = errand.at()
+    a.stop(a.player.coming[i].request)
+    let turn = a.player.coming[i].turn + 1
+    a.player.coming[i] = Coming { turn }
+    turn
+}
+
+/// Leaves an errand. A source that waited for the switch it was for is not the one that plays, which the engine hears.
+fn App.errand_stop(mut a: App, errand: Errand) needs { Page } {
+    let began = a.player.coming[errand.at()].begun.clone()
+    let _ = a.errand_start(errand)
+    if errand == Errand.Switch {
+        a.prime_drop()
+        if began is .Some(waiting) { if a.player.current is .Some(current) { a.keep_playing(current.started, waiting.play.id) } }
+    }
+}
+
+fn App.errands_leave(mut a: App) needs { Page } { for errand in [Errand.Open, Errand.Recover, Errand.Switch] { a.errand_stop(errand) } }
+
+/// Tells the engine that `started` plays on, and not `left`, which it took over for.
+fn App.keep_playing(mut a: App, started: Started, left: str) needs { Page } {
+    let source: Option<str> = match started.release { .Some(r) => .Some(r.id.text()), .None => .None }
+    a.when_decoding_known(.Player(.Keep(web.api.PlayTitle { video: started.video.clone(), source, leaving: .Some(left.clone()) })))
+}
+
+/// Asks the engine for one source, once it can say what this browser decodes.
+fn App.errand_ask(mut a: App, errand: Errand, ask: web.api.PlayTitle) needs { Page } {
+    let i = errand.at()
+    a.player.coming[i].attempt = Attempt { video: ask.video.clone() }
+    a.player.coming[i].ask = .Some(ask.clone())
+    a.when_decoding_known(.Player(.Ask { errand, turn: a.player.coming[i].turn }))
+}
+
+/// The languages to hear the video in, best first.
+fn App.hears(a: App) -> Vec<str> {
+    let out: Vec<str> = if a.player.language.is_empty() { [] } else { [a.player.language.clone()] }
+    if a.player.current is .Some(c) { for l in c.started.hears { out.push(l.clone()) } }
+    out
+}
+
+/// The languages to hear in what an errand brings. One the person chooses while it is on its way counts.
+fn App.errand_hears(a: App, errand: Errand) -> Vec<str> {
+    if errand != Errand.Open { return a.hears() }
+    match a.player.coming[errand.at()].begun { .Some(s) => s.hears.clone(), .None => [] }
+}
+
+/// Reads the video that started.
+fn App.errand_read(mut a: App, errand: Errand) needs { Page } {
+    let i = errand.at()
+    if a.player.coming[i].begun is .Some(s) {
+        let path = web.text.glue(["/api/media?id=", s.play.id, "&file=", web.text.whole(s.play.video.index.to_u64())])
+        a.player.coming[i].request = a.ask(path, .Player(.Read { errand, turn: a.player.coming[i].turn }))
+    }
+}
+
+/// An errand ended without a source to play.
+fn App.errand_failed(mut a: App, errand: Errand, error: web.api.Error) needs { Page } {
+    match errand {
+        .Open => a.player.phase = .Failed(error.clone()),
+        .Recover => a.player_tell(.Failed(error.clone())),
+        .Switch => a.player_turn(.Failed(error.clone())),
+    }
+}
+
+/// The engine found a source, or none.
+fn App.errand_ended(mut a: App, errand: Errand, move ended: Ended) needs { Page } {
+    let i = errand.at()
+    match move ended {
+        .Playing(started) => {
+            if errand == Errand.Open {
+                a.player.begun = .Some(started.clone())
+                a.player.phase = .Reading
+            }
+            a.player.coming[i].begun = .Some(started)
+            a.errand_read(errand)
+        }
+        .Failed { error, tried } => {
+            a.player.coming[i].attempt.passed = tried
+            a.errand_failed(errand, error)
+        }
+    }
+}
+
+fn App.errand_said(mut a: App, errand: Errand, reply: web.api.Reply) needs { Page } {
+    let i = errand.at()
+    let broke: Option<web.api.Error> = .None
+    match reply {
+        .Text(_) => {
+            if a.player.coming[i].ended.is_some() { return }
+            match (try reply.read<web.api.PlayMessage>()) {
+                .Ok(message) => {
+                    a.player.coming[i].ended = a.player.coming[i].attempt.heard(message)
+                    return
+                }
+                .Err(error) => {
+                    a.stop(a.player.coming[i].request)
+                    broke = .Some(error)
+                }
+            }
+        }
+        .Answer { status, body } => broke = .Some(web.api.error_of(status, body)),
+        .Broken => broke = .Some(web.api.unreachable()),
+        // The stream is read to its end, since the engine treats a caller that goes away early as one that no longer
+        // wants the source it is trying.
+        .End => broke = .Some(web.api.Error {
+            code: web.api.ENGINE_UNREACHABLE,
+            message: "The engine stopped answering before a source played.",
+            hint: .Some("Make sure torrential web is still running, then try again."),
+        }),
+    }
+    if std.mem.take(mut a.player.coming[i].ended) is .Some(ended) {
+        a.errand_ended(errand, ended)
+    } else if broke is .Some(error) {
+        a.errand_failed(errand, error)
+    }
+}
+
+/// The engine said what is in the file. When the browser cannot read the file, or not its audio in the languages wanted,
+/// and the engine has no ffmpeg yet, the engine fetches it first.
+fn App.errand_heard_media(mut a: App, errand: Errand, reply: web.api.Reply) needs { Page } {
+    let i = errand.at()
+    match (try reply.read<web.api.MediaInfo>()) {
+        .Ok(media) => {
+            let wanted = web.audio.spoken(media.audio, a.errand_hears(errand))
+            if a.player.coming[i].media.is_none() && media.ffmpeg == web.api.Readiness.Fetch && web.plan.of(media, wanted, true) is .NoFfmpeg {
+                a.player.coming[i].media = .Some(media)
+                let ask = web.net.Ask { path: "/api/ffmpeg", body: "{}", want: .Lines, scope: a.scope }
+                a.player.coming[i].request = a.net.send(mut a.slots, ask, .Player(.Ffmpeg { errand, turn: a.player.coming[i].turn }))
+                return
+            }
+            a.errand_ready(errand, media)
+        }
+        .Err(error) => if a.player.coming[i].media.is_some() { a.errand_unconverted(errand, error) } else { a.errand_failed(errand, error) },
+    }
+}
+
+/// Without ffmpeg, a file the browser reads plays with the audio it starts with.
+fn App.errand_unconverted(mut a: App, errand: Errand, error: web.api.Error) needs { Page } {
+    if a.player.coming[errand.at()].media.clone() is .Some(media) {
+        if web.plan.of(media, .None, true) is .NoFfmpeg { a.errand_failed(errand, error) } else { a.errand_ready(errand, media) }
+    }
+}
+
+fn App.errand_ffmpeg(mut a: App, errand: Errand, reply: web.api.Reply) needs { Page } {
+    let i = errand.at()
+    match reply {
+        .Text(_) => match (try reply.read<web.api.FfmpegMessage>()) {
+            .Ok(.Progress { done, size }) => if errand == Errand.Open { a.player.fetching = .Some((done, size)) },
+            .Ok(.Ready) => a.player.coming[i].fetched = true,
+            .Ok(.Error { error }) => {
+                a.stop(a.player.coming[i].request)
+                a.errand_unconverted(errand, error)
+            }
+            .Err(error) => {
+                a.stop(a.player.coming[i].request)
+                a.errand_unconverted(errand, error)
+            }
+        },
+        .End => if a.player.coming[i].fetched { a.errand_read(errand) } else { a.errand_unconverted(errand, web.api.unreachable()) },
+        .Answer { status, body } => a.errand_unconverted(errand, web.api.error_of(status, body)),
+        .Broken => a.errand_unconverted(errand, web.api.unreachable()),
+    }
+}
+
+/// The video that started can be played.
+fn App.errand_ready(mut a: App, errand: Errand, media: web.api.MediaInfo) needs { Page } {
+    let started = match a.player.coming[errand.at()].begun.clone() { .Some(s) => s, .None => return }
+    match errand {
+        .Open => {
+            a.player.phase = .Ready
+            let (start, resumed) = a.player_start(started)
+            a.player_swap(Current { started, media: media.clone(), start, resumed, poster: "", held: false })
+        }
+        .Recover => {
+            a.player_swap(Current { started, media: media.clone(), start: a.place(), resumed: false, poster: a.still(), held: false })
+            a.player.moved_until = .Some(web.Browser.steady() + MOVED_MS)
+            a.player_tell(.Playing)
+        }
+        .Switch => {
+            let audio = web.plan.starting_audio(media, a.hears())
+            let plan = web.plan.of(media, audio, true)
+            if plan.is_blocked() {
+                a.player_turn(.Failed(web.api.Error {
+                    code: "media_error_4",
+                    message: if plan is .NoFfmpeg { "This browser reads it only with ffmpeg, which is not there." } else { "This browser has no decoder for it." },
+                }))
+                return
+            }
+            a.player.prime = Prime { media: .Some(media.clone()), audio, timer: a.after(WITHIN_MS, .Player(.Prime { turn: a.player.coming[2].turn, step: .Slow })) }
+            a.prime_ask()
+        }
+    }
+}
+
+/// Puts a source on screen.
+fn App.player_swap(mut a: App, current: Current) needs { Page } {
+    a.stage_leave()
+    a.player.current = .Some(current.clone())
+    a.stage_enter(current.started.play, current.media, current.start, current.resumed, current.held, a.hears())
+}
+
+/// Where the playhead is, in seconds. A video that ended starts over.
+fn App.place(a: App) -> f64 needs { Page } {
+    let start = match a.player.current { .Some(c) => c.start, .None => 0.0 }
+    let v = a.player.video
+    if !v.exists() { return start }
+    if v.get("ended").truthy() { return 0.0 }
+    let now = playhead(v)
+    if now > 0.0 { now } else { start }
+}
+
+/// The frame on screen, to keep showing while the next source loads.
+fn App.still(a: App) -> str needs { Page } {
+    let v = a.player.video
+    if !v.exists() || v.get_number("videoWidth") == 0.0 { return "" }
+    let canvas = web.js.document().call("createElement", [web.js.text("canvas")])
+    canvas.set("width", v.get("videoWidth"))
+    canvas.set("height", v.get("videoHeight"))
+    let _ = canvas.call("getContext", [web.js.text("2d")]).call("drawImage", [v, web.js.num(0.0), web.js.num(0.0)])
+    let picture = canvas.call("toDataURL", [web.js.text("image/jpeg"), web.js.num(0.85)])
+    if picture.exists() { picture.to_text() } else { "" }
+}
+
+/// Where the new source has to send its video from.
+fn App.prime_place(a: App) -> f64 needs { Page } {
+    let end = std.f64.INFINITY
+    if a.player.prime.media is .Some(m) { if m.duration is .Some(d) && d > 0.0 { end = d - 5.0 } }
+    std.f64.max(0.0, std.f64.min(a.place(), end))
+}
+
+fn App.prime_ask(mut a: App) needs { Page } {
+    let started = match a.player.coming[2].begun.clone() { .Some(s) => s, .None => return }
+    let media = match a.player.prime.media.clone() { .Some(m) => m, .None => return }
+    a.prime_hang_up()
+    let from = a.prime_place()
+    a.player.prime.from = from
+    a.player.prime.got = 0.0
+    a.player.prime.round += 1
+    let abort = web.js.GLOBAL.get("AbortController").make([]).keep()
+    a.player.prime.abort = abort
+    let options = web.js.object([("signal", abort.get("signal"))])
+    let audio = a.player.prime.audio
+    let file = started.play.video
+    let url = file.url
+    if web.plan.of(media, audio, true) is .Remux { convert, .. } {
+        url = web.api.stream_url(started.play.id, file.index, from, audio, convert)
+    } else {
+        let size = file.size.to_f64()
+        let start = match media.duration { .Some(d) => if d > 0.0 { std.f64.min(std.f64.floor(from / d * size), std.f64.max(0.0, size - ENOUGH)) } else { 0.0 }, .None => 0.0 }
+        let end = std.f64.min(start + ENOUGH, size) - 1.0
+        options.set("headers", web.js.object([("range", web.js.text(web.text.glue(["bytes=", web.text.number(start), "-", web.text.number(end)])))]))
+    }
+    a.prime_waits(web.js.GLOBAL.call("fetch", [web.js.text(url), options]), .Answered)
+}
+
+fn App.prime_waits(mut a: App, promise: web.js.Val, step: Primed) needs { Page } {
+    let turn = a.player.coming[2].turn
+    let _ = a.slots.settle(promise, .Player(.Prime { turn, step }), .Player(.Prime { turn, step: .Broke }))
+}
+
+fn App.prime_hang_up(mut a: App) needs { Page } {
+    if a.player.prime.abort.exists() {
+        let _ = a.player.prime.abort.call("abort", [])
+        a.player.prime.abort.release()
+        a.player.prime.abort = web.js.UNDEFINED
+    }
+    if a.player.prime.reader.exists() { a.player.prime.reader.release() }
+    a.player.prime.reader = web.js.UNDEFINED
+}
+
+fn App.prime_drop(mut a: App) needs { Page } {
+    a.prime_hang_up()
+    a.clear(a.player.prime.timer)
+    a.player.prime = Prime {}
+}
+
+fn App.prime_heard(mut a: App, step: Primed, ev: web.js.Val) needs { Page } {
+    a.quiet = true
+    if a.player.prime.media.is_none() { return }
+    match step {
+        .Answered => {
+            let status = ev.get_number("status").to_u64()
+            if status >= 200 && status < 300 && ev.get("body").exists() {
+                a.player.prime.reader = ev.get("body").call("getReader", []).keep()
+                a.prime_waits(a.player.prime.reader.call("read", []), .Chunk)
+            } else {
+                leave_if_unpaired(status)
+                a.player_turn(.Failed(web.api.unreachable()))
+            }
+        }
+        .Chunk => {
+            if !ev.get("done").truthy() {
+                a.player.prime.got += ev.get("value").get_number("length")
+                if a.player.prime.got < ENOUGH {
+                    a.prime_waits(a.player.prime.reader.call("read", []), .Chunk)
+                    return
+                }
+            }
+            // The rest of a film converted from here is the player's to ask for.
+            if apart(a.prime_place(), a.player.prime.from) >= NEAR_S && a.player.prime.round < ROUNDS { a.prime_ask() } else { a.prime_done() }
+        }
+        .Broke => if a.player.prime.abort.exists() { a.player_turn(.Failed(web.api.unreachable())) },
+        .Slow => a.player_turn(.Failed(web.api.Error { code: web.api.STREAM_FAILED, message: "It sends this part of the video too slowly." })),
+    }
+}
+
+/// The new source takes over the picture.
+fn App.prime_done(mut a: App) needs { Page } {
+    let started = match a.player.coming[2].begun.clone() { .Some(s) => s, .None => return }
+    let media = match a.player.prime.media.clone() { .Some(m) => m, .None => return }
+    let start = a.prime_place()
+    let v = a.player.video
+    let held = v.exists() && v.get("paused").truthy() && !v.get("ended").truthy() && v.get_number("readyState") >= 2.0
+    a.player.coming[2].begun = .None
+    a.player.before = a.player.current.clone()
+    a.player_swap(Current { started, media: media.clone(), start, resumed: false, poster: a.still(), held })
+    a.player_turn(.Swapped { at: start })
+}
+
+/// Tells the recovery what happened, and does what it then asks for.
+fn App.player_tell(mut a: App, event: web.recovery.Event) needs { Page } {
+    let was = a.player.recovery is .Switching { .. }
+    let next = web.recovery.recover(a.player.recovery, event)
+    a.quiet = a.quiet && next == a.player.recovery
+    a.player.recovery = next
+    let is = a.player.recovery is .Switching { .. }
+    if was && !is { a.errand_stop(.Recover) }
+    if is && !was && a.player.current is .Some(c) {
+        let ask = web.api.PlayTitle { video: c.started.video.clone(), replace: .Some(c.started.play.id.clone()) }
+        let _ = a.errand_start(.Recover)
+        a.errand_ask(.Recover, ask)
+    }
+}
+
+/// Tells the switch the person asked for what happened, and does what it then asks for.
+pub fn App.player_turn(mut a: App, event: web.switching.Event) needs { Page } {
+    let was = a.player.switching.clone()
+    let next = web.switching.change(was, event)
+    if next == was { return }
+    a.quiet = false
+    a.player.switching = next.clone()
+    if was is .Finding { .. } { a.errand_stop(.Switch) }
+    a.player.seen_until = if next is .Switched { .. } | .Failed { .. } { .Some(web.Browser.steady() + SEEN_MS) } else { .None }
+    let current = match a.player.current.clone() { .Some(c) => c, .None => return }
+    match next {
+        .Finding { to } => {
+            let ask = web.api.PlayTitle { video: current.started.video.clone(), source: .Some(to.id.text()), leaving: .Some(current.started.play.id.clone()) }
+            let _ = a.errand_start(.Switch)
+            a.errand_ask(.Switch, ask)
+        }
+        // Back to the source before, from where the new one got to.
+        .Returning { .. } => if a.player.before.clone() is .Some(before) {
+            a.keep_playing(before.started, current.started.play.id)
+            let shows = a.still()
+            before.start = a.place()
+            before.resumed = false
+            before.poster = if shows.is_empty() { current.poster } else { shows }
+            before.held = false
+            a.player_swap(before)
+            a.player_turn(.Returned)
+        },
+        .Switched { .. } => if current.started.release is .Some(r) {
+            a.player.chosen = .Some(r.id.text())
+            rename(mut a, web.route.play(current.started.video, .Some(r.id.text())))
+        },
+        _ => {}
+    }
+}
+
+/// This source cannot go on.
+pub fn App.player_stuck(mut a: App, error: web.api.Error) needs { Page } {
+    if a.player.switching is .Starting { .. } { a.player_turn(.Stuck(error.clone())) }
+}
+
+/// The person chose a source from the list.
+pub fn App.player_chose(mut a: App, id: str) needs { Page } {
+    a.stage.sources = false
+    let current = match a.player.current.clone() { .Some(c) => c, .None => return }
+    if a.chosen(.Player, id, current.started.release) is .Some(release) { a.player_switch(release) }
+}
+
+fn App.player_switch(mut a: App, release: core.Release) needs { Page } {
+    let playing = match a.player.current { .Some(c) => c.started.ids(), .None => [] }
+    if playing.contains(release.id.text()) {
+        a.player_turn(.Cancel)
+        return
+    }
+    a.player_tell(.Chosen)
+    a.player_turn(.Choose { to: release.clone() })
+}
+
+/// Looks at the video once a second, for a title: for the switch under way, or the recovery.
+fn App.player_watch(mut a: App) needs { Page } {
+    if a.player_kind() is .Torrent { return }
+    let source = match a.player.before { .Some(b) => b.started.play.id.clone(), .None => "" }
+    let key = web.text.glue([word(a.player.switching.under_way()), " ", source])
+    if key == a.stage.watch_for { return }
+    a.stage.watch_for = key
+    a.clear(a.stage.watch)
+    a.stage.watch = a.every(1000.0, a.on_stage(.Watch))
+}
+
+fn App.player_sample(mut a: App) needs { Page } {
+    let current = match a.player.current.clone() { .Some(c) => c, .None => return }
+    let v = a.player.video
+    let (now, time) = (web.Browser.steady(), playhead(v))
+    let paused = v.get("paused").truthy()
+    let waiting = a.stage.seen.waiting && !paused
+    if a.player.switching.under_way() {
+        let from = match a.player.before { .Some(b) => b.started.release.clone(), .None => current.started.release }
+        if from is .Some(release) {
+            a.player_turn(.Sample { seen: web.switching.Sample { now, time, waiting, still: paused && v.get_number("readyState") >= 2.0 }, from: release })
+        }
+        return
+    }
+    let ahead = ahead_around(v) ?? 0.0
+    let (receiving, failed) = match a.playing_job() {
+        .Some(j) => (j.progress.down_rate > 0 || j.status is .Done { .. }, j.status is .Error { .. }),
+        .None => (false, false),
+    }
+    a.player_tell(.Sample(web.recovery.Sample { now, time, waiting, ahead, receiving, failed }))
+}
+
+/// Ends a notice that showed for long enough.
+fn App.player_due(mut a: App, now: f64) -> bool needs { Page } {
+    if a.player.moved_until is .Some(until) && now >= until {
+        a.player.moved_until = .None
+        return true
+    }
+    if a.player.seen_until is .Some(until) && now >= until {
+        a.player_turn(.Seen)
+        return true
+    }
+    false
+}
+
+/// Where a video starts: where this browser saw a torrent's file stop, or where the engine keeps a title's place.
+fn App.player_start(a: App, started: Started) -> (f64, bool) needs { Page } {
+    if a.route is .Watch { .. } {
+        let stored = web.storage.position(started.play.id, started.play.video.index)
+        let start = match stored { .Some(p) => if p.finished || p.time <= WORTH_SAVING { 0.0 } else { p.time }, .None => 0.0 }
+        return (start, start > 0.0)
+    }
+    let start = started.resume_at ?? 0.0
+    (start, start > 0.0)
+}
+
+/// A stored position this early is not worth resuming.
+const WORTH_SAVING: f64 = 5.0
+
+/// Keeps where the video is. `starts` when it started or resumed here since the last save, which takes the place from
+/// other screens.
+fn App.player_save(mut a: App, time: f64, length: Option<f64>, starts: bool) needs { Page } {
+    let current = match a.player.current.clone() { .Some(c) => c, .None => return }
+    let known = length.filter { d => d > 0.0 }
+    if a.route is .Watch { .. } || current.started.release.is_none() {
+        if known is .Some(duration) && time > WORTH_SAVING {
+            let p = current.started.play
+            web.storage.save_position(web.storage.Position { id: p.id, file: p.video.index, name: p.name, path: p.video.path, time, duration })
+        }
+        return
+    }
+    let release: Option<str> = match current.started.release { .Some(r) => .Some(r.id.text()), .None => .None }
+    let entry = web.api.Position { video: current.started.video, position: time, duration: known, release, tab: a.player.tab.clone(), starts }
+    let _ = a.net.send(mut a.slots, web.net.Ask { path: "/api/watched", body: entry.wire(), keepalive: true }, .Idle)
+}
+
+fn App.player_forget(mut a: App) needs { Page } {
+    let current = match a.player.current.clone() { .Some(c) => c, .None => return }
+    if current.started.release.is_none() {
+        web.storage.forget_position(current.started.play.id, current.started.play.video.index)
+    } else {
+        let _ = a.ask_on("/api/watched/forget", web.wire.only("video", current.started.video), .Idle)
+    }
+}
+
+/// Where Back goes when the player was opened directly.
+fn App.player_home(a: App) -> str { match a.route { .Play { video, .. } => web.route.title(title_of(video), .None, .None), _ => "/" } }
+
+fn App.player_back(mut a: App) needs { Page } { go_back(mut a, a.player_home()) }
+
+/// Adds to a cast sent from the player where it is, and gives the page to go back to.
+pub fn App.player_cast(a: App, mut start: web.api.CastStart, mut back: Option<str>) needs { Page } {
+    if a.stage.on { start.start_at = .Some(playhead(a.player.video)) }
+    back = .Some(a.player_home())
+}
+
+/// Steps aside for the TV.
+pub fn App.player_leave_for_tv(mut a: App, to: str) needs { Page } {
+    if a.stage.on { let _ = a.player.video.call("pause", []) }
+    go_back(mut a, to)
+}
+
+/// The page of the title that plays, once the engine said it.
+fn App.player_page(a: App) -> Option<view core.TitlePage> {
+    match a.route { .Play { video, .. } => a.kept.pages.get(title_of(video)), _ => .None }
+}
+
+/// The film or episode that plays, or that the engine tries.
+fn App.player_video(a: App) -> str {
+    if a.player.current is .Some(c) { return c.started.video.clone() }
+    if a.player.begun is .Some(s) { return s.video.clone() }
+    a.player.coming[0].attempt.video.clone()
+}
+
+pub fn App.player_kind(a: App) -> Kind {
+    if a.route is .Watch { .. } { return .Torrent }
+    if std.text.contains(a.player_video(), ":") { return .Episode }
+    if a.player_page() is .Some(p) { if p.details.card.kind == core.TitleKind.Series { return .Episode } }
+    .Film
+}
+
+fn App.player_episode(a: App) -> Option<core.EpisodeInfo> {
+    if a.player.coming[0].attempt.episode is .Some(e) { return .Some(e.clone()) }
+    let video = match video_of(a.player_video()) { .Some(v) => v, .None => return .None }
+    match a.player_page() { .Some(p) => web.words.find_episode(p.details.seasons, video), .None => .None }
+}
+
+/// The name of the title, empty until it is known.
+fn App.player_name(a: App) -> str {
+    if a.player.coming[0].attempt.title is .Some(t) { return t.name.clone() }
+    match a.player_page() { .Some(p) => p.details.card.name.clone(), .None => "" }
+}
+
+/// Under the title: an episode's number and name, or a film's year.
+fn App.player_detail(a: App) -> str {
+    if a.player_episode() is .Some(e) { return web.text.glue([web.words.episode_code(e.episode), " · ", web.words.episode_name(e)]) }
+    let year: Option<u16> = .None
+    if a.player_page() is .Some(p) { year = p.details.card.year }
+    if a.player.coming[0].attempt.title is .Some(t) { if t.year.is_some() { year = t.year } }
+    match year { .Some(y) => if y == 0 { "" } else { "$y" }, .None => "" }
+}
+
+/// The video after this one, or before it: its name, and its page.
+fn App.neighbor(a: App, next: bool) -> Option<(str, str)> {
+    if a.route is .Watch { .. } {
+        let videos = a.stage.videos
+        let release = match a.playing() { .Some(p) => p.name.clone(), .None => "" }
+        let here = videos.find_index { f => f.index == a.stage.file }
+        // The original looks one after and one before a file it does not find at -1.
+        let at: Option<u64> = match here { .Some(i) => if next { .Some(i + 1) } else if i > 0 { .Some(i - 1) } else { .None }, .None => if next { .Some(0) } else { .None } }
+        if at is .Some(i) && i < videos.len() { return .Some((episode_of(videos[i].path, release), web.route.watch(a.stage.id, .Some(videos[i].index)))) }
+        return .None
+    }
+    let page = match a.player_page() { .Some(p) => p, .None => return .None }
+    let video = match video_of(a.player_video()) { .Some(v) => v, .None => return .None }
+    let here = match web.words.find_episode(page.details.seasons, video) { .Some(e) => e, .None => return .None }
+    let order = web.words.playing_order(page.details.seasons, here.episode.season == 0)
+    let at = match (order.find_index { e => e.episode == here.episode }) { .Some(i) => i, .None => return .None }
+    if !next && at == 0 { return .None }
+    let to = if next { at + 1 } else { at - 1 }
+    if to >= order.len() { return .None }
+    let e = order[to]
+    .Some((web.text.glue([web.words.episode_code(e.episode), " · ", web.words.episode_name(e)]), web.route.play(web.text.glue([page.details.card.id.text(), ":", web.text.whole(e.episode.season.to_u64()), ":", web.text.whole(e.episode.episode.to_u64())]), .None)))
+}
+
+fn spaced_name(path: str) -> str {
+    let own = web.release.readable(web.release.file_name(path))
+    web.text.trim(web.text.glue([own.title, " ", own.tags]))
+}
+
+/// A file of a season by its own name: the episode, without the show's title that its release already says.
+fn episode_of(path: str, release: str) -> str {
+    let whole = spaced_name(path)
+    let show = web.release.readable(release).title
+    if whole.starts_with(show) {
+        let rest = web.text.trim(whole[show.len()..whole.len()])
+        if !rest.is_empty() { return rest }
+    }
+    whole
+}
+
+/// A name for what plays, over the picture, and what is under it.
+fn App.heading(a: App) -> (str, str) {
+    if !(a.route is .Watch { .. }) { return (a.player_name(), a.player_detail()) }
+    let play = match a.playing() { .Some(p) => p, .None => return ("", "") }
+    release_heading(play.name, if a.stage.videos.len() > 1 { play.video.path.clone() } else { "" })
+}
+
+/// A release by its name, and by `file` when the torrent has several videos. A file of a season reads as the show over
+/// the episode. A single film reads as its title over its tags.
+fn release_heading(name: str, file: str) -> (str, str) {
+    let release = web.release.readable(name)
+    if file.is_empty() { return (release.title, release.tags) }
+    let whole = spaced_name(file)
+    let episode = if whole.starts_with(release.title) { web.text.trim(whole[release.title.len()..whole.len()]) } else { whole }
+    if episode.is_empty() { (release.title, release.tags) } else { (release.title, episode) }
+}
+
+/// What the system's media controls say plays, and what it belongs to.
+fn App.now_playing(a: App) -> (str, str) {
+    match a.player_kind() {
+        .Torrent => {
+            let play = match a.playing() { .Some(p) => p, .None => return ("", "") }
+            let release = web.release.readable(play.name).title
+            (if a.stage.videos.len() > 1 { episode_of(play.video.path, play.name) } else { release.clone() }, release)
+        }
+        .Episode => {
+            let detail = a.player_detail()
+            (if detail.is_empty() { a.player_name() } else { detail }, a.player_name())
+        }
+        .Film => (a.player_name(), ""),
+    }
+}
+
+/// What the engine says it plays, once something started.
+fn App.playing(a: App) -> Option<web.api.PlayInfo> {
+    if a.player.current is .Some(c) { return .Some(c.started.play.clone()) }
+    if a.player.begun is .Some(s) { return .Some(s.play.clone()) }
+    .None
+}
+
+fn is_infohash(s: str) -> bool { std.text.skip_bytes(s, 0, { b => web.text.is_digit(b) || b >= 'a' && b <= 'f' }) == s.len() }
+
+/// The download behind the video, as it is now.
+fn App.playing_job(a: App) -> Option<core.Job> {
+    let play = match a.playing() {
+        .Some(p) => p,
+        .None => return match a.route { .Watch { target, .. } => if target.len() == 40 && is_infohash(target) { a.job(target) } else { .None }, _ => .None },
+    }
+    match a.job(play.id) { .Some(j) => .Some(j), .None => .Some(play.job.clone()) }
+}
+
+/// Puts what the page waits for in step before it is drawn.
+pub fn App.player_settle(mut a: App) needs { Page } {
+    let video: str = match a.player.current { .Some(c) => if a.player.listed { c.started.video.clone() } else { "" }, .None => "" }
+    a.stream_set(.Player, video)
+    a.stage_settle()
+    let name = if a.route is .Watch { .. } {
+        let own: str = match a.playing() { .Some(p) => p.name.clone(), .None => match a.playing_job() { .Some(j) => j.name ?? "", .None => "" } }
+        if own.is_empty() { "" } else { web.release.readable(own).title }
+    } else {
+        let title = a.player_name()
+        if title.is_empty() { "" } else { match a.player_episode() { .Some(e) => web.text.glue([title, " ", web.words.episode_code(e.episode)]), .None => title } }
+    }
+    name_tab(if name.is_empty() { "torrential" } else { web.text.glue([name, " · torrential"]) })
+}
+
+/// A key was pressed anywhere. Until the video plays, only Back does something, and a TV's browser is kept from also
+/// going back a page by itself.
+pub fn App.player_key(mut a: App, ev: web.js.Val) needs { Page } {
+    if a.stage.on {
+        a.stage_key(ev)
+        return
+    }
+    if web.keys.command(web.keys.Press.of(ev)) is .Some(.Leave) {
+        let _ = ev.call("preventDefault", [])
+        a.player_back()
+    }
+}
+
+pub fn App.player_heard(mut a: App, move m: PlayerMsg, ev: web.js.Val, reply: web.api.Reply) needs { Page } {
+    match move m {
+        .Began { turn } => {
+            if turn != a.player.coming[0].turn { return }
+            match (try reply.read<web.api.PlayInfo>()) {
+                .Ok(play) => a.errand_ended(.Open, .Playing(Started { video: "", release: .None, play, resume_at: .None, hears: [] })),
+                .Err(error) => a.errand_failed(.Open, error),
+            }
+        }
+        .Ask { errand, turn } => {
+            a.quiet = true
+            let i = errand.at()
+            if turn != a.player.coming[i].turn { return }
+            if a.player.coming[i].ask.clone() is .Some(ask) {
+                ask.viewer = .Some(a.viewer())
+                a.player.coming[i].request = a.net.send(mut a.slots, web.net.Ask { path: "/api/title/play", body: ask.wire(), want: .Lines, scope: a.scope }, .Player(.Said { errand, turn }))
+            }
+        }
+        .Said { errand, turn } => if turn == a.player.coming[errand.at()].turn { a.errand_said(errand, reply) },
+        .Read { errand, turn } => if turn == a.player.coming[errand.at()].turn { a.errand_heard_media(errand, reply) },
+        .Ffmpeg { errand, turn } => if turn == a.player.coming[errand.at()].turn { a.errand_ffmpeg(errand, reply) },
+        .Keep(ask) => {
+            a.quiet = true
+            ask.viewer = .Some(a.viewer())
+            let _ = a.net.send(mut a.slots, web.net.Ask { path: "/api/title/play", body: ask.wire(), want: .Lines }, .Idle)
+        }
+        .Prime { turn, step } => if turn == a.player.coming[2].turn { a.prime_heard(step, ev) },
+        .Back => a.player_back(),
+        .Retry => a.player_open(a.player.chosen.clone()),
+        .Look => a.player_tell(.Retry { now: web.Browser.steady() }),
+        .Cancel => a.player_turn(.Cancel),
+        .Return { id } => if a.player.switching.clone() is .Switched { from, .. } && from.id.text() == id { a.player_switch(from) },
+    }
+}

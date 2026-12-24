@@ -1,0 +1,245 @@
+/// The globs of `--files`, read and matched as the globset crate does with case ignored and `*` crossing `/`.
+namespace daemon.glob
+
+/// How deep braces may nest in a glob that can be matched.
+const DEEPEST: u64 = 249
+
+/// One bit for each byte a class takes.
+@derive(Copy, Eq)
+struct Class { bits: [u64; 4] }
+
+enum Token {
+    Byte(u8),
+    Any,
+    Many,
+    /// `**/` at the start.
+    Prefix,
+    /// `/**` at the end.
+    Suffix,
+    /// `/**/`.
+    Between,
+    OneOf(Class),
+    Either(Vec<Vec<Token>>),
+}
+
+pub struct Glob { priv tokens: Vec<Token>, priv depth: u64 }
+
+/// Why `text` is not a glob.
+pub struct Bad { pub why: str }
+
+struct Reader {
+    chars: Vec<std.text.Char>
+    at: u64
+    prev: Option<std.text.Char>
+    cur: Option<std.text.Char>
+    opened: Vec<u64>
+    branches: Vec<Vec<Token>>
+}
+
+pub fn read(text: str) -> Glob fails { Bad } {
+    let chars: Vec<std.text.Char> = []
+    for c in text.chars() { chars.push(c) }
+    let r = Reader { chars, at: 0, prev: .None, cur: .None, opened: [], branches: [[]] }
+    let depth: u64 = 0
+    loop {
+        let c = match bump(mut r) { .Some(c) => c, .None => break }
+        if c == '?' { push(mut r, .Any) }
+        else if c == '*' { star(mut r) }
+        else if c == '[' { class(mut r)? }
+        else if c == '{' {
+            r.opened.push(r.branches.len())
+            depth = std.num.max<u64>(depth, r.opened.len())
+            r.branches.push([])
+        } else if c == '}' {
+            let from = match r.opened.try_pop() { .Some(from) => from, .None => fail Bad { why: "unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)" } }
+            let inner: Vec<Vec<Token>> = []
+            while r.branches.len() > from { if r.branches.try_remove(from) is .Some(branch) { inner.push(branch) } }
+            push(mut r, .Either(inner))
+        } else if c == ',' && !r.opened.is_empty() { r.branches.push([]) }
+        else if c == '\\' {
+            match bump(mut r) { .Some(c) => literal(mut r, c), .None => fail Bad { why: "dangling '\\'" } }
+        } else { literal(mut r, c) }
+    }
+    if r.branches.len() != 1 { fail Bad { why: "unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)" } }
+    match r.branches.try_pop() { .Some(tokens) => Glob { tokens, depth }, .None => Glob { tokens: [], depth } }
+}
+
+fn bump(mut r: Reader) -> Option<std.text.Char> {
+    r.prev = r.cur
+    r.cur = if r.at < r.chars.len() { .Some(r.chars[r.at]) } else { .None }
+    r.at += 1
+    r.cur
+}
+
+fn peek(r: Reader) -> Option<std.text.Char> { if r.at < r.chars.len() { .Some(r.chars[r.at]) } else { .None } }
+
+fn holds(c: Option<std.text.Char>, is: u32) -> bool { match c { .Some(c) => c == is, .None => false } }
+
+fn push(mut r: Reader, move token: Token) { let last = r.branches.len() - 1; r.branches[last].push(token) }
+
+fn literal(mut r: Reader, c: std.text.Char) {
+    let text = ""
+    std.text.push_scalar(mut text, c)
+    let bytes: [u8] = text
+    for b in bytes { push(mut r, .Byte(b)) }
+}
+
+fn two_stars(mut r: Reader) { push(mut r, .Many); push(mut r, .Many) }
+
+fn star(mut r: Reader) {
+    let before = r.prev
+    if !holds(peek(r), '*') { push(mut r, .Many); return }
+    let _ = bump(mut r)
+    let after = peek(r)
+    if r.branches[r.branches.len() - 1].is_empty() {
+        if after.is_some() && !holds(after, '/') { two_stars(mut r); return }
+        push(mut r, .Prefix)
+        let _ = bump(mut r)
+        return
+    }
+    if !holds(before, '/') && (r.branches.len() <= 1 || !holds(before, ',') && !holds(before, '{')) { two_stars(mut r); return }
+    let ends = after.is_none() || r.branches.len() >= 2 && (holds(after, ',') || holds(after, '}'))
+    if !ends && !holds(after, '/') { two_stars(mut r); return }
+    if after.is_none() || holds(after, '/') { let _ = bump(mut r) }
+    let last = r.branches.len() - 1
+    match r.branches[last].try_pop() {
+        .Some(.Prefix) => push(mut r, .Prefix),
+        .Some(.Suffix) => push(mut r, .Suffix),
+        _ => push(mut r, if ends { .Suffix } else { .Between }),
+    }
+}
+
+fn class(mut r: Reader) fails { Bad } {
+    let negated = holds(peek(r), '!') || holds(peek(r), '^')
+    if negated { let _ = bump(mut r) }
+    let ranges: Vec<(std.text.Char, std.text.Char)> = []
+    let first = true
+    let open = false
+    loop {
+        let c = match bump(mut r) { .Some(c) => c, .None => fail Bad { why: "unclosed character class; missing ']'" } }
+        if c == ']' && !first { break }
+        if c == '-' && !first && !open { open = true; first = false; continue }
+        if open {
+            let last = ranges.len() - 1
+            let from = ranges[last].0
+            if c < from { fail Bad { why: "invalid range; '${of_char(from)}' > '${of_char(c)}'" } }
+            ranges[last] = (from, c)
+            open = false
+        } else { ranges.push((c, c)) }
+        first = false
+    }
+    if open { let dash = std.text.Char('-'); ranges.push((dash, dash)) }
+    let set = Class { bits: [0; 4] }
+    // A character outside ASCII stands for its bytes, each of which the class takes by itself.
+    for range in ranges {
+        let from = of_char(range.0)
+        let to = of_char(range.1)
+        let a: [u8] = from
+        let b: [u8] = to
+        if range.0 == range.1 { for x in a { add(mut set, x, x) } }
+        else {
+            for i in 0..a.len() - 1 { add(mut set, a[i], a[i]) }
+            add(mut set, a[a.len() - 1], b[0])
+            for i in 1..b.len() { add(mut set, b[i], b[i]) }
+        }
+    }
+    if negated { for i in 0..4 { set.bits[i] = ~set.bits[i] } }
+    push(mut r, .OneOf(set))
+}
+
+fn of_char(c: std.text.Char) -> str { let s = ""; std.text.push_scalar(mut s, c); s }
+
+fn add(mut set: Class, from: u8, to: u8) {
+    let b = from.to_u64()
+    while b <= to.to_u64() {
+        for x in [b, other_case(b)] { set.bits[x / 64] |= 1 << (x % 64) }
+        b += 1
+    }
+}
+
+fn takes(set: Class, b: u8) -> bool { let x = b.to_u64(); set.bits[x / 64] >> (x % 64) & 1 == 1 }
+
+fn other_case(b: u64) -> u64 { if b >= 65 && b <= 90 { b + 32 } else if b >= 97 && b <= 122 { b - 32 } else { b } }
+
+pub fn Glob.is_too_deep(g: Glob) -> bool { g.depth > DEEPEST }
+
+pub fn Glob.matches(g: Glob, path: str) -> bool {
+    if g.tokens.len() == 1 && g.tokens[0] is .Prefix { return true }
+    let bytes: [u8] = path
+    let at: Vec<bool> = Vec.filled(bytes.len() + 1, false)
+    at[0] = true
+    let end = after(g.tokens, bytes, at)
+    end[bytes.len()]
+}
+
+/// Every place `tokens` can end in `text` when they start at any of the places in `from`.
+fn after(tokens: Vec<Token>, text: [u8], from: Vec<bool>) -> Vec<bool> {
+    let at = from.clone()
+    for token in tokens { at = step(token, text, at) }
+    at
+}
+
+fn step(token: Token, text: [u8], from: Vec<bool>) -> Vec<bool> {
+    let n = text.len()
+    let to: Vec<bool> = Vec.filled(n + 1, false)
+    match token {
+        .Byte(b) => for i in 0..n { if from[i] && (text[i] == b || other_case(text[i].to_u64()) == b.to_u64()) { to[i + 1] = true } },
+        .Any => for i in 0..n { to[i + 1] = from[i] },
+        .OneOf(set) => for i in 0..n { to[i + 1] = from[i] && takes(set, text[i]) },
+        .Many => { let on = false; for i in 0..n + 1 { on = on || from[i]; to[i] = on } },
+        .Prefix => {
+            let on = false
+            for i in 0..n + 1 {
+                to[i] = from[i] || on && text[i - 1] == 47
+                on = on || from[i]
+            }
+        }
+        .Suffix => {
+            let on = false
+            for i in 0..n { on = on || from[i] && text[i] == 47; to[i + 1] = on }
+        }
+        // A slash, or two with anything between them.
+        .Between => {
+            let on = false
+            for i in 0..n {
+                let slash = text[i] == 47
+                to[i + 1] = slash && (from[i] || on)
+                on = on || slash && from[i]
+            }
+        }
+        .Either(branches) => {
+            let any = false
+            for branch in branches {
+                if is_nothing(branch) { continue }
+                any = true
+                let end = after(branch, text, from)
+                for i in 0..n + 1 { to[i] = to[i] || end[i] }
+            }
+            if !any { return from.clone() }
+        }
+    }
+    to
+}
+
+/// Whether `tokens` leave no trace in the glob: a branch with nothing in it is no choice.
+fn is_nothing(tokens: Vec<Token>) -> bool {
+    for token in tokens {
+        match token {
+            .Either(branches) => for branch in branches { if !is_nothing(branch) { return false } },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// `text` as a glob that matches only itself.
+pub fn escape(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c in text.chars() {
+        let special = c == '?' || c == '*' || c == '[' || c == ']' || c == '{' || c == '}'
+        if special { std.text.push(mut out, "[") }
+        std.text.push_scalar(mut out, c)
+        if special { std.text.push(mut out, "]") }
+    }
+    out
+}

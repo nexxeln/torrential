@@ -1,0 +1,93 @@
+/// The items of an RSS feed, as nyaa, Academic Torrents and Torznab indexers write them.
+namespace search.rss
+
+pub struct Item {
+    fields: Vec<(str, str)> = []
+    /// Torznab `<torznab:attr name=… value=…/>` pairs.
+    attrs: Vec<(str, str)> = []
+    pub enclosure: Option<str> = .None
+}
+
+/// The first field named `name` that is not empty.
+pub fn Item.get(item: Item, name: str) -> Option<str> {
+    for i in 0..item.fields.len() {
+        if item.fields[i].0 == name && !item.fields[i].1.is_empty() { return .Some(item.fields[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn Item.all(item: Item, name: str) -> Vec<str> {
+    [item.fields[i].1.clone() for i in 0..item.fields.len() if item.fields[i].0 == name && !item.fields[i].1.is_empty()]
+}
+
+pub fn Item.attr(item: Item, name: str) -> Option<str> {
+    for i in 0..item.attrs.len() { if item.attrs[i].0 == name { return .Some(item.attrs[i].1.clone()) } }
+    .None
+}
+
+pub fn Item.attrs(item: Item, name: str) -> Vec<str> {
+    [item.attrs[i].1.clone() for i in 0..item.attrs.len() if item.attrs[i].0 == name]
+}
+
+pub fn items(body: [u8]) -> Vec<Item> fails { search.Unread } {
+    let r = search.xml.Reader.new(std.text.from_utf8_lossy(body))
+    let items: Vec<Item> = []
+    let item = Item {}
+    let in_item = false
+    // The field being read, and what of it has been read so far.
+    let field: Option<str> = .None
+    let value = ""
+    let seen_root = false
+    loop {
+        let event = r.next() catch { e => fail search.Unread { why: "malformed XML: ${e.why}" } }
+        let opened: Option<search.xml.Span> = match event { .Start(tag) => .Some(tag), .Empty(tag) => .Some(tag), _ => .None }
+        if opened is .Some(tag) {
+            let name = r.name(tag)
+            if !seen_root {
+                seen_root = true
+                check_root(r, tag, name)?
+            }
+            let empty = event is .Empty(_)
+            if !in_item {
+                in_item = name == "item" && !empty
+            } else if name == "attr" {
+                if r.attribute(tag, "name") is .Some(k) {
+                    if r.attribute(tag, "value") is .Some(v) { item.attrs.push((k, v)) }
+                }
+            } else if name == "enclosure" {
+                item.enclosure = r.attribute(tag, "url")
+            } else if !empty {
+                field = .Some(name)
+                value = ""
+            }
+            continue
+        }
+        match event {
+            .Text(s) => if field.is_some() { value.push(r.text(s)) },
+            .Ref(s) => if field.is_some() { if search.xml.entity(r.text(s)) is .Some(c) { value.push_char(c) } },
+            .End(tag) => {
+                if r.end_name(tag) == "item" {
+                    if in_item {
+                        items.push(item)
+                        item = Item {}
+                        in_item = false
+                    }
+                } else if field.take() is .Some(name) {
+                    if in_item { item.fields.push((name, search.trim(value))) }
+                }
+            }
+            .Eof => break,
+            _ => {}
+        }
+    }
+    if !seen_root { fail search.Unread { why: "empty document" } }
+    items
+}
+
+fn check_root(r: search.xml.Reader, tag: search.xml.Span, name: str) fails { search.Unread } {
+    if name == "rss" { return }
+    if name == "error" {
+        fail search.Unread { why: "indexer error ${r.attribute(tag, "code") ?? ""}: ${r.attribute(tag, "description") ?? ""}" }
+    }
+    fail search.Unread { why: "expected an RSS feed, got <$name>" }
+}

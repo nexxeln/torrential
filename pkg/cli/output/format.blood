@@ -1,0 +1,53 @@
+namespace cli.output
+
+/// What stands for something that is not known.
+pub const UNKNOWN: str = "?"
+/// What stands for something there is none of.
+pub const NONE: str = "-"
+
+pub fn size(bytes: Option<u64>) -> str { match bytes { .Some(n) => core.units.size(n), .None => UNKNOWN } }
+
+/// How much of a download has arrived. It says 100% only when all of it has.
+pub fn percent(p: core.Progress) -> str {
+    let size = match p.size { .Some(n) => n, .None => return UNKNOWN }
+    if p.verified >= size { return "100%" }
+    let tenths = if size <= std.u64.MAX / 1000 { p.verified * 1000 / size } else { p.verified / (size / 1000 + 1) }
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+pub fn eta(seconds: Option<u64>) -> str { match seconds { .Some(s) => core.units.duration(s), .None => UNKNOWN } }
+
+pub fn seconds_tenths(ms: u32) -> str { "${ms / 1000}.${ms % 1000 / 100}s" }
+
+/// How long ago `published` was.
+pub fn age(published: Option<i64>, now: i64) -> str {
+    match published {
+        .Some(at) => core.units.age(if now <= at { 0 } else if at < 0 && now > std.i64.MAX + at { std.i64.MAX.to_u64() } else { (now - at).to_u64() }),
+        .None => UNKNOWN,
+    }
+}
+
+/// `word` as a person types it in a shell, in quotes only when it needs them.
+pub fn shell_word(word: str) -> str {
+    let bare = !word.is_empty()
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        let plain = b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '-' || b == '_' || b == '.' || b == '/' || b == ':'
+            || b == '=' || b == '@' || b == '%' || b == '+' || b == ','
+        if !plain { bare = false }
+    }
+    if bare { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
+
+/// How a source answered, in plain words.
+pub fn source_outcome(o: core.Outcome) -> str {
+    match o {
+        .Ok { results } => core.units.count(results.to_u64(), "result"),
+        .Cached { results } => "${core.units.count(results.to_u64(), "result")}, cached",
+        .Timeout => "timed out",
+        .Http { status } => "HTTP $status",
+        .Connect { reason } => "connection failed (${core.text.sanitize(reason)})",
+        .BadResponse { reason } => "bad response (${core.text.sanitize(reason)})",
+        .Irrelevant => "no relevant results",
+    }
+}

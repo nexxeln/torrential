@@ -1,0 +1,180 @@
+/// The `torrential` program.
+namespace cli
+
+const SHORT_HELP: str = r#"torrential searches torrent indexes and downloads torrents.
+
+  torrential search <words>       search for torrents
+  torrential titles <words>       find a film or series
+  torrential play <ID>            play a film, an episode, or a torrent's video
+  torrential files <ID>           list a torrent's files
+  torrential get <ID>             start a download
+  torrential wait <ID>            follow a download until it finishes
+  torrential status               list downloads
+  torrential tui                  open the terminal UI
+
+Run torrential --help for every command, or torrential schema for JSON.
+"#
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    let (file, folders) = daemon.Env.from_process().certificates()
+    // Outside the rest, since `Swarm.Real` keeps the certificates it finds here for trackers and web seeds.
+    provide { host.Mozilla } { provide { host.Machine } {
+        provide { host.NetworkCalls, host.Disk, assets.Carried, std.tasks.PoolTasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling, btorrent.device.System, torrents.Torrents.Real, torrents.Swarm.Real(file, folders) } {
+            hold_standard_streams()
+            // A reader that leaves early makes a write fail instead of ending the program.
+            let quiet: Option<std.sys.SigpipeGuard> = try std.sys.ignore_sigpipe_scoped()
+            let exit = program()
+            if move quiet is .Some(guard) { std.sys.SigpipeGuard.restore(move guard) }
+            exit
+        }
+    } }
+}
+
+/// Opens /dev/null in the place of each standard stream that is closed, so that no file or connection the program opens
+/// later takes its number and gets what the program prints.
+fn hold_standard_streams() needs { std.sys.Fs } {
+    for _ in 0..3 {
+        let opened: Option<std.os.Fd> = try std.sys.Fs.open("/dev/null", .ReadWrite)
+        if move opened is .Some(fd) {
+            let raw = std.os.into_raw(move fd)
+            if raw > 2 {
+                std.sys.Fs.close(std.os.from_raw(raw)) ?? ()
+                return
+            }
+        }
+    }
+}
+
+
+fn program() -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, assets.Carried, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling, daemon.Torrents, daemon.Swarm } {
+    let env = daemon.Env.from_process()
+    let line: Vec<str> = [match std.sys.Env.arg0_bytes() { .Some(b) => b.to_str() ?? "", .None => "" }]
+    for a in std.os.args() { line.push(a.clone()) }
+    let (file, folders) = env.certificates()
+    provide { host.Roots(file, folders) } { answered(line, env) }
+}
+
+fn answered(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, assets.Carried, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling, daemon.Torrents, daemon.Swarm } {
+    match (try cli.complete.answer(line, env.home(), { => cli.client.downloads(env) })) {
+        .Ok(done) => if done is .Some(text) {
+            if (try std.sys.Stdio.write_out(text)) is .Err(e) {
+                let _ = try std.sys.Stdio.write_err_bytes("error: ${daemon.files.why(e)}\n")
+                return 2
+            }
+            return 0
+        },
+        .Err(e) => { let _ = try std.sys.Stdio.write_err_bytes("error: ${e.why}"); return 2 }
+    }
+    for a in raw_words() {
+        if (try a.to_str()) is .Err(_) {
+            std.sys.Stdio.eprintln("an argument is not UTF-8: ${core.text.quoted(std.text.from_utf8_lossy(a.view_of()))}")
+            return NOT_TEXT
+        }
+    }
+    started(line, env)
+}
+
+/// The exit status when an argument is not UTF-8.
+const NOT_TEXT: u8 = 101
+
+/// The arguments as the system gives them, the program's own name first.
+fn raw_words() -> Vec<std.bytes.Bytes> needs { std.sys.Env } {
+    let out: Vec<std.bytes.Bytes> = []
+    if std.sys.Env.arg0_bytes() is .Some(name) { out.push(name) }
+    for a in std.os.args_bytes() { out.push(a.clone()) }
+    out
+}
+
+fn started(line: Vec<str>, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls, host.Disk, assets.Carried, std.tasks.Tasks, std.sys.ProcSys, tui.term.Bell, cli.client.Signalling, daemon.Torrents, daemon.Swarm } {
+    let words = line[1..].to_vec()
+    let terminal = std.sys.Stdio.is_tty(1)
+    let look = cli.args.Look { width: terminal_width(), color: cli.output.has_color(1) }
+    let m = match (try cli.args.parse(cli.args.program_for(words), words, look)) {
+        .Ok(m) => m,
+        .Err(stop) => return match stop {
+            .Help(text) => { let _ = try std.sys.Stdio.write_out(text); 0 }
+            .Version => { cli.output.say("torrential ${env.version()}\n"); 0 }
+            .Wrong(why) => {
+                cli.output.print_error(cli.output.Mode.detect(core.text.has(line, "--json"), terminal, env), usage_error(why, words))
+                daemon.exit.USAGE
+            }
+        },
+    }
+    let mode = cli.output.Mode.detect(m.json, terminal, env)
+    match m.command {
+        "" => {
+            if m.json || !terminal || !std.sys.Stdio.is_tty(0) { cli.output.say(SHORT_HELP); return 0 }
+            m.command = "tui"
+            mode = .Human
+        }
+        "engine launch" => return cli.client.launch_stage(env),
+        "engine interrupt" => {
+            if core.text.parse_u32(m.text("pid") ?? "") is .Some(pid) {
+                // On Windows this process goes to the engine's console, so it is the only work it does.
+                if std.os.target() is .Windows { return if host.send_interrupt(pid) { daemon.exit.SUCCESS } else { daemon.exit.code(.DaemonUnavailable) } }
+                daemon.process.interrupt(pid)
+            }
+            return daemon.exit.SUCCESS
+        }
+        "completions" => return completions(m, mode),
+        _ => {}
+    }
+    if m.command == "engine run" { return engine(m, mode, env) }
+    let s = cli.client.Session { env: env.clone(), mode, cwd: cli.client.here() }
+    let exit: u8 = if m.command == "schema" {
+        cli.output.say(cli.output.json_document(cli.schema.document(cli.args.program(), env.version()), .None))
+        0
+    } else { cli.client.run(m, mut s) }
+    if m.command != "update" && m.command != "tui" { cli.client.print_notices(s) }
+    exit
+}
+
+/// Runs the engine in this process until it stops.
+fn engine(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { daemon.Running } {
+    if (try daemon.Paths.from_process(env)) is .Err(e) {
+        cli.output.print_error(mode, e)
+        return daemon.exit.code(e.code)
+    }
+    let port: Option<u16> = match core.text.parse_u32(m.text("http_port") ?? "") { .Some(n) => .Some(n.to_u16()), .None => .None }
+    daemon.run_engine(env, m.has("service"), port, m.has("server"))
+}
+
+/// How wide the help may be: as the terminal, else as `COLUMNS` says, else 100 columns.
+fn terminal_width() -> u64 needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+    for fd in [1i32, 2, 0] {
+        if !std.sys.Stdio.is_tty(fd) { continue }
+        let size: Option<std.sys.Winsize> = columns(fd)
+        if size is .Some(s) { if s.rows > 0 && s.cols > 0 { return s.cols.to_u64() } }
+    }
+    core.text.parse_u64(std.sys.Env.var("COLUMNS") ?? "") ?? 100
+}
+
+fn columns(fd: i32) -> Option<std.sys.Winsize> needs { std.sys.Tty } {
+    let stream = std.os.from_raw(fd)
+    let size: Option<std.sys.Winsize> = try std.sys.Tty.winsize(stream)
+    let _ = std.os.into_raw(move stream)
+    size
+}
+
+/// What is wrong with the arguments, with the help to read.
+fn usage_error(why: str, words: Vec<str>) -> core.Error {
+    let hint = "torrential --help"
+    for w in words {
+        if w.starts_with("-") { continue }
+        if cli.args.program_for([]).command(w).is_some() { hint = "torrential $w --help" }
+        break
+    }
+    core.Error.new(.Usage, why).hinted(hint).then(hint)
+}
+
+@derive(core.Wire)
+struct Completions { shell: str, rc_file: str, line: str }
+
+fn completions(m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let shell = match (try cli.complete.Shell.of(m.text("shell") ?? "")) { .Ok(s) => s.setup(), .Err(_) => return daemon.exit.INTERNAL }
+    let text = if mode == .Json {
+        cli.output.json_document(cli.output.typed("completions", Completions { shell: shell.shell.clone(), rc_file: shell.rc_file.clone(), line: shell.line.clone() }), .None)
+    } else { shell.text() }
+    cli.output.say(text)
+    0
+}

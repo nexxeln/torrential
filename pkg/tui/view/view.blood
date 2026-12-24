@@ -1,0 +1,329 @@
+/// How everything draws.
+namespace tui.view
+
+/// Draws `s` on a blank screen of its size, in the colours `mode` has. Returns the screen, and where the caret
+/// goes while a person types.
+pub fn render(s: tui.State, width: u16, height: u16, mode: tui.ColorMode) -> (tui.draw.Buffer, Option<tui.draw.Position>) {
+    let buf = paper(width, height)
+    let caret = draw(mut buf, s, width, height)
+    tui.theme.degrade(mut buf, mode)
+    (buf, caret)
+}
+
+fn draw(mut buf: tui.draw.Buffer, s: tui.State, width: u16, height: u16) -> Option<tui.draw.Position> {
+    let .Some(screen) = tui.layout.screen((width, height)) else {
+        too_small(mut buf, width)
+        return .None
+    }
+    masthead(mut buf, s, screen)
+    let caret = match s.page { .Titles => tui.titles.search(mut buf, s, screen), .Downloads => search(mut buf, s, screen) }
+    rule(mut buf, screen.at, tui.layout.SEARCH + 1, screen.list.y)
+    if s.help {
+        match s.page {
+            .Titles => help(mut buf, screen, tui.titles.help_sections(), tui.titles.NOTES),
+            .Downloads => help(mut buf, screen, help_sections(), NOTES),
+        }
+    } else {
+        match s.page { .Titles => tui.titles.list(mut buf, s, screen), .Downloads => list(mut buf, s, screen) }
+    }
+    footer(mut buf, s, screen)
+    caret
+}
+
+fn too_small(mut buf: tui.draw.Buffer, width: u16) {
+    let least = "${tui.layout.MIN_WIDTH}×${tui.layout.MIN_HEIGHT}"
+    let one = "Make the window at least $least."
+    let lines: Vec<str> = if tui.format.width(one).to_u16() + 2 <= width { [one] } else { ["Make the window", "at least $least."] }
+    for y in 0..lines.len() { put(mut buf, 1, y.to_u16(), tui.layout.less(width, 2), lines[y], fg(tui.theme.INK)) }
+}
+
+fn masthead(mut buf: tui.draw.Buffer, s: tui.State, screen: tui.layout.Screen) {
+    let at = screen.at
+    let top = tui.layout.MASTHEAD
+    let used: u16 = 0
+    if at.narrow() {
+        used = at.content + put(mut buf, at.content, top, screen.right - at.content, "torrential", bold(tui.theme.INK)) + 3
+    } else {
+        margin(mut buf, at, top, "torrential", bold(tui.theme.INK))
+    }
+    let room = tui.layout.less(screen.right, used)
+    let parts: Vec<(str, tui.draw.Style)> = []
+    match s.engine {
+        .Starting => {
+            parts.push((if room >= 20 { "starting the engine" } else { "starting" }, fg(tui.theme.PENCIL)))
+            parts.push((s.spinner(), fg(tui.theme.PENCIL)))
+        }
+        .Unreachable(_) => parts.push((if room >= 18 { "engine unreachable" } else { "unreachable" }, fg(tui.theme.ERROR))),
+        .Ready => {
+            if s.rate() > 0 {
+                parts.push(("↓ ", fg(tui.theme.ACTION)))
+                parts.push((tui.format.rate(s.rate()), fg(tui.theme.TEXT)))
+            }
+            let gap: u16 = if parts.is_empty() { 0 } else { 3 }
+            if s.free_space is .Some(free) {
+                if short_of_space(s, free) {
+                    let taken = spans_width(parts) + gap
+                    for text in ["low on space · ${tui.format.size(free)} free", "${tui.format.size(free)} free"] {
+                        if taken + tui.format.width(text).to_u16() > room { continue }
+                        if gap > 0 { parts.push(("   ", fg(tui.theme.PENCIL))) }
+                        parts.push((text.clone(), fg(tui.theme.ERROR)))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let _ = spans_right(mut buf, screen.right, top, parts)
+}
+
+/// Whether what the running downloads still need, or 1 GiB, does not fit.
+@overflow(wrap)
+fn short_of_space(s: tui.State, free: u64) -> bool {
+    let needed: u64 = 0
+    for j in s.downloads {
+        if tui.group(j.status) == 0 { if j.progress.size is .Some(size) { needed += size.saturating_sub(j.progress.verified) } }
+    }
+    free < std.num.max(needed, 1073741824)
+}
+
+fn search(mut buf: tui.draw.Buffer, s: tui.State, screen: tui.layout.Screen) -> Option<tui.draw.Position> {
+    let focused = s.focus == .Query
+    let hint = if focused { "type a name, then press enter" } else { "press / to search" }
+    search_box(mut buf, screen, s.query, focused, hint, search_status(s, false), search_status(s, true))
+}
+
+fn reason(outcome: core.Outcome) -> str {
+    match outcome {
+        .Ok { .. } | .Cached { .. } => "ok",
+        .Timeout => "timed out",
+        .Http { status } => "HTTP $status",
+        .Connect { .. } => "connection failed",
+        .BadResponse { .. } => "bad response",
+        .Irrelevant => "no relevant results",
+    }
+}
+
+fn and_list(names: Vec<str>) -> str {
+    let n = names.len()
+    if n == 0 { "" } else if n == 1 { names[0].clone() } else { "${core.text.join(names.slice(0, n - 1), ", ")} and ${names[n - 1]}" }
+}
+
+fn search_status(s: tui.State, short: bool) -> Vec<(str, tui.draw.Style)> {
+    let pencil = fg(tui.theme.PENCIL)
+    let .Some(search) = s.search else { return [] }
+    if s.filtering() {
+        let shown = s.results().len()
+        let all = search.releases.len()
+        return [(if short { "$shown of $all" } else { "$shown of $all match · enter to search" }, pencil)]
+    }
+    match search.phase {
+        .Running(pending) => {
+            let answered = search.sources.len()
+            let asked = answered + pending.len()
+            let text = if asked == 0 { "searching" }
+                else if short { "$answered of $asked" }
+                else { "searching · $answered of ${core.units.count(asked, "source")}" }
+            [(text, pencil), (s.spinner(), pencil)]
+        }
+        .Done => {
+            let results = core.units.count(search.releases.len(), "result")
+            let secs = std.text.fmt_f64_fixed_ties_even(search.elapsed_ms.to_f64() / 1000.0, 1)
+            let out: Vec<(str, tui.draw.Style)> = [(if short { results } else { "$results in ${secs}s" }, pencil)]
+            let failed = [r.source.clone() for r in search.sources if !r.outcome.is_ok()]
+            if !failed.is_empty() {
+                out.push((" · ", pencil))
+                out.push((if short { "${failed.len()} failed" } else { "${and_list(failed)} failed" }, fg(tui.theme.ERROR)))
+            }
+            out
+        }
+        .Failed(_) => [("search failed", fg(tui.theme.ERROR))],
+    }
+}
+
+/// The word of the group `block` is in, for the margin. `last` is that of the block before it, and `i` is where the
+/// block's download is.
+fn group_word(s: tui.State, block: tui.layout.Block, last: str, i: u64) -> str {
+    match block {
+        .Label(word) | .Folded(word) => word.clone(),
+        .Download(id) => if s.confirm == Option.Some(id) { "remove?" } else { tui.label(s.downloads[i].status) },
+        .DownloadDetail(id) => if tui.layout.in_files(s, id) { "files" } else { last.clone() },
+        .ResultDetail(_) => if s.focus == .Files { "files" } else { last.clone() },
+        .Gap => "",
+        .Ranking => "ranking",
+        .Heads => "results",
+        .Result(_) | .Empty => last.clone(),
+    }
+}
+
+/// The downloads page. The blocks that show, even in part, are drawn whole on a sheet, and the rows that show move to
+/// the screen.
+fn list(mut buf: tui.draw.Buffer, s: tui.State, screen: tui.layout.Screen) {
+    let at = screen.at
+    let area = screen.list
+    let placed = tui.layout.blocks(s, area.height)
+    let content = tui.layout.total(placed)
+    let scroll = std.num.min(s.scroll, tui.layout.less(content, area.height))
+    let end = scroll + area.height
+    // The sheet holds the rows of the page from `top` to `bottom`.
+    let (top, bottom) = (scroll, end)
+    for p in placed {
+        if p.top >= end || p.top + p.height <= scroll { continue }
+        top = std.num.min(top, p.top)
+        bottom = std.num.max(bottom, p.top + p.height)
+    }
+    let sheet = paper(area.width, bottom - top)
+    rule(mut sheet, at, 0, bottom - top)
+    // The group of the first row that shows, for the margin when the group's own first row does not show.
+    let above = ""
+    let last = ""
+    // Where the download of the block is. The blocks have the downloads in their order.
+    let i: u64 = 0
+    let grid = Grid.of(screen)
+    let columns = Columns.of(screen, any_quality(s))
+    for p in placed {
+        if p.top >= end { break }
+        if p.block is .Download(id) { while s.downloads[i].id != id { i += 1 } }
+        let before = last
+        last = group_word(s, p.block, before, i)
+        if p.top + p.height <= scroll { continue }
+        if p.top <= scroll { above = last.clone() }
+        draw_block(mut sheet, s, p, screen, grid, columns, p.top - top, if before == last { "" } else { last }, i)
+    }
+    for row in 0..area.height {
+        for x in 0..area.width {
+            let from = sheet.at(x, scroll - top + row)
+            let to = buf.at(x, area.y + row)
+            std.mem.swap(mut buf.cells[to], mut sheet.cells[from])
+        }
+    }
+    if scroll > 0 {
+        if !above.is_empty() && blank_margin(buf, at, area.y) { margin(mut buf, at, area.y, above, fg(tui.theme.PENCIL)) }
+        arrow(mut buf, at, area.y, "↑")
+    }
+    if end < content { arrow(mut buf, at, area.bottom() - 1, "↓") }
+}
+
+/// Draws the block `p` from row `y` on. `word` names its group where a new one starts, and `i` is where its download is.
+fn draw_block(
+    mut buf: tui.draw.Buffer, s: tui.State, p: tui.layout.Placed, screen: tui.layout.Screen, grid: Grid, columns: Columns, y: u16, word: str, i: u64,
+) {
+    let at = screen.at
+    let room = screen.right - at.content
+    match p.block {
+        .Label(word) => { let _ = put(mut buf, at.content, y, room, word, fg(if word == "error" { tui.theme.ERROR } else { tui.theme.PENCIL })) }
+        .Download(_) => {
+            if !word.is_empty() { margin(mut buf, at, y, word, fg(if word == "remove?" || word == "error" { tui.theme.ERROR } else { tui.theme.PENCIL })) }
+            download_row(mut buf, s, s.downloads[i], grid, y)
+        }
+        .DownloadDetail(_) => download_detail(mut buf, s, s.downloads[i], grid, y, screen.list.height),
+        .Folded(word) => {
+            let n: u64 = 0
+            for j in s.downloads { if tui.label(j.status) == word { n += 1 } }
+            let counted = core.units.count(n, "download")
+            margin(mut buf, at, y, word, fg(tui.theme.PENCIL))
+            let _ = put(mut buf, at.content, y, room, if at.narrow() { "$word · $counted" } else { counted }, fg(tui.theme.PENCIL))
+        }
+        .Gap => {}
+        .Ranking => if s.ranking is .Some(ranking) { ranking_rows(mut buf, s, ranking, screen, y) },
+        .Heads => heads(mut buf, s, columns, y),
+        .Result(id) => if s.release(id) is .Some(release) { result_row(mut buf, s, release, columns, y) },
+        .ResultDetail(id) => result_detail(mut buf, s, id, columns, y, p.height),
+        .Empty => empty(mut buf, s, screen, y),
+    }
+}
+
+fn blank_margin(buf: tui.draw.Buffer, at: tui.layout.Indent, y: u16) -> bool {
+    let edge = match at.margin { .Some(edge) => edge, .None => return false }
+    for x in 0..edge + 1 { if buf.symbol(x, y) != " " { return false } }
+    true
+}
+
+fn any_quality(s: tui.State) -> bool {
+    let .Some(search) = s.search else { return false }
+    for i in s.results() { if search.releases[i].quality().resolution.is_some() { return true } }
+    false
+}
+
+fn selected(s: tui.State, item: tui.Item) -> bool { s.cursor == Option.Some(item) && s.focus != .Query && s.ranking.is_none() }
+
+/// The panel that sets what searches rank for.
+fn ranking_rows(mut buf: tui.draw.Buffer, s: tui.State, ranking: tui.Ranking, screen: tui.layout.Screen, y: u16) {
+    let at = screen.at
+    let right = screen.right
+    let pencil = fg(tui.theme.PENCIL)
+    margin(mut buf, at, y, "ranking", pencil)
+    let room = right - at.content
+    let lead = if at.narrow() { "ranking for " } else { "for " }
+    let profile = core.Profile { detected: s.machine.clone(), preferences: ranking.picks.clone() }
+    if tui.format.first_fit(tui.format.shortenings(profile.describe()), room.to_u64() - lead.len()) is .Some(heads) {
+        put(mut buf, at.content, y, room, "$lead$heads", pencil)
+    }
+    let at_y = y
+    for row in tui.ROWS {
+        at_y += 1
+        let current = row == ranking.row
+        if current { mark(mut buf, at, at_y) }
+        put(mut buf, at.content, at_y, room, row.name(), if current { bold(tui.theme.INK) } else { fg(tui.theme.TEXT) })
+        let picked = ranking.picked(row)
+        let x = at.content + 10
+        let choices = ranking.choices(row)
+        for k in 0..choices.len() {
+            let value = row.value(choices[k])
+            let text = if k == picked { "[$value]" } else { " $value " }
+            x += put(mut buf, x, at_y, tui.layout.less(right, x), text, if k == picked { bold(tui.theme.INK) } else { pencil })
+        }
+        if auto_note(row, ranking, s.machine) is .Some(note) {
+            if x + 2 + tui.format.width(note).to_u16() <= right { put_right(mut buf, right, at_y, note, pencil) }
+        }
+    }
+}
+
+/// What a row of the ranking panel means, or what `auto` comes to on this machine.
+fn auto_note(row: tui.Row, ranking: tui.Ranking, machine: Option<core.Machine>) -> Option<str> {
+    if row == .MaxSize { return if ranking.picks.max_size.is_some() { .Some("blocks larger downloads") } else { .None } }
+    let .Some(machine) = machine else { return .Some("not detected yet") }
+    if row == .Screen { return .Some(match machine.display { .Some(d) => "detected ${d.target().word()}", .None => "no screen detected" }) }
+    let preferences = core.Preferences { playback: .None, ..ranking.picks.clone() }
+    let auto = core.Profile { detected: .Some(machine.clone()), preferences }
+    .Some(match auto.playback() { .Some(p) => "detected ${p.value.word()}", .None => "any codec" })
+}
+
+/// What the search found nothing of, or why it could not look.
+fn empty(mut buf: tui.draw.Buffer, s: tui.State, screen: tui.layout.Screen, y: u16) {
+    let .Some(search) = s.search else {
+        if s.engine is .Unreachable(error) {
+            let why = match error.hint { .Some(hint) => hint.clone(), .None => "Search and downloads are unavailable until the engine is running." }
+            empty_lines(mut buf, screen, y, "engine", "Cannot reach the engine.", true, why, tui.theme.PENCIL)
+        }
+        return
+    }
+    if s.filtering() {
+        let first = "No loaded results match \"${core.text.trim(s.query.text)}\"."
+        empty_lines(mut buf, screen, y, "results", first, false, "Press enter to search for it.", tui.theme.PENCIL)
+        return
+    }
+    match search.phase {
+        .Running(_) => {}
+        .Done => {
+            let failures = ["${r.source}: ${reason(r.outcome)}" for r in search.sources if !r.outcome.is_ok()]
+            let nothing = "No results for \"${search.text}\"."
+            if failures.is_empty() {
+                empty_lines(mut buf, screen, y, "results", nothing, false, "Try fewer or different words.", tui.theme.PENCIL)
+            } else {
+                empty_lines(mut buf, screen, y, "results", nothing, false, core.text.join(failures, " · "), tui.theme.ERROR)
+            }
+        }
+        .Failed(error) => {
+            let hint = match error.hint { .Some(hint) => hint.clone(), .None => "Check the connection, then press enter to search again." }
+            empty_lines(mut buf, screen, y, "results", "All sources failed.", true, hint, tui.theme.PENCIL)
+        }
+    }
+}
+
+fn empty_lines(mut buf: tui.draw.Buffer, screen: tui.layout.Screen, y: u16, word: str, first: str, alarm: bool, second: str, color: tui.draw.Color) {
+    let at = screen.at
+    let room = screen.right - at.content
+    margin(mut buf, at, y, word, fg(if alarm { tui.theme.ERROR } else { tui.theme.PENCIL }))
+    put(mut buf, at.content, y, room, first, fg(if alarm { tui.theme.ERROR } else { tui.theme.TEXT }))
+    let _ = put(mut buf, at.content, y + 1, room, second, fg(color))
+}

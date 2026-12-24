@@ -1,0 +1,93 @@
+/// The addresses a person may put in place of a service's own.
+namespace search
+
+/// The `name` endpoint at `url` as a base that relative paths join under, with a slash at its end.
+fn endpoint(url: str, name: str) -> std.url.Url fails { core.Error } {
+    let slashed = if url.ends_with("/") { url.clone() } else { "$url/" }
+    parse_url(slashed) ?? fail core.Error.new(.Usage, "the $name endpoint $url is not a URL: ${url_fault(slashed)}")
+}
+
+/// Why `raw` is no URL, in the words of 0.8.1.
+fn url_fault(raw: str) -> str {
+    let text = core.text.join(core.text.split(core.text.join(core.text.split(core.text.join(core.text.split(trim(raw), "\t"), ""), "\n"), ""), "\r"), "")
+    let end = std.text.find(text, ":") ?? return "relative URL without a base"
+    if !is_scheme(text[0..end]) { return "relative URL without a base" }
+    let web = is_web(core.text.ascii_lower(text[0..end]))
+    let rest = after_slashes(text[end + 1..text.len()])
+    let stop: u64 = 0
+    while stop < rest.len() && !is_authority_end(std.text.byte(rest, stop), web) { stop += 1 }
+    let host = rest[0..stop].clone()
+    if core.text.rsplit_once(host, "@") is .Some(split) { host = split.1.clone() }
+    let colon = host_end(host)
+    let name = host[0..colon].clone()
+    if name.is_empty() { return "empty host" }
+    let v6: bool = name.starts_with("[")
+    if v6 && !is_v6(name) { return "invalid IPv6 address" }
+    if !v6 {
+        for i in 0..name.len() {
+            if is_forbidden(std.text.byte(name, i)) { return if web { "invalid international domain name" } else { "invalid domain character" } }
+        }
+    }
+    if colon < host.len() && !is_port(host[colon..host.len()]) { return "invalid port number" }
+    if ends_in_number(name) { "invalid IPv4 address" } else { "invalid international domain name" }
+}
+
+/// Where the port's colon is, or the end: the first colon outside brackets.
+fn host_end(host: str) -> u64 {
+    let inside = false
+    for i in 0..host.len() {
+        match std.text.byte(host, i) {
+            '[' => inside = true,
+            ']' => inside = false,
+            ':' => if !inside { return i },
+            _ => {}
+        }
+    }
+    host.len()
+}
+
+fn is_v6(host: str) -> bool {
+    let ip: Option<std.sys.IpAddr> = if host.ends_with("]") && host.len() > 2 { try std.sys.IpAddr.parse(host[1..host.len() - 1]) } else { .None }
+    ip.is_some()
+}
+
+fn is_web(scheme: str) -> bool { core.text.has(["http", "https", "ws", "wss", "ftp"], scheme) }
+
+/// Whether a host name may not have `b`.
+fn is_forbidden(b: u8) -> bool { b <= 0x20 || b == 0x7f || "\"#%/:<>?@[\\]^|`{}".contains(core.text.ascii_lower(std.text.from_utf8_lossy([b]))) }
+
+/// Whether the last label is a number, which makes the whole host an IPv4 address or nothing.
+fn ends_in_number(host: str) -> bool {
+    let labels = core.text.split(host, ".")
+    if labels.len() > 1 && labels[labels.len() - 1].is_empty() { let _: Option<str> = try labels.pop() }
+    let last = core.text.ascii_lower(labels[labels.len() - 1])
+    if core.text.is_digits(last) && !last.is_empty() { return true }
+    if !last.starts_with("0x") { return false }
+    for i in 2..last.len() { if std.enc.hex_nibble(std.text.byte(last, i)) is .None { return false } }
+    true
+}
+
+fn is_scheme(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        let letter = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+        if !letter && (i == 0 || !(b >= '0' && b <= '9') && b != '+' && b != '-' && b != '.') { return false }
+    }
+    !s.is_empty()
+}
+
+fn after_slashes(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && (std.text.byte(s, i) == '/' || std.text.byte(s, i) == '\\') { i += 1 }
+    s[i..s.len()].clone()
+}
+
+fn is_authority_end(b: u8, web: bool) -> bool { b == '/' || web && b == '\\' || b == '?' || b == '#' }
+
+/// Whether `s` is a colon and a port, or a colon alone.
+fn is_port(s: str) -> bool {
+    if !s.starts_with(":") { return false }
+    let digits = s[1..s.len()].clone()
+    if digits.is_empty() { return true }
+    core.text.is_digits(digits) && (core.text.parse_u32(digits) ?? 65536) < 65536
+}

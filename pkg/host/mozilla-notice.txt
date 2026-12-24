@@ -1,0 +1,12 @@
+
+------------------------------------------------------------------------------
+
+Mozilla's root certificates
+
+torrential for Windows contains 108 root certificates of Mozilla's CA Certificate Program, unchanged except for their form.
+They are under the Mozilla Public License 2.0: https://mozilla.org/MPL/2.0/. Their source is certdata.txt of Mozilla's NSS:
+
+    https://raw.githubusercontent.com/mozilla-firefox/firefox/6fa1b15d2bfca8e1bef7516890dec7ae48f4c756/security/nss/lib/ckfw/builtins/certdata.txt
+    sha256 6d177e33ab54b338edfee24dc3868585833636716a320a725137ab4a15927292
+
+They were taken from the copy that curl publishes at https://curl.se/ca/cacert.pem, with Mozilla's data as of Thu Dec  3 04:12:02 2026 GMT.

@@ -1,0 +1,271 @@
+/// The original tests of online subtitles, over HTTP from a server on this machine that answers what IMDb and the
+/// OpenSubtitles add-on answered when the fixtures were recorded; and of asking an indexer what it is.
+namespace search
+
+const OS_SINTEL: str = "/os/subtitles/movie/tt1727587"
+const SINTEL_SRT: str = "/en/download/subencoding-stremio-utf8/src-api/file/1952537611"
+
+/// An answer whose addresses under `from` lead to `site`.
+fn moved_to(site: Site, text: str, from: str) -> Canned { ok(std.bytes.of_str(core.text.join(core.text.split(text, from), site.base()))) }
+
+/// What the sources answered for Sintel, for Watchmen, and for an episode of Breaking Bad.
+fn subtitle_site() -> Site needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let texts: Vec<(str, str)> = []
+    for (path, name) in [
+        ("/imdb/suggestion/x/sintel", "imdb/suggestion-sintel.json"), ("/imdb/suggestion/x/watchmen", "imdb/suggestion-watchmen.json"),
+        ("/imdb/suggestion/x/breaking%20bad", "imdb/suggestion-breaking-bad.json"), (OS_SINTEL, "opensubtitles/subtitles-movie-tt1727587.json"),
+        ("/os/subtitles/movie/tt0409459", "opensubtitles/subtitles-movie-tt0409459.json"),
+        ("/os/subtitles/series/tt0903747:3:5", "opensubtitles/subtitles-series-tt0903747-3-5.json"), (SINTEL_SRT, "opensubtitles/sintel_en.srt"),
+    ] { texts.push((path.clone(), fixture_text(name)?)) }
+    let site = Site.open([])?
+    // The add-on's listing says where each subtitle is. Here that is this server.
+    for (path, text) in texts { site.routes.push(at_path(path, moved_to(site, text, "https://subs5.strem.io"))) }
+    site
+}
+
+fn Site.subtitles(s: Site, online: bool) -> Online fails { core.Error } {
+    let endpoints: Map<str, str> = Map.new()
+    let _ = endpoints.insert("imdb", "${s.base()}/imdb")
+    let _ = endpoints.insert("opensubtitles", "${s.base()}/os")
+    Online.new(SubtitleConfig { online, endpoints })?
+}
+
+/// What is found for `video` while `s` serves.
+fn Site.find(s: Site, online: Online, video: Video) -> Option<FoundSubtitles>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let out: Option<FoundSubtitles> = .None
+    s.stopped.store(false, .SeqCst)
+    provide { Web.Live(tls.TrustStore.new(), fetch.Proxies.none()) } {
+        scope {
+            let serving = fork { s.serve() }
+            out = online.find(video)
+            s.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+    out
+}
+
+/// A subtitle's text while `s` serves.
+fn Site.subtitle(s: Site, online: Online, subtitle: Subtitle) -> Result<Vec<u8>, core.Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let out: Result<Vec<u8>, core.Error> = .Ok([])
+    s.stopped.store(false, .SeqCst)
+    provide { Web.Live(tls.TrustStore.new(), fetch.Proxies.none()) } {
+        scope {
+            let serving = fork { s.serve() }
+            out = try { online.fetch(subtitle)? }
+            s.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+    out
+}
+
+/// The agents that asked, in lower case.
+fn Site.agents(s: Site) -> Vec<str> {
+    let heads: Vec<str> = s.heard.with { mut heard => heard.clone() }
+    [agent_in(head) for head in heads]
+}
+
+fn agent_in(head: str) -> str {
+    for line in core.text.split(head, "\r\n") {
+        let line = std.text.lower(line)
+        if line.starts_with("user-agent: ") { return line[12..line.len()].clone() }
+    }
+    ""
+}
+
+fn video_file(name: str, hash: Option<FileHash>) -> Video { Video { titles: core.read_titles(name, ""), file_name: name.clone(), hash } }
+
+/// The IDs of the subtitles in `language`.
+fn ids_in(found: FoundSubtitles, language: str) -> Vec<str> { [s.id.clone() for s in found.subtitles if s.language == language] }
+
+test "a film is found by its name and its subtitle downloads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = subtitle_site()?
+        defer site.close()
+        let online = site.subtitles(true)?
+        let found = the(site.find(online, video_file("Sintel.2010.1080p.mkv", .None)))?
+        assert found.title == .Some(core.Title { name: "Sintel", year: .Some(2010), episode: .None })
+        assert site.asked() == ["/imdb/suggestion/x/sintel.json", "/os/subtitles/movie/tt1727587.json"]
+        // Each language together, in the order the source ranks them.
+        assert [(s.id.clone(), s.language.clone(), s.exact) for s in found.subtitles[0..6]] == [
+            ("3871796", "eng", false), ("6738581", "eng", false), ("4784578", "eng", false), ("3863890", "eng", false), ("3862663", "ell", false), ("4164726", "ell", false),
+        ]
+        // The release name, or else the file name.
+        assert [(s.name ?? "").clone() for s in found.subtitles[0..2]] == ["sintel_en.srt", "Sintel (2010)"]
+        // The source lists more Greek subtitles than anyone needs.
+        assert ids_in(found, "ell").len() == 5
+        assert !found.subtitles.any({ s => s.source != "opensubtitles" })
+
+        let srt = site.subtitle(online, found.subtitles[0])?
+        assert std.text.from_utf8_lossy(srt) == fixture_text("opensubtitles/sintel_en.srt")?
+        assert site.asked()[2] == SINTEL_SRT
+        // No request names the program or the machine.
+        assert site.agents() == ["mozilla/5.0", "mozilla/5.0", "mozilla/5.0"]
+    }
+}
+
+test "a file's hash goes with the search and its matches come first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listing = fixture_text("opensubtitles/subtitles-movie-tt1727587.json")?
+        // As the add-on marks a subtitle timed for this exact file.
+        let mark = "\"lang\":\"eng\",\"m\":\"i\",\"g\":\"1\",\"subtitleFileName\":\"sintel.he.srt\""
+        let from = std.text.find(listing, mark)?
+        let by_hash = "${listing[0..from]}\"lang\":\"eng\",\"m\":\"h\",\"g\":\"1\",\"subtitleFileName\":\"sintel.he.srt\"${listing[from + mark.len()..listing.len()]}"
+        let site = Site.open([at_path("/imdb/suggestion/x/sintel", file("imdb/suggestion-sintel.json")?), at_path(OS_SINTEL, ok(std.bytes.of_str(by_hash)))])?
+        defer site.close()
+        let hash = FileHash { hash: 0x8e24_5d96_79d3_1e12, size: 12_909_756 }
+        let found = the(site.find(site.subtitles(true)?, video_file("Sintel (2010).mkv", .Some(hash))))?
+        assert site.asked()[1] == "/os/subtitles/movie/tt1727587/videoHash=8e245d9679d31e12&videoSize=12909756&filename=Sintel%20%282010%29%2Emkv.json"
+        assert [(s.id.clone(), s.language.clone(), s.exact) for s in found.subtitles[0..3]] == [("4784578", "eng", true), ("3871796", "eng", false), ("6738581", "eng", false)]
+    }
+}
+
+test "an extended file picks the extended subtitle over theatrical ones listed first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = subtitle_site()?
+        defer site.close()
+        let online = site.subtitles(true)?
+        // The source lists "Watchmen.extended .DVDRip.XviD" seventh and "Watchmen.DC.DVDRip.XviD-HNR" eighth in English.
+        let extended = the(site.find(online, video_file("Watchmen.2009.Extended.1080p.BluRay.x264.mkv", .None)))?
+        assert ids_in(extended, "eng") == ["3530715", "3530988", "3530449", "3530965", "3530966"]
+        let directors = the(site.find(online, video_file("Watchmen.2009.Directors.Cut.1080p.BluRay.x264.mkv", .None)))?
+        assert ids_in(directors, "eng") == ["3531022", "3530988", "3530449", "3530965", "3530966"]
+        assert ids_in(directors, "fre") == ["3531023", "3530293", "3530598", "3530238"]
+    }
+}
+
+test "a plain file keeps the provider's order of subtitles that say no cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = subtitle_site()?
+        defer site.close()
+        let found = the(site.find(site.subtitles(true)?, video_file("Watchmen.2009.1080p.BluRay.x264.mkv", .None)))?
+        assert ids_in(found, "eng") == ["3530988", "3530449", "3530965", "3530966", "3530963"]
+        // The director's cut goes last.
+        assert ids_in(found, "fre") == ["3530293", "3530598", "3530238", "3531023"]
+    }
+}
+
+test "an episode is searched by its series, season and number" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = subtitle_site()?
+        defer site.close()
+        let found = the(site.find(site.subtitles(true)?, video_file("Breaking.Bad.S03E05.720p.HDTV.x264.mkv", .None)))?
+        assert found.title == .Some(core.Title { name: "Breaking Bad", year: .Some(2008), episode: .Some(core.Episode { season: 3, episode: 5 }) })
+        assert site.asked() == ["/imdb/suggestion/x/breaking%20bad.json", "/os/subtitles/series/tt0903747:3:5.json"]
+        // The source lists six.
+        let english: u64 = 0
+        for s in found.subtitles { if s.language == "eng" { english += 1 } else { break } }
+        assert english == 5
+    }
+}
+
+test "a name IMDb does not know exactly finds nothing and searches nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = subtitle_site()?
+        defer site.close()
+        let online = site.subtitles(true)?
+        for name in ["Sintel.2.2012.1080p.mkv", "Sintel.1999.mkv", "Sintel.S01E01.mkv"] { assert site.find(online, video_file(name, .None)) == .Some(FoundSubtitles {}) }
+        assert !site.asked().any({ path => !path.starts_with("/imdb/") })
+        assert site.find(online, Video { titles: [], file_name: "a.mkv", hash: .None }) == .Some(FoundSubtitles {})
+    }
+}
+
+test "a source that does not answer is no answer and not an empty one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let imdb_down = Site.open([at_path("/imdb/", status(503))])?
+        defer imdb_down.close()
+        assert imdb_down.find(imdb_down.subtitles(true)?, video_file("Sintel.2010.mkv", .None)) is .None
+        let down = Site.open([at_path("/imdb/suggestion/x/sintel", file("imdb/suggestion-sintel.json")?), at_path(OS_SINTEL, status(503)), at_path(SINTEL_SRT, status(503))])?
+        defer down.close()
+        let online = down.subtitles(true)?
+        assert down.find(online, video_file("Sintel.2010.mkv", .None)) is .None
+        let subtitle = Subtitle { id: "1", language: "eng", name: .None, exact: false, source: "opensubtitles", url: "${down.base()}$SINTEL_SRT" }
+        assert down.subtitle(online, subtitle) is .Err(e) && e.code == core.ErrorCode.FetchFailed && e.message == "cannot download the subtitle from opensubtitles: HTTP 503"
+        subtitle.url = "file:///etc/passwd"
+        assert down.subtitle(online, subtitle) is .Err(e) && e.message.ends_with("its address is not a web address")
+    }
+}
+
+test "turned off it finds nothing and asks no one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = subtitle_site()?
+        defer site.close()
+        assert site.find(site.subtitles(false)?, video_file("Sintel.2010.1080p.mkv", .None)) == .Some(FoundSubtitles {})
+        assert site.asked().is_empty()
+    }
+}
+
+test "an endpoint that is no address or names nothing known is refused" {
+    let endpoints: Map<str, str> = Map.new()
+    let _ = endpoints.insert("subscene", "https://example.org")
+    let unknown: Result<Online, core.Error> = try { Online.new(SubtitleConfig { endpoints })? }
+    assert unknown is .Err(e) && e.message == "subscene is not a subtitle endpoint" && e.hint == .Some("the endpoints are imdb and opensubtitles")
+    let bad: Map<str, str> = Map.new()
+    let _ = bad.insert("imdb", "example.org")
+    let refused: Result<Online, core.Error> = try { Online.new(SubtitleConfig { endpoints: bad })? }
+    assert refused is .Err(e) && e.message == "the imdb endpoint example.org is not a URL: relative URL without a base"
+    for (raw, why) in [
+        ("https://", "empty host"), ("https://a:b/", "invalid port number"), ("https://a:99999/", "invalid port number"), ("https://[::zz]/", "invalid IPv6 address"),
+        ("https://1.2.3.999/", "invalid IPv4 address"), ("https://a b/", "invalid international domain name"), ("", "relative URL without a base"),
+    ] { assert parse_url(raw) is .None && url_fault(raw) == why }
+}
+
+// ---- asking an indexer what it is ----
+
+/// What `url` turns out to be, and whether it answers, while `s` serves.
+fn Site.probe(s: Site, path: str, key: str) -> (Result<indexers.Found, core.Error>, core.IndexerCheck)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let out: (Result<indexers.Found, core.Error>, core.IndexerCheck) = (.Err(core.Error.internal("")), .Fails { reason: "" })
+    let url = web("${s.base()}$path")
+    s.stopped.store(false, .SeqCst)
+    provide { Web.Live(tls.TrustStore.new(), fetch.Proxies.none()) } {
+        scope {
+            let serving = fork { s.serve() }
+            let found: Result<indexers.Found, core.Error> = try { indexers.find(url, core.ApiKey.new(key))? }
+            out = (found, indexers.check(url, core.ApiKey.new(key)))
+            s.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+    out
+}
+
+fn said(text: str) -> Canned { ok(std.bytes.of_str(text)) }
+
+test "an address is a Torznab endpoint, a Prowlarr or a Jackett, or none of them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let refused = "<error code=\"100\" description=\"Invalid API Key\" />"
+        let site = Site.open([
+            at_path("/one/api?t=caps", said("<caps><categories><category id=\"2000\" name=\"Movies\"/></categories></caps>")),
+            at_path("/prowlarr?t=caps", said("<!doctype html><html></html>")),
+            at_path("/prowlarr/api/v1/system/status?apikey=k3y", said("{\"appName\":\"Prowlarr\"}")),
+            at_path("/prowlarr/api/v1/indexer?apikey=k3y", said("[{\"id\":3,\"name\":\"FileList\",\"enable\":true,\"protocol\":\"torrent\"},{\"id\":4,\"name\":\"Off\",\"enable\":false,\"protocol\":\"torrent\"}]")),
+            at_path("/jackett/api/v2.0/indexers/all/results/torznab/api?t=indexers&configured=true", said("<indexers><indexer id=\"filelist\" configured=\"true\"/></indexers>")),
+            at_path("/empty/api/v2.0/", said("<indexers/>")), at_path("/keyless", said(refused)), at_path("/closed", status(403)), at_path("/broken", status(500)),
+        ])?
+        defer site.close()
+        let movies: Vec<core.IndexerCategory> = [core.IndexerCategory { id: 2000, name: "Movies" }]
+
+        let (endpoint, answers) = site.probe("/one/api", "")
+        assert endpoint == .Ok(.Endpoint { categories: movies.clone() }) && answers == .Answers { categories: movies }
+        let (prowlarr, _) = site.probe("/prowlarr", "k3y")
+        assert prowlarr == .Ok(.Server { app: .Prowlarr, indexers: [indexers.Hosted { name: "FileList", url: web("${site.base()}/prowlarr/3/api") }] })
+        let (jackett, not_torznab) = site.probe("/jackett", "")
+        assert jackett == .Ok(.Server { app: .Jackett, indexers: [indexers.Hosted { name: "filelist", url: web("${site.base()}/jackett/api/v2.0/indexers/filelist/results/torznab/api") }] })
+        assert not_torznab == .Fails { reason: "it answered HTTP 404" }
+        let (empty, _) = site.probe("/empty", "")
+        assert empty is .Err(e) && e.message == "Jackett at ${site.base()}/empty has no configured indexers" && e.hint == .Some("add your tracker in Jackett, then run this again")
+        let (keyless, _) = site.probe("/keyless", "")
+        assert keyless is .Err(e) && e.message == "${site.base()}/keyless: it needs an API key"
+        let (closed, closes) = site.probe("/closed", "k3y")
+        assert closed is .Err(e) && e.message == "${site.base()}/closed: it refused the API key" && !core.json.encode(e).contains("k3y")
+        assert closes == .Fails { reason: "it refused the API key" }
+        let (broken, _) = site.probe("/broken", "")
+        assert broken is .Err(e) && e.message == "${site.base()}/broken does not answer as a Torznab indexer: it answered HTTP 500"
+        // Each was asked once, whatever the server's error.
+        assert site.hits("/broken") == 4
+    }
+}

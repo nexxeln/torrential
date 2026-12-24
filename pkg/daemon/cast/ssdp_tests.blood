@@ -1,0 +1,99 @@
+namespace daemon.cast.ssdp
+
+fn ip(text: str) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.parse(text) ?? std.sys.Ipv4Addr.UNSPECIFIED }
+fn heard(location: str, from: str) -> Option<Heard> { .Some(Heard { location: std.url.parse(location) ?? return .None, from: ip(from) }) }
+
+test "a search asks for media renderers with the headers UPnP names" {
+    assert request(std.sys.SocketAddr.v4(ip(GROUP), PORT)) == "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\nUSER-AGENT: UPnP/1.1 torrential/0.9.0\r\n\r\n"
+}
+
+test "an answer gives where the description is" {
+    let lg = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nEXT:\r\nLOCATION: http://192.168.1.40:1876/\r\nSERVER: Linux/4.4 UPnP/1.0 LGE WebOS TV/Version 0.9\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\nUSN: uuid:6a3e0b2c::urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n"
+    assert answer(lg, ip("192.168.1.40")) == heard("http://192.168.1.40:1876/", "192.168.1.40")
+    let nas = ip("10.0.0.9")
+    assert answer("HTTP/1.1 200 OK\nlocation: http://10.0.0.9/desc.xml\n\n", nas) == heard("http://10.0.0.9/desc.xml", "10.0.0.9")
+    // Not an answer, a device that is not a renderer, and descriptions elsewhere: a name could lead anywhere.
+    assert answer("NOTIFY * HTTP/1.1\r\nLOCATION: http://10.0.0.9/\r\n\r\n", nas).is_none()
+    assert answer("HTTP/1.1 200 OK\r\nLOCATION: http://10.0.0.1/\r\nST: upnp:rootdevice\r\n\r\n", ip("10.0.0.1")).is_none()
+    assert answer("HTTP/1.1 200 OK\r\nLOCATION: https://10.0.0.9/\r\n\r\n", nas).is_none()
+    assert answer(lg, ip("192.168.1.66")).is_none()
+    assert answer("HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:47919/\r\n\r\n", nas).is_none()
+    assert answer("HTTP/1.1 200 OK\r\nLOCATION: http://localhost:47919/\r\n\r\n", nas).is_none()
+}
+
+test "a search keeps each description once, and few from one address" {
+    let answers: Vec<Heard> = []
+    for host in 1..21u64 {
+        for n in 0..10u64 {
+            let h = heard("http://192.168.1.$host:1876/$n.xml", "192.168.1.$host") ?? continue
+            keep(mut answers, h)
+            keep(mut answers, h)
+        }
+    }
+    let kept = [h.location.text.clone() for h in answers]
+    assert kept.len() == MOST
+    assert kept[0..5] == [
+        "http://192.168.1.1:1876/0.xml", "http://192.168.1.1:1876/1.xml", "http://192.168.1.1:1876/2.xml",
+        "http://192.168.1.1:1876/3.xml", "http://192.168.1.2:1876/0.xml",
+    ]
+    assert kept[31] == "http://192.168.1.8:1876/3.xml"
+}
+
+test "answers count only from devices that can be on the home network" {
+    assert neighbour(ip("192.168.1.40"), false)
+    assert !neighbour(ip("127.0.0.1"), false) && !neighbour(ip("127.0.0.2"), true)
+    assert !neighbour(ip("0.0.0.0"), true) && !neighbour(ip("255.255.255.255"), true) && !neighbour(ip("239.255.255.250"), true)
+    // Link-local, when this machine has a router, and when it has none either.
+    assert !neighbour(ip("169.254.7.7"), false) && neighbour(ip("169.254.7.7"), true)
+}
+
+test "a search asks twice, listens three seconds, and hears one address on the network" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls } {
+        let lan = daemon.names.Names.read().lan
+        if lan.is_empty() { return }
+        let here = lan[0]
+        let tv = socket_at(here)?
+        defer std.sys.Net.close_quiet(move tv)
+        let to = std.sys.SocketAddr.v4(here, std.sys.Net.local_port(tv)?)
+        std.sys.Net.set_nonblocking(tv, false)?
+        let started = std.sys.Clock.now()
+        let (asked, found) = scope {
+            let device = fork {
+                let asked: Vec<str> = []
+                for path in ["a", "b"] {
+                    let buf = std.bytes.Bytes.new()
+                    let info = std.sys.Net.recv_from(tv, mut buf, 2048) ?? break
+                    asked.push(std.text.from_utf8_lossy(buf.view_of()))
+                    for said in ["not an answer", "HTTP/1.1 200 OK\r\nLOCATION: http://${here.text()}/$path.xml\r\n\r\n", "HTTP/1.1 200 OK\r\nLOCATION: http://${here.text()}/b.xml\r\n\r\n"] {
+                        let _ = std.sys.Net.send_to(tv, info.addr, std.bytes.of_str(said)) ?? 0
+                    }
+                }
+                asked
+            }
+            let found = search(.At { to }, lan) ?? []
+            (std.tasks.Task.join_ok(move device), found)
+        }
+        assert asked == [request(to), request(to)]
+        assert [h.location.text.clone() for h in found] == ["http://${here.text()}/a.xml", "http://${here.text()}/b.xml"]
+        let took = std.sys.Clock.now() - started
+        assert took > 3_100_000_000 && took < 6_000_000_000
+        // Nowhere to search from.
+        assert search(.Multicast, [])? == []
+    }
+}
+
+fn noise(mut rng: std.rand.Rng) -> str {
+    let parts = ["HTTP/1.1 200 OK", "HTTP/1.0 200", "\r\n", "\n", "\r", ":", "LOCATION: http://10.0.0.9/", "location:", "ST:", RENDERER, " ", "http://10.0.0.9", "é", "\u{a0}", "//", "@", "%"]
+    let out = if rng.below(3) == 0 { "" } else { "HTTP/1.1 200 OK\r\n" }
+    for _ in 0..rng.below(12) { out.push(parts[rng.below(parts.len())]) }
+    out
+}
+
+test "fuzz: whatever a datagram says, its description is on the address it came from" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let nas = ip("10.0.0.9")
+    for _ in 0..500 {
+        if answer(noise(mut rng), nas) is .Some(h) { assert h.from == nas && h.location.scheme == "http" && h.location.host == "10.0.0.9" }
+        let _ = answer(std.text.from_utf8_lossy(std.rand.stream_bytes(rng.next(), 64)), nas)
+    }
+}

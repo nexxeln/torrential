@@ -1,0 +1,79 @@
+namespace daemon
+
+/// A disk whose room a test sets, or that cannot be read when it is 0.
+shareable service Room {
+    fn free() -> u64;
+    fn set(bytes: u64);
+}
+
+layer Room.Mem: Room {
+    let bytes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn free() -> u64 { bytes.load(.Acquire) }
+    fn set(b: u64) { bytes.store(b, .Release) }
+}
+
+layer RoomDisk: Disk needs { Room } {
+    fn space(path: str) -> Space fails { std.sys.IoError } {
+        let free = Room.free()
+        if free == 0 { fail std.sys.io(.Denied, path) }
+        Space { device: 1, total: 100 * GIB, free }
+    }
+    fn lineage(path: str) -> Vec<host.Identity> fails { std.sys.IoError } { fail std.sys.io(.NotFound, path) }
+    fn identity(path: str) -> host.Identity fails { std.sys.IoError } { fail std.sys.io(.NotFound, path) }
+    fn entry(_path: str) -> Option<host.Entry> fails { std.sys.IoError } { .None }
+    fn is_link(_path: str) -> bool { false }
+    fn open_folder(path: str) -> host.Folder fails { std.sys.IoError } { fail std.sys.io(.NotFound, path) }
+    fn move_new(_from: host.Folder, name: str, _into: host.Folder, _to: str) fails { std.sys.IoError } { fail std.sys.io(.Invalid, name) }
+    fn trashing(_path: str) {}
+    fn on_disk(path: str) -> str { path.clone() }
+    fn on_disk_before(path: str) -> str { path.clone() }
+}
+
+const MAC: str = "{\"os\":\"macos\",\"display\":{\"width\":3024,\"height\":1964,\"hdr\":true},\"arch\":\"arm64\",\"language\":null}"
+
+/// Asks for the profile until `done` says it is as expected, for two seconds at most.
+fn asked(d: Detector, done: |core.Profile| -> bool) -> core.Profile needs { std.tasks.Tasks } {
+    let profile = d.profile(core.Preferences {}, .External)
+    for _ in 0..200u64 {
+        if done(profile) { break }
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+        profile = d.profile(core.Preferences {}, .External)
+    }
+    profile
+}
+
+test "the engine learns its machine and the room on the disk in the background" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Room.Mem } { provide { RoomDisk } {
+        let d = Detector.new("/downloads")
+        defer d.close()
+        let blank = d.profile(core.Preferences {}, .External)
+        assert blank == core.Profile {}
+        let env = Env.of([("TORRENTIAL_TEST_ENGINE", "fake"), (daemon.hooks.MACHINE, MAC)])
+        let (first, second, last) = scope {
+            let token = std.tasks.scope_token()
+            let running = fork { d.run(env) }
+            Room.set(12 * GIB)
+            let first = asked(d, { p => p.detected.is_some() && p.room == Option.Some(10 * GIB) })
+            // Each profile has the room measured after the one before asked.
+            Room.set(3 * GIB)
+            let second = asked(d, { p => p.room == Option.Some(GIB) })
+            // A disk that cannot be read has an unknown room.
+            Room.set(0)
+            let last = asked(d, { p => p.room.is_none() })
+            token.cancel()
+            std.tasks.Task.join_ok(move running)
+            (first, second, last)
+        }
+        assert first.detected == Option.Some(core.json.decode<core.Machine>(MAC)?)
+        assert first.room == Option.Some(10 * GIB) && second.room == Option.Some(GIB) && last.room.is_none()
+    } }
+}
+
+test "a disk with less free than the reserve has no room" {
+    provide { Room.Mem } { provide { RoomDisk } {
+        Room.set(GIB)
+        let d = Detector.detected(core.json.decode<core.Machine>(MAC)?, "/downloads")
+        defer d.close()
+        assert d.profile(core.Preferences {}, .External).room == Option.Some(0)
+    } }
+}

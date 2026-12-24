@@ -1,0 +1,97 @@
+/// Every command, flag, exit code, and error code as JSON, for programs that drive torrential.
+namespace cli.schema
+
+@derive(core.Wire)
+struct Schema {
+    version: str
+    commands: Vec<Command>
+    global_flags: Vec<Flag>
+    exit_codes: Vec<Exit>
+    errors: Vec<Failure>
+    fields: Vec<Field>
+}
+
+@derive(core.Wire)
+struct Command {
+    name: str
+    about: str
+    arguments: Vec<Argument>
+    flags: Vec<Flag>
+    @core.Wire(omit_empty: true) subcommands: Vec<Command>
+}
+
+@derive(core.Wire)
+struct Argument { name: str, help: str, required: bool, repeatable: bool }
+
+@derive(core.Wire)
+struct Flag {
+    name: str
+    help: str
+    takes_value: bool
+    repeatable: bool
+    @core.Wire(omit_empty: true) value_name: Option<str>
+    @core.Wire(omit_empty: true) values: Vec<str>
+    @core.Wire(omit_empty: true) default: Option<str>
+}
+
+@derive(core.Wire)
+struct Exit { code: u8, meaning: str }
+
+@derive(core.Wire)
+struct Failure { code: str, exit: u8, retryable: bool }
+
+/// A member of the JSON other commands print, and what it says.
+@derive(core.Wire)
+struct Field { name: str, help: str }
+
+/// The document `torrential schema` prints, for a torrential of `version`.
+pub fn document(program: cli.args.Spec, version: str) -> str {
+    cli.output.typed("schema", Schema {
+        version: version.clone(),
+        commands: commands(program.commands),
+        global_flags: [flag(a) for a in program.args if a.everywhere],
+        exit_codes: [Exit { code: m.0, meaning: m.1.clone() } for m in daemon.exit.meanings()],
+        errors: [Failure { code: c.word(), exit: daemon.exit.code(c), retryable: daemon.exit.retryable(c) } for c in core.ERROR_CODES],
+        fields: fields(),
+    })
+}
+
+fn commands(list: Vec<cli.args.Spec>) -> Vec<Command> { [command(c) for c in list if !c.hidden] }
+
+fn command(c: cli.args.Spec) -> Command {
+    Command {
+        name: c.name.clone(),
+        about: c.about.clone(),
+        arguments: [
+            Argument { name: a.value_name.clone(), help: a.help.clone(), required: a.required, repeatable: a.repeats } for a in c.args if a.is_placed()
+        ],
+        flags: [flag(a) for a in c.args if !a.is_placed() && !a.everywhere && !(a.reads is .Help)],
+        subcommands: commands(c.commands),
+    }
+}
+
+fn flag(a: cli.args.Arg) -> Flag {
+    Flag {
+        name: "--${a.long}",
+        help: a.help.clone(),
+        takes_value: a.takes_value(),
+        repeatable: a.repeats,
+        value_name: if a.takes_value() { .Some(a.value_name.clone()) } else { .None },
+        values: [c.name.clone() for c in a.choices],
+        default: if a.default.is_empty() { .None } else { .Some(a.default.clone()) },
+    }
+}
+
+fn fields() -> Vec<Field> {
+    [
+        Field { name: "progress.piece_map", help: "Where a download's data has arrived, in status, wait, and the TUI's watch stream: 64 characters, one per equal run of the torrent's pieces in order. 0 to 8 are eighths of the run's selected pieces that passed their hash check, and - is a run with no selected piece. Absent before the engine first samples it, which needs the file list, and once the download is done" },
+        Field { name: "result.releases[].quality", help: "What the release name says about the picture: resolution is 2160p, 1080p, 720p, or sd, codec is h264, hevc, or av1, and each is null when the name does not say. hdr is true for an HDR10, HDR10+, or Dolby Vision tag" },
+        Field { name: "result.query.profile", help: "What the results were ranked for. screen and playback each carry a value and a source, detected or override, and are null when nothing is known. max_size comes from the preferences that torrential setup saves. room, arch, and language are detected, and room is the bytes a download may take in the download folder. detected is null until the engine finishes detecting the machine after it starts. Within equal relevance, results that fit max_size, the room, and the player come first, then official and lawful sources, then the resolution closest to the screen, then the machine's CPU architecture, then releases in the system language. A title's sources go by the language it was made in instead, or by preferences.language when setup saved one" },
+        Field { name: "result.releases[].span", help: "In sources, what of the film or series a release holds: film, an episode such as s3e5, a season such as s3, seasons such as s1-5, or complete" },
+        Field { name: "result.releases[].spoken", help: "In sources, what the release name says of its audio. languages lists the languages it marks, and is empty when it does not say. several is true when it says it has audio in more than one" },
+        Field { name: "result.releases[].failed", help: "In sources, why a release did not start when a play on this machine last tried it, in the last 6 hours, as in title.tried[].reason. Play tries such a release last" },
+        Field { name: "title.tried[].reason", help: "In play and get for a title, why the play moved past a release. no_file_list and no_data carry waited_s, the seconds it waited. no_video means none of its files is the film or the episode. unplayable carries container, a file that needs ffmpeg when ffmpeg is missing. too_large and failed carry the error. stalled means it stopped sending data" },
+        Field { name: "error.details.tried[]", help: "In play and get for a title, when no release started: each release the play tried, as release, its ID, and reason, why it did not start, as in title.tried[].reason" },
+        Field { name: "title.watched[]", help: "In title, where you stopped each film or episode: position and duration in seconds, finished once only the credits are left, and at, the Unix time of the last change" },
+    ]
+}

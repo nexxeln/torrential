@@ -1,0 +1,83 @@
+namespace tui
+
+/// A row of the panel that sets what searches rank for.
+@derive(Copy, Eq, Show)
+pub enum Row { Screen, MaxSize, Playback }
+
+pub const ROWS: [Row; 3] = [.Screen, .MaxSize, .Playback]
+
+const CAPS: [u64; 3] = [2147483648, 8589934592, 21474836480]
+
+pub fn Row.name(r: Row) -> str { match r { .Screen => "screen", .MaxSize => "max size", .Playback => "playback" } }
+
+pub fn Row.value(r: Row, preferences: core.Preferences) -> str {
+    match r {
+        .Screen => match preferences.screen { .Some(s) => s.word(), .None => "auto" },
+        .MaxSize => match preferences.max_size { .Some(n) => core.units.limit(n), .None => "none" },
+        .Playback => match preferences.playback { .Some(p) => p.word(), .None => "auto" },
+    }
+}
+
+@derive(Eq, Show)
+pub struct Ranking {
+    pub row: Row
+    pub picks: core.Preferences
+    pub saved: core.Preferences
+}
+
+pub fn Ranking.new(saved: core.Preferences) -> Ranking { Ranking { row: .Screen, picks: saved.clone(), saved: saved.clone() } }
+
+pub fn Ranking.edit(r: Ranking) -> Edit { Edit { from: r.saved.clone(), to: r.picks.clone() } }
+
+/// The picks with each value `row` can have, in the order they show.
+pub fn Ranking.choices(r: Ranking, row: Row) -> Vec<core.Preferences> {
+    match row {
+        .Screen => {
+            let all: Vec<Option<core.Screen>> = [.None, .Some(.Phone), .Some(.Laptop), .Some(.Tv), .Some(.Tv4k)]
+            [core.Preferences { screen, ..r.picks.clone() } for screen in all]
+        }
+        .MaxSize => {
+            let caps = [cap for cap in CAPS]
+            if r.saved.max_size is .Some(cap) { caps.push(cap) }
+            core.sort_by(mut caps, { a, b => a.cmp(b) })
+            caps.dedup()
+            let out = [core.Preferences { max_size: .None, ..r.picks.clone() }]
+            for cap in caps { out.push(core.Preferences { max_size: .Some(cap), ..r.picks.clone() }) }
+            out
+        }
+        .Playback => {
+            let all: Vec<Option<core.Playback>> = [.None, .Some(.HevcHdr), .Some(.Hevc), .Some(.H264)]
+            [core.Preferences { playback, ..r.picks.clone() } for playback in all]
+        }
+    }
+}
+
+pub fn Ranking.picked(r: Ranking, row: Row) -> u64 { r.choices(row).index_of(r.picks) ?? 0 }
+
+pub fn Ranking.choose(mut r: Ranking, delta: i64) {
+    let choices = r.choices(r.row)
+    r.picks = choices[std.num.min(moved(r.picked(r.row), delta), choices.len() - 1)].clone()
+}
+
+pub fn Ranking.move_row(mut r: Ranking, delta: i64) {
+    let at: u64 = match r.row { .Screen => 0, .MaxSize => 1, .Playback => 2 }
+    r.row = ROWS[std.num.min(moved(at, delta), 2)]
+}
+
+/// What a save changes: the rows whose pick moved from what the panel opened on.
+@derive(Eq, Show)
+pub struct Edit { pub from: core.Preferences, pub to: core.Preferences }
+
+/// `current` with this edit's changed rows, so a save keeps every row the panel left alone, even one it
+/// opened on before the overrides were read, or one saved since.
+pub fn Edit.apply(e: Edit, current: core.Preferences) -> core.Preferences {
+    core.Preferences {
+        screen: if e.from.screen == e.to.screen { current.screen } else { e.to.screen },
+        max_size: if e.from.max_size == e.to.max_size { current.max_size } else { e.to.max_size },
+        playback: if e.from.playback == e.to.playback { current.playback } else { e.to.playback },
+        language: current.language.clone(),
+    }
+}
+
+/// Each changed row with its new value, as `screen tv-4k` or `max size none`.
+pub fn Edit.changes(e: Edit) -> Vec<str> { ["${row.name()} ${row.value(e.to)}" for row in ROWS if row.value(e.from) != row.value(e.to)] }

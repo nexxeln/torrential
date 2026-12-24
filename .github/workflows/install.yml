@@ -55,17 +55,30 @@ jobs:
           exit 1
 
   image:
-    # A version tag pushed ghcr.io/nexxeln/torrential:<version>; it becomes latest only once the release is out.
+    # The tag's run of release.yml pushes ghcr.io/nexxeln/torrential:<version>, unless one of its tests failed. Then this
+    # makes the image from the release's own archives. It becomes latest only once the release is out.
     if: github.event_name == 'release' && !github.event.release.prerelease
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
     steps:
-      - name: Point ghcr.io/nexxeln/torrential:latest at this release's image
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
+      - uses: actions/checkout@v7
+      - run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Push this release's image, if the tag's run did not
         run: |
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker buildx imagetools inspect "ghcr.io/nexxeln/torrential:${TAG#v}"; then exit 0; fi
+          gh release download "$TAG" --pattern 'torrential-*-linux-musl.tar.gz*' --dir dist
+          (cd dist && sha256sum -c ./*.sha256)
+          mkdir -p image/amd64 image/arm64
+          tar -xzf dist/torrential-x86_64-unknown-linux-musl.tar.gz -C image/amd64
+          tar -xzf dist/torrential-aarch64-unknown-linux-musl.tar.gz -C image/arm64
+          docker buildx create --use --driver docker-container
+          docker buildx build --platform linux/amd64,linux/arm64 --push -t "ghcr.io/nexxeln/torrential:${TAG#v}" .
+      - name: Point ghcr.io/nexxeln/torrential:latest at it
+        run: |
           docker buildx imagetools create -t ghcr.io/nexxeln/torrential:latest "ghcr.io/nexxeln/torrential:${TAG#v}"
           docker buildx imagetools inspect ghcr.io/nexxeln/torrential:latest

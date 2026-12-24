@@ -1,0 +1,244 @@
+/// A media renderer: what its device description says, what its ConnectionManager says it plays, and the SOAP
+/// actions that drive its AVTransport and RenderingControl services.
+namespace daemon.cast.upnp
+
+/// How long a TV may take to answer a question about what it plays. A TV that is off answers none.
+const ANSWER_WITHIN: std.time.Duration = std.time.seconds(4)
+/// How long a TV may take to answer an action that changes what it plays. Some TVs open and read the video before
+/// they answer SetAVTransportURI or Play, which can take 10 s or more.
+const ACT_WITHIN: std.time.Duration = std.time.seconds(30)
+const AV_TRANSPORT: str = "urn:schemas-upnp-org:service:AVTransport:"
+const RENDERING: str = "urn:schemas-upnp-org:service:RenderingControl:"
+const CONNECTION: str = "urn:schemas-upnp-org:service:ConnectionManager:"
+
+/// One of a renderer's services: its type with the version the device gave, and where to send actions.
+@derive(Eq, Show)
+pub struct Service { pub kind: str, pub control: std.url.Url }
+
+/// What a renderer's ConnectionManager says it plays: a MIME type, and the fourth field of its protocolInfo.
+@derive(Eq, Show)
+pub struct Takes { pub mime: str, pub extra: str }
+
+/// A media renderer found on the home network.
+@derive(Eq, Show)
+pub struct Renderer {
+    pub tv: core.Tv
+    pub transport: Service
+    pub rendering: Option<Service>
+    /// Empty when its ConnectionManager said nothing.
+    pub sink: Vec<Takes>
+}
+
+/// What a device description says about a renderer, before its ConnectionManager is asked.
+@derive(Eq, Show)
+pub struct Description {
+    pub udn: str
+    pub name: str
+    pub transport: Service
+    pub rendering: Option<Service>
+    pub connection: Option<Service>
+}
+
+/// Reads a device description fetched from the device at `from`. A service that takes actions anywhere else is
+/// left out, and a device left with no AVTransport is None, since it cannot play what it is sent.
+pub fn describe(xml: str, location: std.url.Url, from: std.sys.Ipv4Addr) -> Option<Description> {
+    let named: Option<std.url.Url> = match daemon.cast.xml.text(xml, "URLBase") { .Some(base) => try std.url.parse(base), .None => .None }
+    let base = named ?? location.clone()
+    let services: Vec<Service> = []
+    for service in daemon.cast.xml.all(xml, "service") {
+        let kind = daemon.cast.xml.text(service, "serviceType") ?? continue
+        let path = daemon.cast.xml.text(service, "controlURL") ?? continue
+        let control: Option<std.url.Url> = try base.resolve(path)
+        if control is .Some(url) { if daemon.cast.ssdp.at(url, from) { services.push(Service { kind, control: url }) } }
+    }
+    let said = daemon.cast.xml.text(xml, "friendlyName") ?? ""
+    let name = if said.is_empty() { daemon.cast.xml.text(xml, "modelName") ?? "TV" } else { said }
+    let udn = daemon.cast.xml.text(xml, "UDN") ?? ""
+    if udn.is_empty() { return .None }
+    let transport = find(services, AV_TRANSPORT) ?? return .None
+    .Some(Description { udn, name, transport, rendering: find(services, RENDERING), connection: find(services, CONNECTION) })
+}
+
+fn find(services: Vec<Service>, prefix: str) -> Option<Service> {
+    for s in services { if s.kind.starts_with(prefix) { return .Some(s.clone()) } }
+    .None
+}
+
+/// The protocolInfo entries of a `Sink`, for HTTP only.
+pub fn sink(list: str) -> Vec<Takes> {
+    let out: Vec<Takes> = []
+    for entry in core.text.split(list, ",") {
+        let (protocol, rest) = core.text.split_once(core.text.trim(entry), ":") ?? continue
+        let (_, rest) = core.text.split_once(rest, ":") ?? continue
+        let (mime, extra) = core.text.split_once(rest, ":") ?? (rest, "*")
+        if core.text.eq_ascii_case(protocol, "http-get") { out.push(Takes { mime: core.text.ascii_lower(core.text.trim(mime)), extra: core.text.trim(extra) }) }
+    }
+    out
+}
+
+pub fn Renderer.new(d: Description, address: str, sink: Vec<Takes>) -> Renderer {
+    Renderer {
+        tv: core.Tv {
+            id: "${d.udn}@$address",
+            name: d.name.clone(),
+            address: address.clone(),
+            plays: plays(sink),
+            decodes: decodes(sink),
+            volume: d.rendering.is_some(),
+        },
+        transport: d.transport.clone(),
+        rendering: d.rendering.clone(),
+        sink: sink.clone(),
+    }
+}
+
+/// The MIME type to send `container` as, in the TV's own spelling.
+pub fn Renderer.mime(r: Renderer, container: core.Container) -> str {
+    for t in r.sink { if takes(t) == Option.Some(container) { return t.mime.clone() } }
+    container.mimes()[0].clone()
+}
+
+/// Parts of a DLNA media format profile's name that say its container. TVs list MPEG transport streams as
+/// `video/mpeg` with a profile such as `AVC_TS_HD_24_AC3_T`, and program streams as `video/mpeg` too.
+fn profile_part(part: str) -> Option<core.Container> {
+    match part { "TS" => .Some(.Ts), "PS" | "MPEG1" => .Some(.Mpeg), "MP4" => .Some(.Mp4), "MKV" => .Some(.Mkv), _ => .None }
+}
+
+/// The container a sink entry takes: the one its DLNA profile names, or else its MIME type's.
+fn takes(t: Takes) -> Option<core.Container> {
+    if t.mime.starts_with("video/") {
+        for field in core.text.split(t.extra, ";") {
+            let profile = core.text.after(core.text.trim(field), "DLNA.ORG_PN=") ?? continue
+            for part in core.text.split(ascii_upper(profile), "_") { if profile_part(part) is .Some(c) { return .Some(c) } }
+            break
+        }
+    }
+    core.Container.of_mime(t.mime)
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() { std.text.push_scalar(mut out, if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    out
+}
+
+/// The containers a sink takes. A sink that names `*` or `video/*` takes every one, and one that names no video
+/// at all is taken to play what nearly every TV sold since 2012 does: MKV and MP4.
+fn plays(sink: Vec<Takes>) -> core.Containers {
+    let named: Vec<core.Container> = []
+    let video = false
+    for t in sink {
+        if t.mime == "*" || t.mime == "video/*" { return core.Containers.of(core.CONTAINERS) }
+        if takes(t) is .Some(c) { named.push(c) }
+        video = video || t.mime.starts_with("video/")
+    }
+    if named.is_empty() && !video { return core.Containers.of([.Mkv, .Mp4]) }
+    core.Containers.of(named)
+}
+
+/// HEVC when the sink names an HEVC profile or type, and H.264 otherwise, which every TV decodes. A TV that
+/// decodes HEVC without saying so gets H.264 sources, which it plays too.
+fn decodes(sink: Vec<Takes>) -> core.Playback {
+    for t in sink {
+        if (match t.mime { "video/hevc" | "video/h265" | "video/x-h265" => true, _ => false }) { return .Hevc }
+        if ascii_upper(t.extra).contains("HEVC") { return .Hevc }
+    }
+    .H264
+}
+
+/// Why a SOAP action did not happen.
+@derive(Eq, Show)
+pub enum Failed {
+    /// The TV answered with this UPnP error code, such as 710 for a seek mode it lacks.
+    Refused { code: u32, error: core.Error },
+    /// The TV did not answer.
+    Gone { error: core.Error },
+}
+
+pub fn Failed.error(f: Failed) -> core.Error { match f { .Refused { error, .. } | .Gone { error } => error.clone() } }
+
+/// An argument of an action.
+pub struct Arg { pub name: str, pub value: str }
+
+pub fn arg(name: str, value: str) -> Arg { Arg { name: name.clone(), value: value.clone() } }
+
+fn envelope(kind: str, action: str, args: [Arg]) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>"
+    out.push("<u:$action xmlns:u=\"$kind\">")
+    for a in args { out.push("<${a.name}>${daemon.cast.xml.escape(a.value)}</${a.name}>") }
+    out.push("</u:$action></s:Body></s:Envelope>")
+    out
+}
+
+fn within(action: str) -> std.time.Duration {
+    match action { "SetAVTransportURI" | "Play" | "Pause" | "Seek" | "Stop" => ACT_WITHIN, _ => ANSWER_WITHIN }
+}
+
+/// Sends one SOAP action and returns the answer's body. `tv` names the TV in errors.
+pub fn call(service: Service, action: str, args: [Arg], tv: str) -> str needs { daemon.cast.Lan, std.sys.Clock } fails { Failed } {
+    let asked = daemon.cast.Ask {
+        url: service.control.text.clone(), until: std.sys.Clock.now() + within(action).ns.to_u64(), body: .Some(envelope(service.kind, action, args)),
+        headers: [
+            fetch.Header { name: "content-type", value: "text/xml; charset=\"utf-8\"" },
+            fetch.Header { name: "soapaction", value: "\"${service.kind}#$action\"" },
+        ],
+    }
+    let answer = match (try daemon.cast.Lan.ask(asked)) {
+        .Ok(answer) => answer,
+        .Err(e) => fail if e is .TooLarge { .. } { Failed.Gone { error: core.Error.new(.FetchFailed, "$tv sent an answer too long to read") } } else { gone(tv, service.control, e) },
+    }
+    let text = std.text.from_utf8_lossy(answer.body)
+    if answer.status >= 200 && answer.status < 300 { return text }
+    let code = match daemon.cast.xml.text(text, "errorCode") { .Some(said) => core.text.parse_u32(said) ?? answer.status.to_u32(), .None => answer.status.to_u32() }
+    let said = daemon.cast.xml.text(text, "errorDescription") ?? ""
+    let why = if said.is_empty() { "" } else { ": $said" }
+    fail Failed.Refused { code, error: core.Error.new(.FetchFailed, "$tv refused $action with error $code$why") }
+}
+
+fn gone(tv: str, url: std.url.Url, e: fetch.Error) -> Failed {
+    let why = match e {
+        .Timeout => "it did not answer in time",
+        .Decode { .. } => "error decoding response body",
+        _ => "error sending request for url (${url.text})",
+    }
+    Failed.Gone { error: core.Error.new(.NetworkUnavailable, "$tv cannot be reached ($why)")
+        .hinted("check that the TV is on and on the same network as the computer running torrential") }
+}
+
+/// `H:MM:SS`, as AVTransport writes times.
+pub fn clock(seconds: f64) -> str {
+    let whole = std.f64.round(if seconds > 0.0 { seconds } else { 0.0 }).to_u64()
+    "${whole / 3600}:${core.text.two(whole / 60 % 60)}:${core.text.two(whole % 60)}"
+}
+
+/// Seconds from `H:MM:SS` or `H:MM:SS.fff`, or None for `NOT_IMPLEMENTED` and the like.
+pub fn seconds(clock: str) -> Option<f64> {
+    let parts = core.text.split(core.text.trim(clock), ":")
+    if parts.len() != 3 { return .None }
+    let seconds = number(core.text.split(parts[2], "/")[0]) ?? return .None
+    let hours = parts[0].clone()
+    while hours.starts_with("+") { hours = hours[1..hours.len()].clone() }
+    let total = (number(hours) ?? return .None) * 3600.0 + (number(parts[1]) ?? return .None) * 60.0 + seconds
+    if std.f64.is_finite(total) { .Some(total) } else { .None }
+}
+
+/// A number as Rust reads one, but for infinities and what is not a number: digits, which a sign may lead, a
+/// point may split, and an exponent may follow.
+fn number(s: str) -> Option<f64> {
+    let at: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+    let whole = std.text.skip_bytes(s, at, { b => b >= '0' && b <= '9' })
+    let end = whole
+    if end < s.len() && std.text.byte(s, end) == '.' { end = std.text.skip_bytes(s, end + 1, { b => b >= '0' && b <= '9' }) }
+    let fraction = if end > whole { s[whole + 1..end].clone() } else { "" }
+    if whole == at && fraction.is_empty() { return .None }
+    let exponent = ""
+    if end < s.len() {
+        if std.text.byte(s, end) != 'e' && std.text.byte(s, end) != 'E' { return .None }
+        exponent = s[end + 1..s.len()].clone()
+        if !core.text.is_digits(if exponent.starts_with("+") || exponent.starts_with("-") { exponent[1..exponent.len()].clone() } else { exponent.clone() }) { return .None }
+    }
+    let sign = if s.starts_with("-") { "-" } else { "" }
+    let digits = "$sign${if whole == at { "0" } else { s[at..whole].clone() }}.${if fraction.is_empty() { "0" } else { fraction }}${if exponent.is_empty() { "" } else { "e$exponent" }}"
+    let read: Option<f64> = try std.num.parse_f64(digits)
+    read
+}

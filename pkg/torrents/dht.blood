@@ -1,0 +1,28 @@
+/// When the table of DHT nodes starts over.
+namespace torrents
+
+const SECOND: u64 = 1_000_000_000
+const MINUTE: u64 = 60 * SECOND
+/// How long the routing table may stay empty before the DHT starts over. Network changes can empty it for good: an engine
+/// that ran for days with one found no peer by DHT until it restarted.
+const DHT_EMPTY_FOR: u64 = 2 * MINUTE
+/// The longest wait between restarts while the table stays empty, as it does offline.
+const DHT_EMPTY_MOST: u64 = 30 * MINUTE
+
+/// When an empty DHT routing table starts over, waiting twice as long after each restart that leaves it empty.
+@derive(Copy, Eq, Show)
+struct DhtWatch { empty_since: Option<u64> = .None, wait: u64 = DHT_EMPTY_FOR }
+
+/// Takes in a count of `nodes` at `now`, and says whether to restart the DHT.
+fn DhtWatch.restart(mut w: DhtWatch, nodes: u32, now: u64) -> bool {
+    if nodes > 0 {
+        w = DhtWatch {}
+        return false
+    }
+    let since = w.empty_since ?? now
+    w.empty_since = .Some(since)
+    if now - since < w.wait { return false }
+    w.empty_since = .Some(now)
+    w.wait = std.num.min<u64>(w.wait * 2, DHT_EMPTY_MOST)
+    true
+}

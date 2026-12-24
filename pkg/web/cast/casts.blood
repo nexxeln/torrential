@@ -1,0 +1,285 @@
+/// The TVs on the home network, what plays on them, and "Play on TV".
+namespace web
+
+/// How often the list is asked for while nothing plays on a TV, so a cast started on another device shows up.
+const IDLE_MS: f64 = 5000.0
+/// How often while a cast runs, so its time moves with the TV's.
+const LIVE_MS: f64 = 1000.0
+
+/// The TVs and the casts, as the engine last said.
+pub struct Casts {
+    list: core.TvList = core.TvList { tvs: [], casts: [] }
+    timer: Option<Timer> = .None
+    /// Counts polls, so only the newest one asks for the next.
+    round: u32 = 0
+}
+
+pub enum CastMsg {
+    Poll,
+    Polled { round: u32 },
+    /// A search for TVs that nobody waits for ended.
+    Searched,
+    /// The "Play on TV" button with this key was pressed.
+    Toggle { key: str, look: Place, start: web.api.CastStart },
+    /// A key was pressed in the button or its list.
+    Pressed,
+    Again,
+    /// A search for TVs from the list ended.
+    Looked { turn: u32 },
+    Send { tv: str },
+    /// A TV has the cast, or the engine refused it. From the player, `back` is where that then goes.
+    Sent { turn: u32, back: Option<str> },
+}
+
+/// Where a "Play on TV" button is.
+@derive(Copy, Eq)
+pub enum Place {
+    /// A large button on a page.
+    Page,
+    /// A round one in the player's controls.
+    Player,
+    /// A round one at the end of a list's row.
+    Row,
+}
+
+enum Looking { Now, Done, Failed(web.api.Error) }
+
+/// The list of TVs to play on, open at one button.
+pub struct Picker {
+    /// The button's key. Empty while no list is open.
+    pub key: str = ""
+    look: Place = .Page
+    /// What plays, without the TV.
+    start: web.api.CastStart = web.api.CastStart {}
+    /// The element that holds the button.
+    root: web.js.Val = web.js.UNDEFINED
+    looking: Looking = .Now
+    sending: str = ""
+    error: Option<web.api.Error> = .None
+    /// Counts lists, so an answer meant for one that closed finds none.
+    turn: u32 = 0
+}
+
+pub struct CastReply { pub cast: core.Cast }
+impl web.wire.Wire for CastReply { fn of(mut r: web.wire.Reader, v: u32) -> CastReply { CastReply { cast: web.wire.need(mut r, v, "cast") } } }
+
+pub fn App.casts_poll(mut a: App) needs { Page } {
+    a.casts.round += 1
+    let _ = a.ask_on("/api/tvs", "", .Cast(.Polled { round: a.casts.round }))
+}
+
+/// Asks again after a while: soon while a cast runs.
+fn App.casts_later(mut a: App) needs { Page } {
+    a.clear(a.casts.timer)
+    let live = a.casts.list.casts.any { c => !c.ended() }
+    a.casts.timer = a.after(if live { LIVE_MS } else { IDLE_MS }, .Cast(.Poll))
+}
+
+/// Takes a list the engine just answered with, such as after a search, over any older answer on its way.
+pub fn App.tvs_heard(mut a: App, list: core.TvList) needs { Page } {
+    a.casts.round += 1
+    a.casts.list = list.clone()
+    a.casts_later()
+}
+
+/// Takes a cast the engine just answered with, in place of the TV's last one.
+pub fn App.cast_changed(mut a: App, cast: core.Cast) needs { Page } {
+    a.casts.list.casts.retain { c => c.tv != cast.tv }
+    a.casts.list.casts.push(cast.clone())
+    a.casts.round += 1
+    a.casts_later()
+}
+
+/// Looks for TVs, so each source of a list can go to one. A search in the last 30 seconds answers at once.
+pub fn App.tvs_find(mut a: App) needs { Page } {
+    let _ = a.ask_on("/api/tvs", "{\"fresh\":false}", .Cast(.Searched))
+}
+
+fn App.picker_look(mut a: App, fresh: bool) needs { Page } {
+    a.picker.looking = .Now
+    let _ = a.ask_on("/api/tvs", web.text.glue(["{\"fresh\":", web.word(fresh), "}"]), .Cast(.Looked { turn: a.picker.turn }))
+}
+
+fn App.picker_shut(mut a: App) needs { Page } {
+    a.picker.root.release()
+    a.picker = Picker { turn: a.picker.turn + 1 }
+}
+
+const LIST: str = "[role=dialog][aria-label='Play on TV']"
+
+/// Closes the list. Focus in it goes back to the button, so a remote keeps its place.
+fn App.picker_close(mut a: App) needs { Page } {
+    if web.js.document().get("activeElement").within(LIST) {
+        let _ = a.picker.root.call("querySelector", [web.js.text("[aria-haspopup]")]).call("focus", [])
+    }
+    a.picker_shut()
+}
+
+/// A click outside the list closes it.
+pub fn App.picker_outside(mut a: App, ev: web.js.Val) needs { Page } {
+    if a.picker.key.is_empty() { return }
+    let target = ev.get("target")
+    if a.picker.root.call("contains", [target]).truthy() || target.within(LIST) { return }
+    a.quiet = false
+    a.picker_shut()
+}
+
+pub fn App.picker_leave(mut a: App) needs { Page } { if !a.picker.key.is_empty() { a.picker_shut() } }
+
+/// The list moved between its button and the bottom of a phone's screen, which starts it over.
+pub fn App.picker_resized(mut a: App) needs { Page } {
+    if a.picker.key.is_empty() || a.picker.look == Place.Player { return }
+    a.picker.turn += 1
+    a.picker.sending = ""
+    a.picker.error = .None
+    a.picker_look(false)
+}
+
+fn App.cast_heard(mut a: App, move m: CastMsg, ev: web.js.Val, reply: web.api.Reply) needs { Page } {
+    match move m {
+        .Poll => {
+            a.quiet = true
+            a.casts_poll()
+        }
+        .Polled { round } => {
+            a.quiet = true
+            if round != a.casts.round { return }
+            // While the engine is away the header says so, and the last list stays.
+            if (try reply.read<core.TvList>()) is .Ok(list) {
+                if list != a.casts.list {
+                    a.casts.list = list
+                    a.quiet = false
+                }
+            }
+            a.casts_later()
+        }
+        .Searched => if (try reply.read<core.TvList>()) is .Ok(list) { a.tvs_heard(list) },
+        .Toggle { key, look, start } => {
+            let same = a.picker.key == key
+            if !a.picker.key.is_empty() { a.picker_shut() }
+            if same { return }
+            a.picker = Picker { key, look, start, root: ev.get("currentTarget").call("closest", [web.js.text("[data-menu-root]")]).keep(), turn: a.picker.turn + 1 }
+            a.picker_look(false)
+        }
+        // Back closes the list before the page or the player hears it.
+        .Pressed => {
+            a.quiet = true
+            if a.picker.key.is_empty() || !web.keys.Press.of(ev).is_back() { return }
+            let _ = ev.call("preventDefault", [])
+            let _ = ev.call("stopPropagation", [])
+            a.quiet = false
+            a.picker_close()
+        }
+        .Again => a.picker_look(true),
+        .Looked { turn } => match (try reply.read<core.TvList>()) {
+            .Ok(list) => {
+                a.tvs_heard(list)
+                if turn == a.picker.turn { a.picker.looking = .Done }
+            }
+            .Err(error) => if turn == a.picker.turn { a.picker.looking = .Failed(error) },
+        },
+        .Send { tv } => {
+            a.picker.sending = tv.clone()
+            a.picker.error = .None
+            let start = a.picker.start.clone()
+            start.tv = .Some(tv)
+            let back: Option<str> = .None
+            if a.picker.look == Place.Player { a.player_cast(mut start, mut back) }
+            let _ = a.ask_on("/api/cast", start.wire(), .Cast(.Sent { turn: a.picker.turn, back }))
+        }
+        .Sent { turn, back } => match (try reply.read<CastReply>()) {
+            .Ok(r) => {
+                a.cast_changed(r.cast)
+                if turn == a.picker.turn { a.picker_shut() }
+                if back is .Some(to) { a.player_leave_for_tv(to) }
+            }
+            .Err(error) => if turn == a.picker.turn {
+                a.picker.sending = ""
+                a.picker.error = .Some(error)
+            },
+        },
+    }
+}
+
+/// Tailwind's `max-sm`, where the list from a page or a row is a sheet.
+pub const NARROW: str = "(width < 40rem)"
+/// On a phone, the list from a page or a row rises from the bottom of the screen.
+const SHEET: str = "max-sm:fixed max-sm:inset-x-4 max-sm:top-auto max-sm:bottom-[max(1rem,env(safe-area-inset-bottom))] max-sm:w-auto"
+
+/// "Play on TV": opens a list of the TVs on the home network, and plays on the one chosen. `key` tells the
+/// button from the others on the page, and `label` is what a screen reader calls it.
+pub fn cast_button(a: App, look: Place, key: str, label: [u8], move start: web.api.CastStart) -> web.dom.Node needs { Page } {
+    let open = a.picker.key == key
+    let toggle: Msg = .Cast(.Toggle { key: key.clone(), look, start })
+    let popup: Vec<web.dom.Attr> = [set("aria-haspopup", "dialog"), set("aria-expanded", word(open))]
+    let shown = match look {
+        .Page => press(button_class(.Secondary, .Large), move toggle, popup, [svg(web.icon.TV_20, "size-4 fill-soft"), txt(label)]),
+        .Player => control(label, web.icon.TV_20, "", move toggle, popup),
+        .Row => {
+            popup.push(set("aria-label", label))
+            popup.push(set("title", "Play on TV"))
+            press("flex size-10 shrink-0 items-center justify-center rounded-full text-pencil hover:bg-white/10 hover:text-ink aria-expanded:bg-white/10 aria-expanded:text-ink pointer-coarse:size-11", move toggle, popup, [svg(web.icon.TV_20, "size-5 fill-current")])
+        }
+    }
+    let here = open && (look == Place.Player || !web.js.media(NARROW))
+    el("div", if look == Place.Player { "sm:relative" } else { "relative" }, [set("data-menu-root", "true"), on("keydown", .Cast(.Pressed))], [
+        shown, if here { picker_view(a) } else { none() },
+    ])
+}
+
+/// The list as a sheet at the end of the page: the page is a stacking context of its own, so one inside it
+/// would sit under the bar of casts.
+fn picker_sheet(a: App) -> Vec<web.dom.Node> needs { Page } {
+    let p = a.picker
+    if p.key.is_empty() || p.look == Place.Player || !web.js.media(NARROW) || !p.root.get("isConnected").truthy() { return [] }
+    [picker_view(a).with(on("keydown", .Cast(.Pressed)))]
+}
+
+fn picker_view(a: App) -> web.dom.Node needs { Page } {
+    let p = a.picker
+    let place = match p.look {
+        .Page => "top-full left-0 mt-2 $SHEET",
+        .Row => "top-full right-0 mt-2 $SHEET",
+        // In the player on a phone, the list hangs from the whole bar of controls, as the button is too near the left edge for its width.
+        .Player => "right-(--edge-right) bottom-full mb-2 sm:right-0",
+    }
+    let looking = p.looking is .Now
+    let kids: Vec<web.dom.Node> = [
+        div("flex items-center justify-between gap-2 px-2.5 pt-1.5 pb-1", [
+            say("h2", "text-sm font-medium text-ink", "Play on TV"),
+            press("flex size-7 items-center justify-center rounded-full text-soft hover:bg-white/10 hover:text-ink disabled:opacity-50", .Cast(.Again), [
+                set("aria-label", "Look for TVs again"), set("title", "Look for TVs again"), disabled(looking),
+            ], [if looking { spinner("size-3.5") } else { svg(web.icon.ARROW_PATH_20, "size-4 fill-current") }]),
+        ]),
+    ]
+    let tvs = a.casts.list.tvs
+    for tv in tvs {
+        let plays = core.text.join([container_name(c) for c in tv.plays.list()], ", ")
+        kids.push(press("flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-white/10 focus-visible:bg-white/10 focus-visible:outline-none disabled:opacity-60", .Cast(.Send { tv: tv.id.clone() }), [disabled(!p.sending.is_empty())], [
+            svg(web.icon.TV_20, "size-5 shrink-0 fill-soft"),
+            box("span", "flex min-w-0 flex-1 flex-col", [
+                say("span", "truncate text-sm text-ink", tv.name),
+                say("span", "truncate text-xs text-pencil", web.text.glue([tv.address, " · Plays ", plays])),
+            ]),
+            if p.sending == tv.id { spinner("size-4 text-soft") } else { none() },
+        ]).keyed(tv.id))
+    }
+    if tvs.is_empty() && looking { kids.push(say("p", "px-2.5 py-2 text-sm text-soft", "Looking for TVs on this network…").keyed("looking")) }
+    if tvs.is_empty() && p.looking is .Done {
+        kids.push(say("p", "px-2.5 py-2 text-sm text-pretty text-soft", "No TV answered. Check that the TV is on, on the same network as the computer running torrential, and that its DLNA or media sharing setting is on.").keyed("none"))
+    }
+    if p.looking is .Failed(error) { kids.push(say("p", "px-2.5 py-2 text-sm text-pretty text-error", web.format.sentence(error.message)).keyed("failed")) }
+    if p.error is .Some(error) {
+        kids.push(div("flex flex-col gap-0.5 px-2.5 py-2", [
+            say("p", "text-sm text-pretty text-error", web.format.sentence(error.message)),
+            hint_of(error, "text-xs text-pretty text-pencil"),
+        ]).keyed("error"))
+    }
+    el("div", web.text.glue(["absolute z-30 flex w-72 max-w-[calc(100vw-2rem)] animate-pop flex-col gap-1 rounded-xl bg-raised p-1.5 shadow-xl inset-ring inset-ring-white/10 motion-reduce:animate-none ", place]), [
+        set("role", "dialog"), set("aria-label", "Play on TV"), set("data-overlay", ""),
+    ], kids)
+}
+
+fn container_name(c: core.Container) -> str {
+    match c { .Mkv => "MKV", .Mp4 => "MP4", .WebM => "WEBM", .Avi => "AVI", .Ts => "TS", .Mov => "MOV", .Mpeg => "MPEG", .Wmv => "WMV" }
+}

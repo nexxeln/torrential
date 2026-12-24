@@ -1,0 +1,151 @@
+/// Release and file names, as a person reads them.
+namespace web.release
+
+const VIDEO: [str; 12] = [".mkv", ".mp4", ".m4v", ".mov", ".webm", ".avi", ".ts", ".m2ts", ".wmv", ".mpg", ".mpeg", ".ogv"]
+
+pub struct Readable {
+    /// The words before the first tag: `Night of the Living Dead`.
+    pub title: str
+    /// The tags that follow: `1968 1080p BluRay x264-GROUP`. Empty when the name has none.
+    pub tags: str
+}
+
+/// How many bytes of `name` a video file's extension takes, or 0.
+fn extension(name: str) -> u64 {
+    let lower = core.text.ascii_lower(name)
+    for e in VIDEO { if lower.ends_with(e) { return e.len() } }
+    0
+}
+
+fn is_word(b: u8) -> bool { web.text.is_digit(b) || b >= 'a' && b <= 'z' || b == '_' }
+
+fn digits(s: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    while at + n < s.len && web.text.is_digit(s[at + n]) { n += 1 }
+    n
+}
+
+/// No letter, digit, or underscore at `at`.
+fn ends(s: [u8], at: u64) -> bool { at >= s.len || !is_word(s[at]) }
+
+/// Whether a tag starts at `at` of a lower-case name: a year, an episode, a resolution, or `complete`.
+fn tag_at(name: str, at: u64) -> bool {
+    let s: [u8] = name
+    let n = digits(s, at)
+    if n >= 4 && (s[at] == '1' && s[at + 1] == '9' || s[at] == '2' && s[at + 1] == '0') {
+        let after = at + 4
+        if after >= s.len || s[after] == '.' || s[after] == ')' || s[after] == ']' || web.text.is_space(std.text.scalar_at(name, after)) { return true }
+    }
+    if (n == 3 || n == 4) && at + n < s.len && s[at + n] == 'p' && ends(s, at + n + 1) { return true }
+    if s[at] == 's' {
+        let season = digits(s, at + 1)
+        if season == 1 || season == 2 {
+            let after = at + 1 + season
+            if ends(s, after) { return true }
+            if s[after] == 'e' {
+                let episode = digits(s, after + 1)
+                if episode >= 1 && episode <= 3 && ends(s, after + 1 + episode) { return true }
+            }
+        }
+    }
+    for word in ["4k", "uhd", "complete"] { if std.text.matches_at(name, at, word) && ends(s, at + word.len()) { return true } }
+    false
+}
+
+/// Splits a release or file name into the title a person reads and the tags that describe the encode.
+pub fn readable(name: str) -> Readable {
+    let base: view str = name[0..name.len() - extension(name)]
+    // Scene names use dots or underscores for spaces. A name that already has spaces keeps its punctuation.
+    let spaced = ""
+    if web.text.skip(base, 0, { c => !web.text.is_space(c) }) < base.len() {
+        spaced = base.to_owned()
+    } else {
+        let at: u64 = 0
+        while at < base.len() {
+            let end = std.text.skip_bytes(base, at, { b => b != '.' && b != '_' })
+            std.text.push(mut spaced, base[at..end])
+            at = std.text.skip_bytes(base, end, { b => b == '.' || b == '_' })
+            if at > end { std.text.push(mut spaced, " ") }
+        }
+    }
+    let whole = web.text.trim(spaced)
+    let lower = core.text.ascii_lower(spaced)
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < lower.len() {
+        let c = std.text.scalar_at(lower, i)
+        i += std.text.scalar_len(std.text.byte(lower, i))
+        if (web.text.is_space(c) || c == '.' || c == '(' || c == '[' || c == '-') && i < lower.len() && tag_at(lower, i) {
+            cut = i
+            break
+        }
+    }
+    if cut == 0 { return Readable { title: whole, tags: "" } }
+    let end = web.text.skip_back(spaced, cut, { c => web.text.is_space(c) || c == '.' || c == '(' || c == '[' || c == '-' })
+    if end == 0 { return Readable { title: whole, tags: "" } }
+    // A year in brackets, as in `Sintel (2010)`, opens in the title and closes in the tags.
+    let before: view str = spaced[0..web.text.skip_back(spaced, cut, { c => web.text.is_space(c) })]
+    let closing = if before.ends_with("(") { ")" } else if before.ends_with("[") { "]" } else { "" }
+    let after = spaced[cut..spaced.len()].clone()
+    if !closing.is_empty() {
+        let at = std.text.find(after, closing) ?? after.len()
+        if at < after.len() { after = web.text.glue([after[0..at], after[at + 1..after.len()]]) }
+    }
+    let from = web.text.skip(after, 0, { c => web.text.is_space(c) || c == ')' || c == ']' })
+    let to = web.text.skip_back(after, after.len(), { c => web.text.is_space(c) || c == '(' || c == '[' })
+    Readable { title: spaced[0..end].clone(), tags: if from < to { after[from..to].clone() } else { "" } }
+}
+
+/// A release the player can try: tagged as video, or untagged but named like one.
+pub fn is_video(release: core.Release) -> bool {
+    if release.category is .Some(c) { return c == core.Category.Video }
+    let q = release.quality()
+    q.resolution.is_some() || q.codec.is_some()
+}
+
+pub fn resolution(r: core.Resolution) -> str { match r { .Sd => "SD", .P720 => "720p", .P1080 => "1080p", .P2160 => "4K" } }
+
+/// The languages a source's name says it has, such as `Malayalam` or `Hindi, Tamil and more`. None when it
+/// does not say.
+pub fn spoken_in(spoken: Option<core.Spoken>) -> Option<str> needs { web.Browser } {
+    let s = match spoken { .Some(s) => s, .None => return .None }
+    if s.languages.is_empty() { return if s.several { .Some("Several languages") } else { .None } }
+    let names: Vec<str> = []
+    for l in s.languages { names.push(web.language.name(l.code())) }
+    let more = if s.several && names.len() == 1 { " and more" } else { "" }
+    .Some(web.text.glue([core.text.join(names, ", "), more]))
+}
+
+/// What tells one source of a title from another in a few words: `Malayalam · 1080p`, or its size when its
+/// name says neither.
+pub fn source_name(release: core.Release) -> str needs { web.Browser } {
+    let shown: Option<str> = match release.quality().resolution { .Some(r) => .Some(resolution(r)), .None => .None }
+    let facts = web.text.joined([spoken_in(release.spoken), shown], " · ")
+    if !facts.is_empty() { return facts }
+    if release.size is .Some(size) { web.format.bytes(size.to_f64()) } else { readable(release.name).title }
+}
+
+pub fn is_video_file(path: str) -> bool {
+    if extension(path) == 0 { return false }
+    for part in core.text.split(core.text.ascii_lower(path), "/") { if part.starts_with("sample") { return false } }
+    true
+}
+
+/// The last part of a path.
+pub fn file_name(path: str) -> str {
+    match core.text.rsplit_once(path, "/") { .Some(p) => p.1.clone(), .None => path.clone() }
+}
+
+/// The film a finished download holds, which Save to this device copies: the largest video file it kept.
+pub fn saved_video(files: Vec<core.TorrentFile>) -> Option<core.TorrentFile> {
+    let largest: Option<u64> = .None
+    for i in 0..files.len() {
+        if !files[i].selected || !is_video_file(files[i].path) { continue }
+        if largest is .Some(l) { if files[l].size >= files[i].size { continue } }
+        largest = .Some(i)
+    }
+    match largest { .Some(i) => .Some(files[i].clone()), .None => .None }
+}
+
+/// Where the engine serves a download's file, whole or in ranges, under the file's own name.
+pub fn file_url(id: str, file: core.TorrentFile) -> str { web.text.glue(["/", id, "/", web.text.whole(file.index.to_u64()), "/", web.text.encoded(file_name(file.path))]) }

@@ -1,0 +1,590 @@
+/// The engine's own ffmpeg: a pinned build it fetches the first time a file needs converting and none is installed.
+namespace daemon.ffmpeg.fetch
+
+/// jellyfin-ffmpeg's portable macOS build, which links only to `/usr/lib` and the system frameworks and leaves out
+/// fdk-aac.
+const JELLYFIN: str = "https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2"
+/// BtbN's GPL Linux builds, which link only to the system's C library and have no nonfree parts. The pin is a month's
+/// last build, which BtbN keeps for two years. It deletes other daily builds after two weeks.
+const BTBN: str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59"
+/// Gyan's GPL Windows release builds, the files `winget install Gyan.FFmpeg.Essentials` installs. Smart App Control runs
+/// an unsigned program only when Microsoft has seen many people run it, so the build that many people install has the
+/// best chance.
+const GYAN: str = "https://github.com/GyanD/codexffmpeg/releases/download/9.0.1"
+
+/// How a build's archive is packed.
+@derive(Copy, Eq, Show)
+pub enum Packing { TarXz, Zip }
+
+/// An archive holding ffmpeg and ffprobe, and what it must hash to.
+@derive(Eq, Show)
+pub struct Build {
+    /// The ffmpeg version, which names the folder the build unpacks into.
+    pub version: str
+    pub url: str
+    /// The folder in the archive that holds ffmpeg and ffprobe, empty for its top.
+    pub bin: str
+    /// Lowercase hex.
+    pub sha256: str
+    /// Bytes. A download of any other size is not this build.
+    pub size: u64
+    pub packing: Packing
+}
+
+/// The build for `os` and `arch`, by the names `daemon.update.host_names` gives, when the system whose root folder is
+/// `system` can run it. There is one for each platform torrential releases for, with the size and hash its release
+/// publishes. The Linux ones start with glibc's loader. A Linux without glibc, such as Alpine, has none and cannot run
+/// them.
+pub fn Build.pinned(os: str, arch: str, system: str) -> Option<Build> needs { std.sys.Fs } {
+    let (loader, build): (str, Build) = match "$os $arch" {
+        "macos aarch64" => ("", Build {
+            version: "8.1.3-2", url: "$JELLYFIN/jellyfin-ffmpeg_8.1.3-2_portable_macarm64-gpl.tar.xz", bin: "",
+            sha256: "d898cc819e7c4e9219d6410ddbdaada0838f14bec6ff89e283639915394cb43f", size: 32_904_768, packing: .TarXz,
+        }),
+        "linux x86_64" => ("lib64/ld-linux-x86-64.so.2", Build {
+            version: "n8.1.3-27-g8dca1586f4", url: "$BTBN/ffmpeg-n8.1.3-27-g8dca1586f4-linux64-gpl-8.1.tar.xz", bin: "ffmpeg-n8.1.3-27-g8dca1586f4-linux64-gpl-8.1/bin",
+            sha256: "41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380", size: 152_246_308, packing: .TarXz,
+        }),
+        "linux aarch64" => ("lib/ld-linux-aarch64.so.1", Build {
+            version: "n8.1.3-27-g8dca1586f4", url: "$BTBN/ffmpeg-n8.1.3-27-g8dca1586f4-linuxarm64-gpl-8.1.tar.xz", bin: "ffmpeg-n8.1.3-27-g8dca1586f4-linuxarm64-gpl-8.1/bin",
+            sha256: "a08c0ee6e1c4e02139344b303002dcc7c37cf125d639f1fbd15dabee40fcb525", size: 127_720_576, packing: .TarXz,
+        }),
+        "windows x86_64" => ("", Build {
+            version: "9.0.1", url: "$GYAN/ffmpeg-9.0.1-essentials_build.zip", bin: "ffmpeg-9.0.1-essentials_build/bin",
+            sha256: "fec81ae03971d9dd4be3ebe02e263bd2ec1d789483f931bdba5f5715e65da2e9", size: 111_253_802, packing: .Zip,
+        }),
+        _ => return .None,
+    }
+    let there: Option<std.sys.Stat> = if loader == "" { return .Some(build) } else { try std.sys.Fs.stat(daemon.files.join(system, loader)) }
+    if there.is_some() { .Some(build) } else { .None }
+}
+
+/// What a conversion does when no ffmpeg is installed.
+@derive(Eq, Show)
+pub enum Fetch {
+    Build(Build),
+    /// config.yaml turns fetching off. A build fetched before still runs.
+    Off(Build),
+    /// torrential has no build that runs on this machine.
+    Unavailable,
+}
+
+/// The pinned build for this machine, unless `allowed` is false. Nothing in the environment changes which build that is.
+/// A test engine fetches nothing; tests that fetch hand their own build to `Ffmpeg.new`.
+pub fn Fetch.from_env(env: daemon.Env, allowed: bool) -> Fetch needs { std.sys.Fs } {
+    if env.is_test() { return Fetch.Unavailable }
+    let (os, arch) = daemon.update.host_names()
+    match Build.pinned(os, arch, "/") {
+        .Some(build) => if allowed { Fetch.Build(build) } else { Fetch.Off(build) },
+        .None => Fetch.Unavailable,
+    }
+}
+
+/// The build a fetched folder must hold for the engine to run it.
+fn Fetch.pin(f: Fetch) -> Option<Build> {
+    match f { .Build(build) | .Off(build) => .Some(build.clone()), .Unavailable => .None }
+}
+
+/// What a conversion gets when there is no ffmpeg here.
+fn Fetch.missing(f: Fetch) -> core.Error {
+    let install = daemon.ffmpeg.install()
+    match f {
+        .Build(_) => core.Error.new(.NotFound, "torrential has not fetched ffmpeg yet, and this needs it").hinted("play the file in the web app once, which fetches it, or $install"),
+        .Off(_) => core.Error.new(.NotFound, "ffmpeg is not installed, and config.yaml turns off fetching it").hinted("$install, then try again; torrential doctor shows what it found"),
+        .Unavailable => core.Error.new(.NotFound, "ffmpeg is not installed, and this needs it").hinted("$install, then try again; torrential doctor shows what it found"),
+    }
+}
+
+/// The ffmpeg the engine runs.
+@derive(Eq, Show)
+pub enum Found {
+    /// One installed on this machine, which wins over a fetched one.
+    Installed(daemon.ffmpeg.Programs),
+    Fetched(daemon.ffmpeg.Programs),
+    /// None yet, and what a conversion does about it.
+    Missing(Fetch),
+}
+
+pub fn Found.readiness(f: Found) -> daemon.ffmpeg.Readiness {
+    match f { .Installed(_) | .Fetched(_) => .Ready, .Missing(.Build(_)) => .Fetch, .Missing(_) => .Missing }
+}
+
+/// Where fetched builds go: one folder for each version, in the engine's state folder.
+pub fn root(state: str) -> str { daemon.files.join(state, "ffmpeg") }
+
+/// How far a fetch is.
+@derive(Eq, Show)
+pub enum Stage {
+    /// Bytes of the archive so far. Unpacking follows the last of them.
+    Downloading { done: u64, size: u64 },
+    Ready,
+    Failed(core.Error),
+}
+
+/// Whether ffmpeg is here, or on its way with the fetch of this number, which `Ffmpeg.stage` follows.
+@derive(Copy, Eq, Show)
+pub enum Fetching { Here, Running(u64) }
+
+/// Where to look for an ffmpeg that is installed. A person can install one while the engine runs.
+pub enum Installed { Look(daemon.Env), Given(daemon.ffmpeg.Tools) }
+
+/// The engine's ffmpeg. Every request that finds none follows the same fetch, which `run` does.
+pub struct Ffmpeg {
+    root: str
+    fetch: Fetch
+    /// Known from the start, because a task cannot read the process's environment.
+    proxies: fetch.Proxies
+    state: std.sync.Mutex<State>
+    /// Rings when a fetch starts, gets on or ends.
+    pub bell: daemon.Bell
+}
+
+struct State {
+    installed: Installed
+    /// What this engine run knows of the fetched build. A fetch sets it as it ends.
+    fetched: Fetched = Fetched.Unchecked
+    /// The number of the last fetch asked for, and how far it is.
+    number: u64 = 0
+    done: u64 = 0
+    /// The number of the last fetch that ended, and how it did.
+    ended: u64 = 0
+    how: Stage = Stage.Ready
+}
+
+/// The fetched build, as far as this engine run knows.
+@derive(Eq, Show)
+enum Fetched {
+    /// Not looked at yet. The first look hashes the programs, once for each engine run.
+    Unchecked,
+    /// The folder holds the pinned build's programs as they were unpacked.
+    Ready(daemon.ffmpeg.Programs),
+    /// None, or not as it was fetched, so it needs fetching again.
+    Absent,
+    Running,
+    /// The fetched build did not run here, so this engine run does not fetch it again. One Windows blocked is not
+    /// fetched again by later runs either.
+    Refused(core.Error),
+}
+
+/// `root` is the folder fetched builds go in, and `proxies` are the ones a fetch goes through.
+pub fn Ffmpeg.new(installed: Installed, root: str, fetch: Fetch, proxies: fetch.Proxies) -> Ffmpeg {
+    Ffmpeg { root: root.clone(), fetch: fetch.clone(), proxies: proxies.clone(), state: std.sync.Mutex.new<State>(State { installed: installed.clone() }), bell: daemon.Bell.new() }
+}
+
+pub fn Ffmpeg.close(move f: Ffmpeg) {
+    let Ffmpeg { state, bell, .. } = f
+    let _ = std.sync.Mutex.into_inner(move state)
+    bell.close()
+}
+
+pub fn Ffmpeg.found(f: Ffmpeg) -> Found needs { std.sys.Fs, std.os.Libc, host.Calls } {
+    let tools = match f.state.with({ mut s => s.installed.clone() }) { .Look(env) => daemon.ffmpeg.Tools.find(env), .Given(tools) => tools }
+    if tools.both() is .Some(programs) { return Found.Installed(programs) }
+    f.state.with { mut s =>
+        if s.fetched is .Unchecked { s.fetched = first_look(f.root, f.fetch) }
+        if s.fetched is .Ready(programs) { Found.Fetched(programs.clone()) } else { Found.Missing(f.fetch.clone()) }
+    }
+}
+
+fn first_look(root: str, fetch: Fetch) -> Fetched needs { std.sys.Fs, std.os.Libc, host.Calls } {
+    match fetch.pin() {
+        .Some(pin) => match check(root, pin) {
+            .Some(programs) => Fetched.Ready(programs),
+            .None => match Blocked.read(root, pin) { .Some(error) => Fetched.Refused(error), .None => Fetched.Absent },
+        },
+        .None => Fetched.Absent,
+    }
+}
+
+/// Why the fetched build does not run here, once `found` has looked and it did not.
+pub fn Ffmpeg.refused(f: Ffmpeg) -> Option<core.Error> {
+    f.state.with { mut s => if s.fetched is .Refused(error) { .Some(error.clone()) } else { .None } }
+}
+
+/// Whether a file the browser cannot read plays: ffmpeg and ffprobe are here, or a fetch brings them first.
+pub fn Ffmpeg.converts(f: Ffmpeg) -> bool needs { std.sys.Fs, std.os.Libc, host.Calls } { f.found().readiness() != daemon.ffmpeg.Readiness.Missing }
+
+/// The programs that are here now. Never fetches them.
+pub fn Ffmpeg.now(f: Ffmpeg) -> daemon.ffmpeg.Programs needs { std.sys.Fs, std.os.Libc, host.Calls } fails { core.Error } {
+    match f.found() { .Installed(programs) | .Fetched(programs) => programs, .Missing(fetch) => fail fetch.missing() }
+}
+
+/// Asks `run` to fetch ffmpeg when it is not here and no fetch is under way, and answers the fetch to follow. A fetch
+/// runs to its end even when no one follows it any more.
+pub fn Ffmpeg.fetch(f: Ffmpeg) -> Fetching needs { std.sys.Fs, std.os.Libc, host.Calls } fails { core.Error } {
+    match f.found() {
+        .Installed(_) | .Fetched(_) => return Fetching.Here,
+        .Missing(fetch) => if !(fetch is .Build(_)) { fail fetch.missing() },
+    }
+    let (now, started): (Result<Fetching, core.Error>, bool) = f.state.with { mut s =>
+        match s.fetched {
+            // A fetch ended since this request looked.
+            .Ready(_) => (.Ok(Fetching.Here), false),
+            .Running => (.Ok(Fetching.Running(s.number)), false),
+            .Refused(error) => (.Err(error.clone()), false),
+            _ => {
+                s.fetched = Fetched.Running
+                s.number += 1
+                s.done = 0
+                (.Ok(Fetching.Running(s.number)), true)
+            }
+        }
+    }
+    if started { f.bell.ring() }
+    now?
+}
+
+/// How far fetch `number` is. To follow it, take the count of `bell` before each look and wait for a later one.
+pub fn Ffmpeg.stage(f: Ffmpeg, number: u64) -> Stage {
+    let size = match f.fetch.pin() { .Some(pin) => pin.size, .None => 0 }
+    f.state.with { mut s => if s.ended >= number { s.how.clone() } else { Stage.Downloading { done: s.done, size } } }
+}
+
+/// Fetches ffmpeg each time `fetch` asks, until the task is cancelled.
+pub fn Ffmpeg.run(f: Ffmpeg)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls } {
+    loop {
+        let rung = f.bell.count()
+        f.fetch_asked()
+        if !f.bell.wait(rung, .None) { return }
+    }
+}
+
+/// The number of the fetch someone asked for and that has not ended, or 0.
+fn Ffmpeg.running(f: Ffmpeg) -> u64 { f.state.with { mut s => if s.fetched is .Running { s.number } else { 0 } } }
+
+/// Whether there is a fetch for `fetch_asked` to do.
+pub fn Ffmpeg.wanted(f: Ffmpeg) -> bool { f.fetch is .Build(_) && f.running() > 0 }
+
+/// Does the fetch that was asked for, if any. One task may do this at a time.
+pub fn Ffmpeg.fetch_asked(f: Ffmpeg)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls } {
+    let number = f.running()
+    if number > 0 && f.fetch is .Build(build) {
+        let fetched: Result<daemon.ffmpeg.Programs, Failure> = try {
+            fetch(build, f.root, f.proxies, |done| f.reached(done))?
+        }
+        let (now, stage) = match move fetched {
+            .Ok(programs) => (Fetched.Ready(programs), Stage.Ready),
+            .Err(.Again(error)) => (Fetched.Absent, Stage.Failed(error)),
+            .Err(.Refused(error)) | .Err(.Blocked(error)) => (Fetched.Refused(error.clone()), Stage.Failed(error)),
+        }
+        f.state.with { mut s =>
+            s.fetched = now.clone()
+            s.ended = number
+            s.how = stage.clone()
+        }
+        f.bell.ring()
+    }
+}
+
+fn Ffmpeg.reached(f: Ffmpeg, done: u64) {
+    f.state.with { mut s => s.done = done }
+    f.bell.ring()
+}
+
+const ARCHIVE: str = "archive"
+const MANIFEST: str = "manifest.json"
+/// What a fetch leaves in the fetched folder when Windows blocks the build it fetched.
+const BLOCKED: str = "blocked.json"
+/// Where a fetch puts its files until they are checked.
+const PARTIAL: str = ".partial"
+const SECOND: u64 = 1_000_000_000
+/// A fresh program can take a while to start the first time, while macOS scans it.
+const RUN_WITHIN: u64 = 30 * SECOND
+const REPORT_EVERY: u64 = 200_000_000
+/// Bytes a build may have once unpacked. The pinned ones have up to 540 MB.
+const MOST_UNPACKED: u64 = 1_073_741_824
+
+/// What a fetch left in its folder: the build it unpacked, and the SHA-256 of each program as it came out of the archive.
+@derive(Eq, Show, core.Wire)
+struct Manifest { build: str, ffmpeg: str, ffprobe: str }
+
+/// What the manifest in `folder` says when its programs are those of `build`, as they are now. Fails when a program is a
+/// link or is not executable.
+fn Manifest.of(folder: str, build: Build) -> Manifest needs { std.sys.Fs } fails { Unusable } {
+    Manifest { build: build.sha256.clone(), ffmpeg: hash_of(folder, "ffmpeg")?, ffprobe: hash_of(folder, "ffprobe")? }
+}
+
+/// Why a fetched build's files are of no use.
+struct Unusable { why: str }
+
+fn unusable(e: std.sys.IoError) -> Unusable { Unusable { why: daemon.files.why(e) } }
+
+fn hash_of(folder: str, program: str) -> str needs { std.sys.Fs } fails { Unusable } {
+    let path = daemon.files.join(folder, daemon.files.program(program))
+    let hash = std.crypto.Sha256.new()
+    try {
+        let stat = std.sys.Fs.lstat(path)?
+        if stat.kind != std.sys.FileKind.File || stat.mode & 0o100 == 0 && !(std.os.target() is .Windows) { fail Unusable { why: "$program is not a program" } }
+        let file = std.sys.Fs.open(path, .Read)?
+        let read: Result<(), std.sys.IoError> = try {
+            let part = std.bytes.Bytes.new()
+            while std.sys.Fs.read_some(file, mut part)? > 0 {
+                hash.update(part.view_of())
+                part.clear()
+            }
+        }
+        std.sys.Fs.close_quiet(move file)
+        read?
+    } catch { std.sys.IoError { kind, path } => fail unusable(std.sys.IoError { kind, path }), _ => ? }
+    std.enc.hex_str(hash.finish())
+}
+
+/// The programs `root`'s folder for `pin` holds, when only this user can change the folders and the programs are those its
+/// manifest records for `pin`.
+fn check(root: str, pin: Build) -> Option<daemon.ffmpeg.Programs> needs { std.sys.Fs, std.os.Libc, host.Calls } {
+    let folder = daemon.files.join(root, pin.version)
+    for dir in [daemon.files.parent(root) ?? root, root.clone(), folder.clone()] {
+        let kept: Option<()> = try private(dir)
+        kept?
+    }
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(daemon.files.join(folder, MANIFEST))
+    let recorded: Option<Manifest> = try core.json.decode_bytes<Manifest>(bytes?)
+    let there: Option<Manifest> = try Manifest.of(folder, pin)
+    if recorded? == there? { .Some(programs(folder)) } else { .None }
+}
+
+/// The build Windows would not run, and what the person read about it.
+@derive(Eq, Show, core.Wire)
+struct Blocked {
+    /// The archive's SHA-256, so a new pin is fetched again.
+    build: str
+    error: core.Error
+}
+
+/// Why Windows blocked `pin`, when a fetch of it in `root` said so.
+fn Blocked.read(root: str, pin: Build) -> Option<core.Error> needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(daemon.files.join(root, BLOCKED))
+    let blocked: Option<Blocked> = try core.json.decode_bytes<Blocked>(bytes?)
+    let Blocked { build, error } = blocked?
+    if build == pin.sha256 { .Some(error) } else { .None }
+}
+
+fn programs(folder: str) -> daemon.ffmpeg.Programs {
+    daemon.ffmpeg.Programs { ffmpeg: daemon.files.join(folder, daemon.files.program("ffmpeg")), ffprobe: daemon.files.join(folder, daemon.files.program("ffprobe")) }
+}
+
+
+/// A new file at `path` for this user alone, which runs when it is a `program`.
+fn new_file(path: str, program: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, if program { 0o700 } else { 0o600 })?
+}
+
+/// Writes `text` to a new file at `path`.
+fn write_new(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = new_file(path, false)?
+    let written: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(file, text)? }
+    std.sys.Fs.close_quiet(move file)
+    written?
+}
+
+@derive(Eq, Show)
+enum Failure {
+    /// Another try can work: the network, the disk, or a download that is not the build.
+    Again(core.Error),
+    /// The build does not run on this machine, so another download would not help.
+    Refused(core.Error),
+    /// Windows will not run the build, which stays so after the engine restarts.
+    Blocked(core.Error),
+}
+
+/// Downloads `build`, checks its hash, unpacks ffmpeg and ffprobe with a manifest of them, and checks that they run, into
+/// `root`'s folder for the build. Anything else in `root` is removed. A failure leaves nothing. `report` hears how many
+/// bytes have come.
+fn fetch(build: Build, root: str, proxies: fetch.Proxies, report: |u64| -> ()) -> daemon.ffmpeg.Programs
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls } fails { Failure } {
+    let started = std.sys.Clock.now()
+    let fetched: Result<daemon.ffmpeg.Programs, Failure> = try {
+        let partial = try { create_partial(root)? } catch { e => fail Failure.Again(e) }
+        let filled: Result<daemon.ffmpeg.Programs, Failure> = try { fill(build, root, partial, proxies, report)? }
+        // Once the programs are in place there is nothing here any more.
+        let _: Option<()> = try std.sys.Fs.remove_tree(partial)
+        let left: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(root)
+        if left is .Some(names) { if names.len() == 0 { let _: Option<()> = try std.sys.Fs.remove(root) } }
+        filled?
+    }
+    match fetched {
+        .Ok(_) => daemon.log.say("fetched ffmpeg ${build.version} in ${(std.sys.Clock.now() - started) / SECOND} s"),
+        .Err(.Again(error)) | .Err(.Refused(error)) | .Err(.Blocked(error)) => daemon.log.say("cannot fetch ffmpeg: ${error.message}"),
+    }
+    fetched?
+}
+
+/// Fetches `build` into the folder `partial` and moves that to its place in `root`.
+fn fill(build: Build, root: str, partial: str, proxies: fetch.Proxies, report: |u64| -> ()) -> daemon.ffmpeg.Programs
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls } fails { Failure } {
+    daemon.log.say("fetching ffmpeg ${build.version} from ${build.url}")
+    let archive = daemon.files.join(partial, ARCHIVE)
+    try { download(build, archive, proxies, report)? } catch { e => fail Failure.Again(e) }
+    try {
+        unpack(archive, build.packing, build.bin, partial)?
+        let manifest = core.json.encode(Manifest.of(partial, build)?)
+        try { write_new(daemon.files.join(partial, MANIFEST), manifest)? } catch { e => fail unusable(e) }
+    } catch { Unusable { why } =>
+        fail Failure.Again(core.Error.new(.StorageError, "cannot unpack ffmpeg into $root: $why").hinted("free some space or fix the folder's permissions, then try again"))
+    }
+    for program in ["ffmpeg", "ffprobe"] {
+        let ran: Result<(), Failure> = try { runs(daemon.files.join(partial, daemon.files.program(program)))? }
+        if ran is .Err(.Blocked(error)) {
+            let noted: Result<(), std.sys.IoError> = try { write_new(daemon.files.join(root, BLOCKED), core.json.encode(Blocked { build: build.sha256.clone(), error: error.clone() }))? }
+            if noted is .Err(e) { daemon.log.say("cannot note that Windows blocked ffmpeg: ${daemon.files.why(e)}") }
+        }
+        ran?
+    }
+    let folder = daemon.files.join(root, build.version)
+    try {
+        std.sys.Fs.remove(archive)?
+        std.sys.Fs.rename(partial, folder)?
+    } catch { e => fail Failure.Again(unwritable(folder, e)) }
+    programs(folder)
+}
+
+/// Downloads `build`'s archive to a new file at `to`, and checks its size and hash.
+fn download(build: Build, to: str, proxies: fetch.Proxies, report: |u64| -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } fails { core.Error } {
+    let client = daemon.update.release.downloader(proxies)?
+    let file = try { new_file(to, false)? } catch { e => { client.close(); fail unwritable(to, e) } }
+    let hash = std.crypto.Sha256.new()
+    let done: u64 = 0
+    let reported = std.sys.Clock.now()
+    let stopped: Option<core.Error> = .None
+    let limits = fetch.Limits { connect: 10 * SECOND, quiet: 30 * SECOND, cap: std.u64.MAX }
+    let ended: Result<fetch.Reply, fetch.Error> = try {
+        client.stream(fetch.Request { url: build.url.clone() }, limits, |reply, bytes| {
+            if !reply.is_success() {
+                stopped = .Some(core.Error.new(.FetchFailed, "cannot fetch ffmpeg: the server answered ${daemon.status_text(reply.status)}").hinted("try again later, or ${daemon.ffmpeg.install()}"))
+                return false
+            }
+            if bytes.len == 0 { return true }
+            done += bytes.len
+            if done > build.size { stopped = .Some(tampered()); return false }
+            hash.update(bytes)
+            let wrote: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(file, bytes)? }
+            if wrote is .Err(e) { stopped = .Some(unwritable(to, e)); return false }
+            let now = std.sys.Clock.now()
+            if now - reported >= REPORT_EVERY || done == build.size {
+                report(done)
+                reported = now
+            }
+            true
+        })?
+    }
+    client.close()
+    std.sys.Fs.close_quiet(move file)
+    if stopped is .Some(error) { fail error.clone() }
+    if ended is .Err(e) {
+        fail core.Error.new(.FetchFailed, "cannot fetch ffmpeg: ${daemon.update.release.cause(e)}").hinted("check the network connection and try again, or ${daemon.ffmpeg.install()}")
+    }
+    if done != build.size || std.enc.hex_str(hash.finish()) != build.sha256 { fail tampered() }
+}
+
+fn tampered() -> core.Error {
+    core.Error.new(.VerificationFailed, "the ffmpeg download is not the build torrential pins, so it was deleted").hinted("try again later, or ${daemon.ffmpeg.install()}")
+}
+
+fn unwritable(path: str, e: std.sys.IoError) -> core.Error {
+    core.Error.new(.StorageError, "cannot write ffmpeg to $path: ${daemon.files.why(e)}").hinted("free some space or fix the folder's permissions, then try again")
+}
+
+/// Writes the ffmpeg and ffprobe in the archive's `bin` folder into `into`, and nothing else from it.
+fn unpack(archive: str, packing: Packing, bin: str, into: str) needs { std.sys.Fs, host.Calls } fails { Unusable } {
+    // Every system's archives have / between the parts of a path.
+    let wanted = [if bin == "" { daemon.files.program(program) } else { "$bin/${daemon.files.program(program)}" } for program in ["ffmpeg", "ffprobe"]]
+    let stopped: Option<Unusable> = .None
+    let read: Result<(), Unusable> = try {
+        match packing {
+            .TarXz => {
+                let packed = try { std.sys.Fs.open(archive, .Read)? } catch { e => fail unusable(e) }
+                let read: Result<(), daemon.archive.Broken> = try {
+                    daemon.archive.tar_xz(packed, wanted, MOST_UNPACKED, |path, _, bytes| { stopped = write_part(into, path, bytes); stopped.is_none() })?
+                }
+                std.sys.Fs.close_quiet(move packed)
+                if read is .Err(e) { fail Unusable { why: e.why.clone() } }
+            }
+            .Zip => {
+                let packed = try { std.sys.Fs.read(archive)? } catch { e => fail unusable(e) }
+                try {
+                    daemon.archive.zipped(packed, wanted, MOST_UNPACKED, |path, _, bytes| { stopped = write_part(into, path, bytes); stopped.is_none() })?
+                } catch { daemon.archive.Broken { why } => fail Unusable { why } }
+            }
+        }
+    }
+    if stopped is .Some(e) { fail Unusable { why: e.why.clone() } }
+    read?
+    for program in ["ffmpeg", "ffprobe"] {
+        let path = daemon.files.join(into, daemon.files.program(program))
+        if !daemon.files.is_file(path) { fail Unusable { why: "the archive has no $program" } }
+        try { host.unquarantine(path)? } catch { e => fail unusable(e) }
+    }
+}
+
+/// Writes the next `bytes` of the program at `path` in the archive to its file in `into`, which it makes when there are
+/// none. Answers why it cannot.
+fn write_part(into: str, path: str, bytes: [u8]) -> Option<Unusable> needs { std.sys.Fs } {
+    if std.tasks.scope_cancelled() { return .Some(Unusable { why: "the engine stopped" }) }
+    let to = daemon.files.join(into, daemon.files.name(path) ?? "")
+    let wrote: Result<(), std.sys.IoError> = try {
+        let file = if bytes.len == 0 { new_file(to, true)? } else { std.sys.Fs.open(to, .Append)? }
+        let wrote: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(file, bytes)? }
+        std.sys.Fs.close_quiet(move file)
+        wrote?
+    }
+    match wrote { .Ok(_) => .None, .Err(e) => .Some(unusable(e)) }
+}
+
+/// Checks that a fetched program starts here, so a build macOS or Windows refuses, or one this Linux cannot load, fails
+/// now and not in the player.
+fn runs(program: str) needs { std.sys.Process } fails { Failure } {
+    let name = daemon.files.name(program) ?? ""
+    let ran: Result<daemon.process.Ran, std.sys.IoError> = try { daemon.process.run(program, ["-version"], .Some(RUN_WITHIN))? }
+    let why = match ran {
+        .Ok(ran) => if ran.succeeded() { return } else { daemon.ffmpeg.complaint(std.text.from_utf8_lossy(ran.err)) },
+        .Err(e) => if e.kind is .TimedOut {
+            "it did not answer within ${RUN_WITHIN / SECOND} s"
+        } else if daemon.ffmpeg.blocked(e) {
+            fail Failure.Blocked(daemon.ffmpeg.blocked_error(.FetchFailed, "the $name torrential fetched"))
+        } else {
+            daemon.files.why(e)
+        },
+    }
+    fail Failure.Refused(core.Error.new(.FetchFailed, "the $name torrential fetched does not run on this machine: $why").hinted("${daemon.ffmpeg.install()}, then try again"))
+}
+
+/// Empties `root` of what earlier fetches left, other versions included, and makes the folder in it that a fetch fills
+/// before its files are checked.
+fn create_partial(root: str) -> str needs { std.sys.Fs, std.os.Libc, host.Calls } fails { core.Error } {
+    private(daemon.files.parent(root) ?? root)?
+    try { std.sys.Fs.create_dir_mode(root, 0o700)? } catch { e => if !(e.kind is .Exists) { fail unwritable(root, e) } }
+    private(root)?
+    let partial = daemon.files.join(root, PARTIAL)
+    try {
+        for entry in std.sys.Fs.list(root)? {
+            let path = daemon.files.join(root, entry.name)
+            if entry.kind == std.sys.FileKind.Dir { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? }
+        }
+        std.sys.Fs.create_dir_mode(partial, 0o700)?
+    } catch { e => fail unwritable(root, e) }
+    partial
+}
+
+/// Refuses a folder that another user could change between the engine checking a program in it and running it.
+fn private(folder: str) needs { std.os.Libc, host.Calls } fails { core.Error } {
+    let stat = try { std.os.lstat(folder)? } catch { std.os.Errno { code } => fail unwritable(folder, std.sys.io_of(code, folder)) }
+    let mode = std.sys.stat_mode(stat)
+    let (why, hint) = if mode & 0o170000 == 0o120000 {
+        ("it is a symbolic link", "make it a real folder, not a link, then try again")
+    } else if mode & 0o170000 != 0o040000 {
+        ("it is not a folder", "move it away, then try again")
+    } else if std.os.target() is .Windows {
+        // Windows keeps a folder under the person's profile to them by its permissions.
+        return
+    } else if std.sys.stat_uid(stat) != host.uid() {
+        ("it belongs to another user", "make it yours with chown, then try again")
+    } else if mode & 0o022 != 0 {
+        ("other users can write to it", "run chmod go-w $folder, then try again")
+    } else {
+        return
+    }
+    fail core.Error.new(.StorageError, "torrential will not keep ffmpeg in $folder: $why").hinted(hint)
+}

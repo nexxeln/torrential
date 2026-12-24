@@ -1,0 +1,124 @@
+/// The disk a download lands on: its free space, the part of it torrential leaves free, and what is already
+/// there.
+namespace daemon
+
+const GIB: u64 = 1_073_741_824
+
+@derive(Copy, Eq, Show)
+pub struct Space { pub device: u64, pub total: u64, pub free: u64 }
+
+pub shareable service Disk {
+    fn space(path: str) -> Space fails { std.sys.IoError };
+    /// The identities of the folder `path` names, or of the nearest one above it that exists, and of every
+    /// folder above that.
+    fn lineage(path: str) -> Vec<host.Identity> fails { std.sys.IoError };
+    /// Which file or folder `path` names, following a link.
+    fn identity(path: str) -> host.Identity fails { std.sys.IoError };
+    /// What is at `path`, without following a link, or None when nothing is there.
+    fn entry(path: str) -> Option<host.Entry> fails { std.sys.IoError };
+    fn is_link(path: str) -> bool;
+    /// Opens the folder at `path`, following any link on the way.
+    fn open_folder(path: str) -> host.Folder fails { std.sys.IoError };
+    /// Moves `name` in `from` to `to` in `into` in one step that never replaces what is there: it fails with `Exists`
+    /// when `to` is taken, and with `Invalid` when the disk has no such step.
+    fn move_new(from: host.Folder, name: str, into: host.Folder, to: str) fails { std.sys.IoError };
+    /// Runs between the check that the file at `path` is the one to move to the Trash and the move, so a test can
+    /// change the file in between.
+    fn trashing(path: str);
+    /// How `path` is named on this disk, where a name can differ from the one the torrent lists.
+    fn on_disk(path: str) -> str;
+    /// How 0.8.1 named `path` on this disk.
+    fn on_disk_before(path: str) -> str;
+}
+
+/// What torrential leaves free on a disk of `total` bytes.
+pub fn reserve(total: u64) -> u64 { std.num.max<u64>(2 * GIB, std.num.min<u64>(total / 50, 10 * GIB)) }
+
+/// Whether names are plain on disk. On Linux, unless `LANG` ends in `.UTF-8`, each character outside ASCII is a
+/// `.`, as libtorrent wrote it in every version before this one: `Français.mkv` is `Fran.ais.mkv`, and the
+/// files of a download from then are found.
+pub fn plain_names(env: Env) -> bool { std.os.target() is .Linux && !(env.get("LANG") ?? "").ends_with(".UTF-8") }
+
+/// `path` with a `.` for each character outside ASCII. A name of nothing but one or two of them takes `_` for
+/// each, as btorrent writes it: libtorrent made `.` or `..` of those, which left the download's folder.
+fn plain(path: str) -> str {
+    let out = std.text.with_capacity(path.len())
+    let first = true
+    for part in core.text.split(path, "/") {
+        if !first { std.text.push(mut out, "/") }
+        first = false
+        let name = dotted(part)
+        std.text.push(mut out, if name == part || name != "." && name != ".." { name } else if name == "." { "_" } else { "__" })
+    }
+    out
+}
+
+fn dotted(name: str) -> str {
+    let out = ""
+    for c in name.chars() { std.text.push_scalar(mut out, if c < 0x80 { c } else { '.' }) }
+    out
+}
+
+/// `path` as libtorrent opened it for 0.8.1, with a `.` for each character outside ASCII: `日本/film.mkv` is `../film.mkv`, and
+/// `日/film.mkv` is `film.mkv`.
+fn plain_before(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in core.text.split(path, "/") {
+        let name = dotted(part)
+        if name != "." || name == part { parts.push(name) }
+    }
+    let out = core.text.join(parts, "/")
+    if out == "" && path.starts_with("/") { "/" } else { out }
+}
+
+/// The disks of this machine. `trash_pause` is how many nanoseconds to wait before a file moves to the Trash, for a
+/// person testing the engine to change the file by hand. A `roomy` disk has room for anything, for a test engine.
+pub layer Disk.Real(plain_names: bool, trash_pause: u64, roomy: bool): Disk needs { host.Disk, std.os.Libc, std.sys.Clock } {
+    fn space(path: str) -> Space fails { std.sys.IoError } { if roomy { Space { device: 0, total: 1 << 50, free: 1 << 49 } } else { real_space(path)? } }
+    fn lineage(path: str) -> Vec<host.Identity> fails { std.sys.IoError } { host.lineage(path)? }
+    fn identity(path: str) -> host.Identity fails { std.sys.IoError } { host.identity(path)? }
+    fn entry(path: str) -> Option<host.Entry> fails { std.sys.IoError } { host.entry(path)? }
+    fn is_link(path: str) -> bool { host.links(path) }
+    fn open_folder(path: str) -> host.Folder fails { std.sys.IoError } { host.Folder.open(path)? }
+    fn move_new(from: host.Folder, name: str, into: host.Folder, to: str) fails { std.sys.IoError } { move_in_one_step(from, name, into, to)? }
+    fn trashing(path: str) { if trash_pause > 0 { std.sys.Clock.sleep(std.time.Duration { ns: trash_pause.to_i64() }) } }
+    fn on_disk(path: str) -> str { if plain_names { plain(path) } else { path.clone() } }
+    fn on_disk_before(path: str) -> str { if plain_names { plain_before(path) } else { path.clone() } }
+}
+
+/// Linux says a disk has no such step with an invalid argument, and other systems in other words.
+fn move_in_one_step(from: host.Folder, name: str, into: host.Folder, to: str) needs { std.os.Libc, host.FolderCalls } fails { std.sys.IoError } {
+    try { from.rename_new(name, into, to)? } catch {
+        std.sys.IoError { kind: .Other { code }, path } => {
+            let none = if std.os.linux() { code == 38 || code == 95 } else { code == 45 || code == 78 || code == 102 }
+            fail if none { std.sys.io(.Invalid, path) } else { std.sys.io_of(code, path) }
+        },
+        _ => ?,
+    }
+}
+
+fn real_space(path: str) -> Space needs { host.FolderCalls, host.Calls, std.os.Libc } fails { std.sys.IoError } {
+    let at = path.clone()
+    loop {
+        let found: Option<host.Identity> = try host.identity(at)
+        if found is .Some(id) {
+            let room = host.room(at)?
+            return Space { device: id.device, total: room.total, free: room.free }
+        }
+        at = match daemon.files.parent(at) { .Some(up) => if up == "" { "." } else { up }, .None => if std.os.target() is .Windows { fail std.sys.io(.NotFound, path) } else { "/" } }
+    }
+}
+
+pub fn exists(path: str) -> bool needs { Disk } { try { Disk.entry(path)?.is_some() } catch { _ => false } }
+
+/// Whether anything is at `path`, or why the disk cannot say.
+pub fn found(path: str) -> bool needs { Disk } fails { std.sys.IoError } { Disk.entry(path)?.is_some() }
+
+/// Space already allocated to a regular file, which is less than its length while it is sparse.
+pub fn allocated_file_bytes(path: str) -> Option<u64> needs { Disk } {
+    let e: Option<host.Entry> = try { Disk.entry(path)? } catch { _ => .None }
+    match e {
+        .Some(e) => if e.kind == host.Kind.File { .Some(std.num.min<u64>(e.bytes, e.len)) } else { .None },
+        .None => .None,
+    }
+}

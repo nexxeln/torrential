@@ -1,0 +1,54 @@
+namespace daemon
+
+test "an answer reaches the one who asks, and none does once it is dropped" {
+    provide { std.tasks.PoolTasks } {
+        let first: Awaited<u64> = Awaited.new()
+        assert Reply.to(first).send(.Ok(7))
+        assert heard(move first) == .Some(.Ok(7))
+        let second: Awaited<u64> = Awaited.new()
+        Reply.to(second).drop()
+        assert heard(move second) == .None
+    }
+}
+
+test "one who is cancelled stops waiting, and the one who answers learns that" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let answers: Awaited<u64> = Awaited.new()
+        let reply = Reply.to(answers)
+        let got = given_up(move answers)
+        assert got.is_none()
+        assert !reply.send(.Ok(1))
+    }
+}
+
+/// What `answers` gives a task that is cancelled as it waits.
+fn given_up(move answers: Awaited<u64>) -> Option<Result<u64, core.Error>> needs { std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        let stopper = fork {
+            std.tasks.sleep(std.time.millis(20)) ?? ()
+            token.cancel()
+        }
+        let got = heard(move answers)
+        std.tasks.Task.join_ok(move stopper)
+        got
+    }
+}
+
+test "a feed gives its items in order, and ends once it is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f: Feed<str> = Feed.new()
+        defer f.close()
+        f.push("one")
+        scope {
+            let teller = fork {
+                std.tasks.sleep(std.time.millis(20)) ?? ()
+                f.push("two")
+                f.over()
+            }
+            let got = [f.next(), f.next(), f.next()]
+            std.tasks.Task.join_ok(move teller)
+            assert got == [.Some("one"), .Some("two"), .None]
+        }
+    }
+}

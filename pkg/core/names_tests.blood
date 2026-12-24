@@ -1,0 +1,190 @@
+namespace core
+
+test "quality reads tags from recorded names" {
+    let cases: Vec<(str, str)> = [
+        ("Celtics City S01E08 Chapter VIII Ubuntu 2160p MAX WEB-DL DDP5 1 H 265-RAWR", "2160p hevc"),
+        ("Celtics City S01E08 Chapter VIII Ubuntu 1080p AMZN WEB-DL DDP5 1 H 264-Kits", "1080p h264"),
+        ("Celtics City S01E08 Chapter VIII Ubuntu 720p AMZN WEB-DL DDP5 1 H 264-RAWR", "720p h264"),
+        ("Aerial Africa Series 1 2of6 Spirit of Ubuntu 1080p x264 AAC HDTV", "1080p h264"),
+        ("5 Centimeters Per Second [BD][Web2.0][blogs][linux][bsd][eng][x264aac]", ""),
+        ("Ubuntu 11.04 Desktop dvd amd64 (x64) .iso", ""),
+        ("ubuntu-24.04.1-desktop-amd64.iso", ""),
+        ("Big Buck Bunny (2008) 4K 60FPS Blender Animated Short - x265", "2160p hevc"),
+        ("Big Buck Bunny (AV1 Ripped by Martin Eesmaa + 7z archives compressed)", "av1"),
+        ("Test Video Contents for Encoders - Big Buck Bunny H265/HEVC (Lossless)", "hevc"),
+        ("big buck bunny 720p h264", "720p h264"),
+        ("big_buck_bunny_1080p_CLHD", "1080p"),
+        ("Night of the Living Dead (1968) 4K UHD Blu-ray Remux", "2160p"),
+        ("Night of the Living Dead (1968) [colorised, 4k, 60FPS]", "2160p"),
+        ("Night Of The Living Dead ( 1968) English FULL HD", "1080p"),
+        ("Night of the Living Dead |1968| WebRip US (HD 1080p)", "1080p"),
+        ("Night Of The Living Dead 720p 1968", "720p"),
+        ("Night Of The Living Dead (1968) [HD]", ""),
+        ("NIGHT OF THE LIVING DEAD (1968) HDTV UK", ""),
+        ("Night of the Living Dead (1968)", ""),
+        ("Movie 2024 2160p WEB-DL DV HDR10+ HEVC-GRP", "2160p hevc hdr"),
+        ("Movie 2024 2160p BluRay Dolby Vision x265", "2160p hevc hdr"),
+        ("Movie.2024.HDR.2160p.WEB.h265", "2160p hevc hdr"),
+        ("[Group] Show - 01 [1920x1080 AVC]", "1080p h264"),
+        ("[Group] Show - 01 (3840x1600 HEVC)", "2160p hevc"),
+        ("Show S01E02 1x02 576p DVDRip XviD", "sd"),
+        ("Family Holiday 1998 DV tape transfer", ""),
+        ("Movie 2024 1080p HDRip x264", "1080p h264"),
+    ]
+    for c in cases { assert Quality.parse(c.0).text() == c.1 }
+}
+
+test "each extension has one row and a path finds it by its last dot" {
+    assert extension("Films/Night.of.the.Living.Dead.1968.MKV") == "mkv"
+    assert extension("Films.2010/README") == ""
+    let rows = [
+        "mkv", "mp4", "m4v", "mov", "webm", "avi", "divx", "ts", "m2ts", "mts", "wmv", "mpg", "mpeg", "ogv", "flv", "srt", "ass", "ssa", "vtt", "sub",
+        "mp3", "flac", "aac", "ogg", "opus", "wav", "m4a", "wma",
+    ]
+    for row in rows { assert FileType.of_extension(row).is_some() }
+    let kind: Vec<(str, Option<FileKind>)> = [("a/film.ogv", .Some(.Video)), ("a/film.Srt", .Some(.Subtitle)), ("a/film.divx", .None), ("a/film.nfo", .None)]
+    for k in kind {
+        let read: Option<FileKind> = match FileType.of(k.0) { .Some(t) => t.kind, .None => .None }
+        assert read == k.1
+    }
+}
+
+test "a file is known by its extension and a TV by its MIME types" {
+    assert Container.of_path("Sintel.2010.1080p.MKV") == Option.Some(Container.Mkv)
+    assert Container.of_path("film.m4v") == Option.Some(Container.Mp4)
+    assert Container.of_path("film.ogv").is_none()
+    assert Container.of_path("README").is_none()
+    assert Container.of_mime(" Video/X-MKV ") == Option.Some(Container.Mkv)
+    assert Container.of_mime("video/vnd.dlna.mpeg-tts") == Option.Some(Container.Ts)
+    assert Container.of_mime("audio/mpeg").is_none()
+}
+
+fn says(name: str, query: str) -> str {
+    let s = Spoken.named_in(name, core.text.split(query, " "))
+    let codes = [l.code() for l in s.languages]
+    "${core.text.join(codes, " ")}${if s.several { "+" } else { "" }}"
+}
+
+test "names say the languages of their audio" {
+    let cases: Vec<(str, str)> = [
+        ("[ MS] Movie ( 2024) Malayalam HDRip 1080p HEVC", "ml"),
+        ("[ MS] Movie ( 2024) Tamil HDRip 1080p HEVC", "ta"),
+        ("Movie (2022) [TELUGU VERSION] 1080p 10bit DDP Atmos 5.1 HEVC", "te"),
+        ("Movie. 1080p Hin", "hi"),
+        ("Movie 2003 REMASTERED 1080p Korean BluRay HEVC x265 5.1 BONE", "ko"),
+        ("Movie 2003 720p BRRip x264 [Kor - Eng] AAC MultiSub-AGiX", "en ko+"),
+        ("Movie (2021) 1080p.AVC (Tam.MAL.HIN.TEL.ENG) 5.1", "en hi ml ta te+"),
+        ("[ DSM] Movie ( 2021) Multi Auds[ Tel + Tam + Mal + Hin + Kan] HDRip 1080 P", "hi ml ta te kn+"),
+        ("Movie (2022) 720p WEBRip Multi [Hin(Cam Audio) Kan+Tel+Tam+Mal] ESub", "hi ml ta te kn+"),
+        ("Movie. 2024.1080p. WEB DL. Hindi. 5.1 Malayalam. 5.1. HEVC.x 265", "hi ml+"),
+        ("Movie (2024) MULTI 1080p WEBRip 5.1", "+"),
+        ("Movie 2003 1080p WEB-DL DUAL DDP5 1", "+"),
+        ("Movie [Dual-Audio][BD]", "+"),
+        ("Movie (2021) 1080p WEB-HDRip Dual Audio [Hindi ORG DD 5.", "hi+"),
+        ("Movie 2024 1080p MultiSub", ""),
+        ("Movie 2024 1080p Multi-Subs", ""),
+        ("Movie (2024) 1080p WEBRip 5.1 x264 -YTS", ""),
+        ("Movie 2 (2021) 1080p Malayalam [Hindi + Urdu + English Subtit", "ml"),
+        ("Movie 2 (2021) 720p Malayalam [Hindi + Urdu + English Subtitl", "ml"),
+        ("[K] Movie [BD 1080p x264 AAC Sub(Chi,Jap,Eng,Fre,Ger,Kor)].mkv", ""),
+        ("Movie 2024 1080p Tamil ESub", "ta"),
+        ("Movie 2024 Hindi 1080p English Subs", "hi"),
+    ]
+    for c in cases { assert says(c.0, "movie") == c.1 }
+    assert says("Mal Tam Tel 2024 1080p", "something else") == ""
+    assert says("Something Else 2024 Mal 1080p", "something else") == "ml"
+}
+
+test "names mark languages, and the words of the query do not" {
+    let night = "night of the living dead 1968"
+    let cases: Vec<(str, str, str)> = [
+        ("Night Of The Living Dead ( 1968) Doblada Al Español FULL HD", night.clone(), "es"),
+        ("Night Of The Living Dead ( 1968) English FULL HD", night.clone(), "en"),
+        ("Night Of The Living Dead (with spanish subtitles)", night.clone(), ""),
+        ("Movie 2024 1080p English Subs", "movie", ""),
+        ("Night of the Living Dead (1968) [colorised, 4k, 60FPS]", night.clone(), ""),
+        ("Big Buck Bunny (2008) German Blu-ray Disc", "big buck bunny", "de"),
+        ("Ubuntu Facile - Aprile 2015, [Pdf - Ita] [TNTVillage]", "ubuntu", "it"),
+        ("Movie 2024 VOSTFR 1080p", "movie", "fr"),
+        ("Movie 2024 iTALiAN 1080p", "movie", "it"),
+        ("Movie 2024 Dual Latino 1080p", "movie", "es"),
+        ("Movie.2024.1080p.WEB-DL.Rus.Eng", "movie", "en ru"),
+        ("The French Connection 1971 1080p", "the french connection", ""),
+        ("Movie 2024 Doblada 1080p", "movie", "es"),
+        ("Sintel.2010.720p.SWESUB.x264-SMS", "sintel 2010", "sv"),
+        ("Sintel, O Filme 2010 HD Dublado PT BR", "sintel 2010", "pt"),
+        ("Night of the Living Dead (1968) 1080p Ita Eng MIRCrew", night.clone(), "en it"),
+    ]
+    for c in cases {
+        let codes = [l.code() for l in Language.named_in(c.0, core.text.split(c.1, " "))]
+        assert core.text.join(codes, " ") == c.2
+    }
+}
+
+fn language(code: str) -> Vec<Language> {
+    let out: Vec<Language> = []
+    if Language.from_locale(code) is .Some(l) { out.push(l.clone()) }
+    out
+}
+
+fn heard(name: str, wanted: str, original: str) -> Heard { Spoken.named_in(name, ["movie"]).heard(language(wanted), language(original)) }
+
+test "a release stands to the wanted language by what its name marks" {
+    let cases: Vec<(str, str, Heard)> = [
+        ("Movie 2024 Malayalam 1080p", "ml", .Alone),
+        ("Movie 2024 Hindi Malayalam 1080p", "ml", .Among),
+        ("Movie 2024 1080p", "ml", .Unsaid),
+        ("Movie 2024 Dual Audio [Hindi ORG", "ml", .Unsaid),
+        ("Movie 2024 Tamil 1080p", "ml", .Elsewhere),
+        ("Movie 2024 Tamil Telugu 1080p", "ml", .Elsewhere),
+        ("Movie 2024 1080p", "en", .Alone),
+        ("Movie 2024 English 1080p", "en", .Alone),
+        ("Movie 2024 Hindi 1080p", "en", .Elsewhere),
+    ]
+    for c in cases { assert heard(c.0, c.1, c.1) == c.2 }
+    // An unmarked Malayalam film is not in English.
+    assert heard("Movie 2024 1080p", "en", "ml") == Heard.Unsaid
+}
+
+test "a language goes by its code, its name or a locale" {
+    let named: Vec<(str, str)> = [("ml", "ml"), ("Malayalam", "ml"), (" HINDI ", "hi"), ("klingon", "")]
+    for n in named { assert (match Language.of(n.0) { .Some(l) => l.code(), .None => "" }) == n.1 }
+    let tags: Vec<(str, str)> = [
+        ("en-US", "en"), ("cmn", "zh"), ("bgc", "bgc"), ("zxx", ""), ("mul", ""), ("und", ""), ("C", ""), ("C.UTF-8", ""), ("POSIX", ""),
+        ("fr_FR.UTF-8", "fr"), ("zh-Hans-CN", "zh"),
+    ]
+    for t in tags { assert (match Language.from_locale(t.0) { .Some(l) => l.code(), .None => "" }) == t.1 }
+    assert Language.of("French").get()?.track_codes() == ["fr", "fra", "fre"]
+    let names: Vec<(str, str)> = [("en-IN", "English"), ("fr_FR.UTF-8", "French"), ("zh-Hans-CN", "Chinese"), ("sw-KE", "sw")]
+    for n in names { assert Language.from_locale(n.0).get()?.name() == n.1 }
+    for code in CODES { assert Language.of(code).get()?.track_codes().len() > 1 }
+    let ml = core.json.decode<Language>("\"ml\"")?
+    assert ml.name() == "Malayalam"
+    assert core.json.encode(ml) == "\"ml\""
+}
+
+test "names say their architectures" {
+    let cases: Vec<(str, str)> = [
+        ("debian-13.7.0-arm64-netinst.iso", "arm64"),
+        ("debian-13.7.0-amd64-netinst.iso", "x86_64"),
+        ("archlinux-2026.10.01-x86_64.iso", "x86_64"),
+        ("Ubuntu 11.04 Desktop dvd amd64 (x64) .iso", "x86_64"),
+        ("Ubuntu 11.04 Desktop dvd -i386 (x86) .iso", "x86"),
+        ("Jorgensen E. x86-64 Assembly Language Programming...Ubuntu 2020", "x86_64"),
+        ("[4LS]ks_a1_[linux-x86][FFD2F7FD].tar.bz2", "x86"),
+        ("ubuntu-9.04-desktop-i686 aarch64 armhf", "x86 arm64 arm"),
+        ("Night of the Living Dead 1968 1080p x264", ""),
+    ]
+    for c in cases {
+        let archs = [a.word() for a in Arch.named_in(c.0)]
+        assert core.text.join(archs, " ") == c.1
+    }
+}
+
+test "a player that may not handle HEVC or HDR plays only what it can" {
+    let names = ["Film 1080p x264", "Film 2160p x265", "Film 2160p HDR x265", "Film 1080p AV1", "Film"]
+    let cases: Vec<(Playback, Vec<bool>)> = [
+        (.HevcHdr, [true, true, true, true, true]), (.Hevc, [true, true, false, true, true]), (.H264, [true, false, false, false, true]),
+    ]
+    for c in cases { assert [c.0.plays(Quality.parse(n)) for n in names] == c.1 }
+}

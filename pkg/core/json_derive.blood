@@ -1,0 +1,337 @@
+/// `@derive(core.Wire)`: for a type, the list of its members `Reader.member` walks by, and where each goes.
+namespace core.json
+
+struct Member {
+    /// The way to it from the value: its own name, after the names of the members it is written among.
+    path: Vec<str>
+    ty: std.meta.Ty
+    name: str
+    alias: str
+    /// The word for its type in the list.
+    kind: str
+    omit_empty: bool
+    raw: bool
+    initial: Initial
+}
+
+enum Initial { Blank, Default, Own }
+
+struct Plan { members: Vec<Member>, whole: bool }
+
+fn refused(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+fn in_case(name: str, case: str) -> str fails { std.meta.Refused } {
+    match case {
+        "" => name.clone(),
+        "lowercase" => std.text.ascii_lower_str(name),
+        "snake_case" => snake(name),
+        _ => fail refused(name, "core.Wire knows only snake_case and lowercase"),
+    }
+}
+
+/// `TorrentUrl` as `torrent_url`.
+fn snake(name: str) -> str {
+    let out = ""
+    let n = name.len()
+    for i in 0..n {
+        let c = name.byte(i)
+        let upper = std.text.is_ascii_upper(c)
+        if upper && i > 0 {
+            let before = name.byte(i - 1)
+            let ends = i + 1 < n && std.text.is_ascii_lower(name.byte(i + 1))
+            if std.text.is_ascii_lower(before) || std.text.is_ascii_digit(before) || std.text.is_ascii_upper(before) && ends { std.text.push_byte(mut out, '_') }
+        }
+        std.text.push_byte(mut out, std.text.ascii_lower(c))
+    }
+    out
+}
+
+fn push_word(mut t: str, word: str) fails { std.meta.Refused } {
+    if word.len() > 127 { fail refused(word, "a name of over 127 bytes") }
+    std.text.push_byte(mut t, word.len().to_u8())
+    t.push(word)
+}
+
+fn head(whole: bool, count: u64, name: str) -> str fails { std.meta.Refused } {
+    if count > 64 { fail refused(name, "over 64 members") }
+    let t = ""
+    std.text.push_byte(mut t, if whole { 1 } else { 0 })
+    std.text.push_byte(mut t, count.to_u8())
+    push_word(mut t, name)?
+    t
+}
+
+fn Plan.list(p: Plan, name: str) -> str fails { std.meta.Refused } {
+    let t = head(p.whole, p.members.len(), name)?
+    for m in p.members {
+        push_word(mut t, m.name)?
+        push_word(mut t, m.kind)?
+        if m.alias != "" {
+            push_word(mut t, m.alias)?
+            push_word(mut t, "@")?
+        }
+    }
+    t
+}
+
+fn words(name: str, names: Vec<str>) -> str fails { std.meta.Refused } {
+    let t = head(false, names.len(), name)?
+    let at = t.len() + 2 * names.len()
+    for n in names {
+        if at >= 16384 { fail refused(name, "too many words") }
+        std.text.push_byte(mut t, (at / 128).to_u8())
+        std.text.push_byte(mut t, (at % 128).to_u8())
+        at += 1 + n.len()
+    }
+    for n in names { push_word(mut t, n)? }
+    t
+}
+
+fn type_name(s: std.meta.Schema, b: std.meta.Builder, ty: std.meta.Ty) -> str {
+    match b.types[ty.id] {
+        .Scalar { kind } => scalar_name(kind),
+        .Bool => "bool",
+        .Str => "str",
+        .Named { def, .. } => std.meta.def_info(s, def).name,
+        _ => "value",
+    }
+}
+
+fn scalar_name(k: std.meta.Scalar) -> str {
+    match k {
+        .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64", .I8 => "i8", .I16 => "i16", .I32 => "i32", .I64 => "i64",
+        .F32 => "f32", .F64 => "f64", .F16 => "f16", .Bool => "bool",
+    }
+}
+
+fn instance(s: std.meta.Schema, b: std.meta.Builder, ty: std.meta.Ty) -> str {
+    match b.types[ty.id] {
+        .Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            if info.generic_path != "" { info.generic_path.clone() } else { info.path.clone() }
+        }
+        .Str => "str",
+        _ => "",
+    }
+}
+
+fn plan(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, case: str) -> Plan fails { std.meta.Refused } {
+    let p = Plan { members: [], whole: false }
+    plan_into(mut p, mut b, s, fields, case, [])?
+    p
+}
+
+fn plan_into(mut p: Plan, mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, case: str, path: Vec<str>) fails { std.meta.Refused } {
+    for f in fields {
+        let here = path.clone()
+        here.push(f.name.clone())
+        if f.refined.is_some() { fail refused(f.name, "core.Wire reads no refined member") }
+        if std.meta.attr_bool(f.attrs, "flatten")? {
+            p.whole = true
+            let .Named { def, args } = b.types[f.ty.id].clone() else { fail refused(f.name, "flatten needs a struct") }
+            let .Struct { fields: inner, .. } = std.meta.instantiated_shape(mut b, s, def, args) else { fail refused(f.name, "flatten needs a struct") }
+            plan_into(mut p, mut b, s, inner, std.meta.attr_str(std.meta.def_attrs(s, def), "rename_all", "")?, here)?
+            continue
+        }
+        let omit_empty = std.meta.attr_bool(f.attrs, "omit_empty")?
+        let initial: Initial = if std.meta.attr_bool(f.attrs, "default")? { .Default } else if f.default is .Required { .Blank } else { .Own }
+        let optional = omit_empty || instance(s, b, f.ty) == "std.Option" || !(initial is .Blank)
+        let worked_out = f.default is .Computed
+        if worked_out { p.whole = true }
+        p.members.push(Member {
+            path: here, ty: f.ty, omit_empty, initial,
+            name: std.meta.attr_str(f.attrs, "rename", in_case(f.name, case)?)?,
+            alias: std.meta.attr_str(f.attrs, "alias", "")?,
+            kind: if worked_out { "=" } else if optional { "" } else { type_name(s, b, f.ty) },
+            raw: std.meta.attr_bool(f.attrs, "raw")?,
+        })
+    }
+}
+
+/// The member itself, from the value or, in a variant, from its local.
+fn Member.place(m: Member, mut b: std.meta.Builder, of_value: bool) -> std.meta.Expr {
+    let e = if of_value { std.meta.param(mut b, 0) } else { std.meta.local(mut b, "v_".concat(m.path[0])) }
+    for i in (if of_value { 0u64 } else { 1u64 })..m.path.len() { e = std.meta.field_expr(mut b, e, m.path[i]) }
+    e
+}
+
+/// `loop { match r.member(mut w, LIST) { 0 => the first is read, .., _ => break } }`
+fn Plan.read(p: Plan, mut b: std.meta.Builder, s: std.meta.Schema, list: str, of_value: bool) -> std.meta.Expr {
+    let (src, r) = (std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let w = std.meta.local(mut b, "j_w")
+    let tr = s.trait_def
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..p.members.len() {
+        let place = p.members[i].place(mut b, of_value)
+        let body = if p.members[i].raw { quote { core.json.Reader.raw(mut $r, $src, mut $place) } } else { quote { $tr.read_json(mut $place, $src, mut $r) } }
+        let pat = std.meta.push_pat(mut b, .U64 { value: i })
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    let other = std.meta.wild_pat(mut b)
+    let stop = quote { break }
+    arms.push(std.meta.arm(mut b, other, stop))
+    quote { loop { match core.json.Reader.member(mut $r, $src, mut $w, $list) { ..$arms } } }
+}
+
+fn quoted(s: str) -> str { std.json.encode(s) }
+
+fn put_text(mut b: std.meta.Builder, text: str) -> std.meta.Expr {
+    let out = std.meta.param(mut b, 1)
+    quote { core.json.put(mut $out, $text) }
+}
+
+fn Plan.write(p: Plan, mut b: std.meta.Builder, s: std.meta.Schema, open: str, of_value: bool) -> std.meta.Expr fails { std.meta.Refused } {
+    let out = std.meta.param(mut b, 1)
+    let tr = s.trait_def
+    let steps: Vec<std.meta.Expr> = []
+    let text = open.clone()
+    // Whether a member is sure to stand before the next.
+    let some = open != "{"
+    for m in p.members {
+        let place = m.place(mut b, of_value)
+        let value = if m.raw { quote { core.json.put_raw(mut $out, $place) } } else { quote { $tr.write_json($place, mut $out) } }
+        let key = "${quoted(m.name)}:"
+        if !m.omit_empty {
+            if some || text == "{" {
+                if some { text.push(",") }
+                text.push(key)
+                steps.push(put_text(mut b, text))
+            } else { steps.push(quote { core.json.put_key(mut $out, $(",".concat(key))) }) }
+            text = ""
+            some = true
+            steps.push(value)
+            continue
+        }
+        if text != "" { steps.push(put_text(mut b, text)) }
+        let first = text == "{"
+        text = ""
+        let head = if some { put_text(mut b, ",".concat(key)) } else if first { put_text(mut b, key) } else { quote { core.json.put_key(mut $out, $(",".concat(key))) } }
+        let has = match instance(s, b, m.ty) {
+            "std.Option" => {
+                let .Named { def, .. } = b.types[m.ty.id].clone() else { fail refused(m.name, "no option") }
+                quote { !($place is $def.None) }
+            }
+            "std.Vec" => quote { std.Vec.len($place) > 0 },
+            "str" => quote { $place != "" },
+            _ => fail refused(m.name, "omit_empty needs an Option, a Vec or a str"),
+        }
+        steps.push(quote { if $has { $head; $value } })
+    }
+    text.push("}")
+    steps.push(put_text(mut b, text))
+    quote { ..$steps; }
+}
+
+fn blank(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field) -> std.meta.Expr fails { std.meta.Refused } {
+    if std.meta.attr_bool(f.attrs, "default")? {
+        let d = std.meta.declared_use(s, "std.Default")?
+        return quote { $d.default() }
+    }
+    if f.default is .Literal { value } { return std.meta.push_expr(mut b, .Lit { lit: value.clone() }) }
+    if f.default is .Computed { fail refused(f.name, "a default that is worked out is not known here") }
+    let tr = s.trait_def
+    quote { $tr.blank() }
+}
+
+fn unit_only(variants: Vec<std.meta.Variant>) -> bool {
+    for v in variants { if v.fields.len() > 0 { return false } }
+    true
+}
+
+fn init(mut b: std.meta.Builder, target: std.meta.Def, v: std.meta.Variant, move inits: Vec<std.meta.FieldInit>) -> std.meta.Expr {
+    if v.positional { return std.meta.positional_variant(mut b, target, v.name, inits) }
+    let name = v.name.clone()
+    quote { $target.$name { ..$inits } }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let info = std.meta.def_info(s, s.target)
+        let (blank, read, write) = match info.shape {
+            .Struct { fields, .. } => of_struct(mut b, s, info.name, fields)?,
+            .Enum { variants, .. } => of_enum(mut b, s, info.name, variants)?,
+            _ => fail refused("", "core.Wire derives for structs and enums"),
+        }
+        let fns: Vec<std.meta.ImplFn> = [
+            std.meta.ImplFn { name: "blank", overflow: .Default, body: blank },
+            std.meta.ImplFn { name: "read_json", overflow: .Default, body: read },
+            std.meta.ImplFn { name: "write_json", overflow: .Default, body: write },
+        ]
+        std.meta.emit(b, fns)
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+fn walked(mut b: std.meta.Builder, s: std.meta.Schema, body: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let walk = std.meta.declared_use(s, "core.json.Walk")?
+    let ty = std.meta.push_ty(mut b, .Named { def: walk, args: [] })
+    std.meta.let_expr(mut b, "j_w", ty, quote { $walk {} }, body)
+}
+
+fn of_struct(mut b: std.meta.Builder, s: std.meta.Schema, name: str, fields: Vec<std.meta.Field>) -> (std.meta.Expr, std.meta.Expr, std.meta.Expr) fails { std.meta.Refused } {
+    let target = s.target
+    let tr = s.trait_def
+    let attrs = std.meta.def_attrs(s, target)
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in fields { if f.default is .Required { inits.push(std.meta.FieldInit { name: f.name.clone(), value: blank(mut b, s, f)? }) } }
+    let empty = quote { $target { ..$inits } }
+    let (x, src, r, out) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), std.meta.param(mut b, 1))
+    if std.meta.attr_bool(attrs, "transparent")? {
+        if fields.len() != 1 { fail refused(name, "transparent needs one member") }
+        let place = std.meta.field_expr(mut b, x, fields[0].name)
+        return (empty, quote { $tr.read_json(mut $place, $src, mut $r) }, quote { $tr.write_json($place, mut $out) })
+    }
+    let p = plan(mut b, s, fields, std.meta.attr_str(attrs, "rename_all", "")?)?
+    let read = p.read(mut b, s, p.list(name)?, true)
+    (empty, walked(mut b, s, read)?, p.write(mut b, s, "{", true)?)
+}
+
+fn of_enum(mut b: std.meta.Builder, s: std.meta.Schema, name: str, variants: Vec<std.meta.Variant>) -> (std.meta.Expr, std.meta.Expr, std.meta.Expr) fails { std.meta.Refused } {
+    let target = s.target
+    let attrs = std.meta.def_attrs(s, target)
+    let case = std.meta.attr_str(attrs, "rename_all", "")?
+    let tag = std.meta.attr_str(attrs, "tag", "")?
+    let names: Vec<str> = []
+    for v in variants { names.push(std.meta.attr_str(v.attrs, "rename", in_case(v.name, case)?)?) }
+    let list = words(name, names)?
+    let (x, src, r, out) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), std.meta.param(mut b, 1))
+    let w = std.meta.local(mut b, "j_w")
+    // What a value starts as: the first variant that holds nothing, else the first.
+    let first = variants[0].clone()
+    for v in variants { if v.fields.len() == 0 && first.fields.len() > 0 { first = v.clone() } }
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in first.fields { inits.push(std.meta.FieldInit { name: f.name.clone(), value: blank(mut b, s, f)? }) }
+    let empty = init(mut b, target, first, move inits)
+    let units = unit_only(variants)
+    if tag == "" && !units { fail refused(name, "an enum whose variants hold something needs a tag") }
+    let reads: Vec<std.meta.MatchArm> = []
+    let writes: Vec<std.meta.MatchArm> = []
+    for i in 0..variants.len() {
+        let v = variants[i]
+        let p = plan(mut b, s, v.fields, "")?
+        p.whole = true
+        let inits: Vec<std.meta.FieldInit> = [std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, "v_".concat(f.name)) } for f in v.fields]
+        let built = init(mut b, target, v, move inits)
+        let steps: Vec<std.meta.Step> = []
+        for f in v.fields { steps.push(.Let { name: "v_".concat(f.name), ty: f.ty, value: blank(mut b, s, f)? }) }
+        if tag != "" { steps.push(.Do { expr: p.read(mut b, s, p.list(v.name)?, false) }) }
+        let body = std.meta.seq(mut b, steps, quote { $x = $built })
+        let pat = std.meta.push_pat(mut b, .U64 { value: i })
+        reads.push(std.meta.arm(mut b, pat, body))
+        let bound = std.meta.variant_bind_pat(mut b, target, v.name, "v_", v.fields)
+        let text = "{${quoted(tag)}:${quoted(names[i])}"
+        let written = if tag == "" { std.meta.uint_lit(mut b, i) } else { p.write(mut b, s, text, false)? }
+        writes.push(std.meta.arm(mut b, bound, written))
+    }
+    let other = std.meta.wild_pat(mut b)
+    let nothing = quote { () }
+    reads.push(std.meta.arm(mut b, other, nothing))
+    if tag == "" {
+        return (empty, quote { match core.json.Reader.word(mut $r, $src, $list) { ..$reads } }, quote { core.json.put_word(mut $out, $list, match $x { ..$writes }) })
+    }
+    let read = quote { match core.json.Reader.variant(mut $r, $src, mut $w, $list, $tag) { ..$reads } }
+    (empty, walked(mut b, s, read)?, quote { match $x { ..$writes } })
+}

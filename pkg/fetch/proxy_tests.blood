@@ -1,0 +1,113 @@
+/// The proxies of the environment. The tables are the ones hyper-util 0.1.21 tests its matcher with.
+namespace fetch
+
+priv fn with_vars(vars: Vec<(str, str)>) -> Proxies {
+    provide { std.sys.Env.Test } {
+        for (name, value) in vars { std.sys.Env.Test.set(name, value) }
+        Proxies.from_env()
+    }
+}
+
+/// The proxy for `url` as `host:port`, or "" to go straight.
+priv fn through(p: Proxies, url: str) -> str fails { std.Malformed } {
+    match proxy_for(p, std.url.parse(url)?) { .Some(x) => "${x.host}:${x.port}", .None => "" }
+}
+
+test "a scheme's own proxy comes before the one for all" {
+    let p = with_vars([("ALL_PROXY", "http://no.pe"), ("HTTP_PROXY", "http://y.ep")])
+    assert through(p, "https://example.com")? == "no.pe:80" && through(p, "http://example.com")? == "y.ep:80"
+    let p = with_vars([("all_proxy", "http://om.nom")])
+    assert through(p, "http://example.com")? == "om.nom:80" && through(p, "https://example.com")? == "om.nom:80"
+}
+
+test "a proxy without a scheme is an http one" {
+    let p = with_vars([("https_proxy", "y.ep"), ("http_proxy", "127.0.0.1:8887")])
+    assert through(p, "https://example.local")? == "y.ep:80" && through(p, "http://example.local")? == "127.0.0.1:8887"
+}
+
+test "upper case comes first, even when it is empty" {
+    let p = with_vars([("HTTP_PROXY", ""), ("http_proxy", "http://low.er")])
+    assert through(p, "http://example.com")? == ""
+}
+
+test "a proxy's user becomes its login" {
+    for (value, login) in [
+        ("http://Aladdin:opensesame@y.ep", "Basic QWxhZGRpbjpvcGVuc2VzYW1l")
+        ("Aladdin:opensesame@y.ep", "Basic QWxhZGRpbjpvcGVuc2VzYW1l")
+        ("http://Aladdin@y.ep", "Basic QWxhZGRpbjo=")
+        ("http://a%40b:c%3Ad@y.ep", "Basic YUBiOmM6ZA==")
+    ] {
+        assert proxy_at(value) is .Some(p) && p.host == "y.ep" && p.login == .Some(login.clone())
+    }
+}
+
+test "a CGI program has no proxies" {
+    let p = with_vars([("REQUEST_METHOD", "GET"), ("HTTP_PROXY", "http://never.gonna.let.you.go")])
+    assert through(p, "http://rick.roll")? == ""
+}
+
+test "what names no proxy is none" {
+    for value in ["", "ftp://x", "http://", "://", "http://[bad"] { assert proxy_at(value) is .None }
+}
+
+test "NO_PROXY names are reached straight, and everything under them" {
+    let p = with_vars([("ALL_PROXY", "p.x"), ("NO_PROXY", ".foo.bar, bar.baz,10.42.1.1/24,::1,10.124.7.8,2001::/17")])
+    for host in ["hyper.rs", "notfoo.bar", "notbar.baz", "10.43.1.1", "10.124.7.7", "[ffff:db8:a0b:12f0::1]", "[2005:db8:a0b:12f0::1]"] {
+        assert through(p, "http://$host/")? == "p.x:80"
+    }
+    for host in ["hello.foo.bar", "bar.baz", "foo.bar.baz", "foo.bar", "FOO.BAR", "Www.Foo.Bar", "10.42.1.100", "[::1]", "[2001:db8:a0b:12f0::1]", "10.124.7.8"] {
+        assert through(p, "http://$host/")? == ""
+    }
+    assert through(with_vars([("ALL_PROXY", "p.x"), ("NO_PROXY", "*")]), "http://any.where/")? == ""
+}
+
+/// One request through a proxy that does `plays`, and what the proxy heard.
+priv fn by_proxy(url: str, scheme: str, plays: Vec<Play>) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let (listener, port) = listen_at("127.0.0.1")?
+    defer std.sys.Net.close_quiet(move listener)
+    let proxies: Proxies = Proxies { http: proxy_at("$scheme://u:p@127.0.0.1:$port"), https: proxy_at("$scheme://u:p@127.0.0.1:$port") }
+    let client = Client.new(Options { agent: "test/1", roots: tls.TrustStore.new(), proxies })
+    let out = Outcome { got: [], heard: [] }
+    scope {
+        let server = fork { serve(listener, port, plays, []) }
+        out.got.push(try { client.fetch(Request { url: url.clone() }, soon())? })
+        client.close()
+        out.heard = std.tasks.Task.join_ok(move server)
+    }
+    out
+}
+
+test "a clear request goes to the proxy whole, and an encrypted one through a tunnel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = by_proxy("http://far.example/a?b", "http", [Play { replies: [OK] }])?
+        assert told(r.got[0]) == "200 ok"
+        assert r.heard[0] == "GET http://far.example/a?b HTTP/1.1\r\naccept: */*\r\nuser-agent: test/1\r\nproxy-authorization: Basic dTpw\r\naccept-encoding: gzip,br\r\nhost: far.example\r\n\r\n"
+        let connecting: str = "connect error sending request: client error (Connect): "
+        for (answer, why) in [
+            ("HTTP/1.1 407 No\r\n\r\n", "tunnel error: proxy authorization required")
+            ("HTTP/1.1 502 No\r\n\r\n", "tunnel error: unsuccessful")
+            ("HTTP/1.1 200 OK\r\n\r\nmore", "tunnel error: unsuccessful")
+            ("", "tunnel error: unexpected end of file")
+            ("HTTP/1.1 200 OK\r\n\r\n", "tls handshake eof")
+        ] {
+            let r = by_proxy("https://far.example/a", "http", [Play { replies: [answer.clone()], then: if why.contains("eof") { End.Hold } else { End.Close } }])?
+            assert told(r.got[0]) == "$connecting$why"
+            assert r.heard[0] == "CONNECT far.example:443 HTTP/1.1\r\nHost: far.example:443\r\nuser-agent: test/1\r\nproxy-authorization: Basic dTpw\r\n\r\n"
+            assert !r.heard.any { x => x.contains("GET") }
+        }
+    }
+}
+
+test "a proxy this client cannot speak to is an error and not a reason to go straight" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for scheme in ["https", "socks4", "socks5", "socks5h"] {
+            let client = Client.new(Options { agent: "test/1", roots: tls.TrustStore.new(), proxies: Proxies { http: proxy_at("$scheme://p.x:1"), https: proxy_at("$scheme://p.x:1") } })
+            let got: Result<Reply, Error> = try { client.fetch(Request { url: "http://127.0.0.1:1/" }, soon())? }
+            let tunnelled: Result<Reply, Error> = try { client.fetch(Request { url: "https://127.0.0.1:1/" }, soon())? }
+            client.close()
+            assert told(tunnelled) == "connect error sending request: client error (Connect): tunnel error: failed to create underlying connection: unsupported scheme $scheme"
+            assert told(got) == "connect error sending request: client error (Connect): unsupported scheme $scheme"
+        }
+    }
+}

@@ -1,0 +1,191 @@
+namespace daemon.http
+
+fn ip(text: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(text) ?? .V4(std.sys.Ipv4Addr.UNSPECIFIED) }
+
+fn addressing(move local: Option<str>, server: bool, public: Option<str>) -> daemon.devices.Addressing {
+    daemon.devices.Addressing {
+        local, tailnet: .Some("studio-mac.tail1234.ts.net"),
+        exposure: daemon.Exposure { server, public_address: match public { .Some(text) => daemon.PublicAddress.parse(text), .None => .None } },
+    }
+}
+
+fn from_loopback(host: str, move site: Option<str>, move origin: Option<str>) -> bool { (Sender { host: .Some(host.clone()), site, origin }).loopback_allowed(47919) }
+
+test "requests other websites make through the browser are refused" {
+    // A player, curl, or an agent.
+    assert from_loopback("127.0.0.1:47919", .None, .None)
+    assert from_loopback("localhost", .None, .None)
+    // HTTP/1.0 has no Host.
+    let nameless = Sender {}
+    assert nameless.loopback_allowed(47919)
+    assert from_loopback("[::1]:47919", .None, .None)
+    // Plain HTTP to a .local name carries no Sec-Fetch-Site, so another website's request to this machine's own name looks like
+    // its own.
+    assert !from_loopback("studio-mac.local:47919", .Some("same-origin"), .Some("http://studio-mac.local:47919"))
+    assert !from_loopback("studio-mac.local:47919", .None, .None)
+    assert !from_loopback("127.0.0.1:47919", .None, .Some("http://studio-mac.local:47919"))
+    // The web app itself, and its address typed into the browser.
+    assert from_loopback("127.0.0.1:47919", .Some("same-origin"), .Some("http://127.0.0.1:47919"))
+    assert from_loopback("localhost:47919", .Some("same-origin"), .Some("http://localhost:47919"))
+    assert from_loopback("127.0.0.1:47919", .Some("none"), .None)
+    // A page that rebinds its hostname to 127.0.0.1.
+    assert !from_loopback("rebound.example:47919", .None, .None)
+    // Another website, including one on another port of this machine.
+    assert !from_loopback("127.0.0.1:47919", .Some("cross-site"), .Some("https://example.org"))
+    assert !from_loopback("127.0.0.1:47919", .Some("cross-site"), .None)
+    assert !from_loopback("127.0.0.1:47919", .Some("same-site"), .None)
+    // A browser too old to send Sec-Fetch-Site still names the origin of a POST.
+    assert !from_loopback("127.0.0.1:47919", .None, .Some("https://example.org"))
+    assert !from_loopback("127.0.0.1:47919", .None, .Some("http://127.0.0.1:3000"))
+    assert !from_loopback("127.0.0.1:47919", .None, .Some("null"))
+}
+
+fn from_home(move host: Option<str>, move site: Option<str>, move origin: Option<str>) -> bool {
+    (Sender { host, site, origin }).home_allowed(47919, ip("192.168.1.23"), addressing(.Some("studio-mac.local"), false, .None))
+}
+
+test "a request from the home network must name this machine and come from its page" {
+    // A phone that opened either address, and a TV that plays a cast.
+    assert from_home(.Some("studio-mac.local:47919"), .Some("none"), .None)
+    assert from_home(.Some("studio-mac.local:47919"), .Some("same-origin"), .Some("http://studio-mac.local:47919"))
+    assert from_home(.Some("192.168.1.23:47919"), .None, .None)
+    // A phone away from home on the tailnet.
+    assert from_home(.Some("studio-mac.tail1234.ts.net:47919"), .Some("none"), .None)
+    assert !from_home(.Some("studio-mac.tail1234.ts.net:8080"), .None, .None)
+    // A page that rebinds its hostname to this machine's address.
+    assert !from_home(.Some("rebound.example:47919"), .None, .None)
+    assert !from_home(.Some("127.0.0.1:47919"), .None, .None)
+    // Another address, another port, or none.
+    assert !from_home(.Some("192.168.1.24:47919"), .None, .None)
+    assert !from_home(.Some("192.168.1.23:8080"), .None, .None)
+    assert !from_home(.Some("192.168.1.23"), .None, .None)
+    assert !from_home(.None, .None, .None)
+    // Another website, or another origin of this machine.
+    assert !from_home(.Some("studio-mac.local:47919"), .Some("cross-site"), .None)
+    assert !from_home(.Some("studio-mac.local:47919"), .Some("same-site"), .None)
+    assert !from_home(.Some("studio-mac.local:47919"), .None, .Some("http://192.168.1.23:47919"))
+    assert !from_home(.Some("192.168.1.23:47919"), .None, .Some("http://192.168.1.23:3000"))
+    assert !from_home(.Some("192.168.1.23:47919"), .None, .Some("null"))
+    let v6 = Sender { host: .Some("[fd00::23]:47919") }
+    assert v6.home_allowed(47919, ip("fd00::23"), addressing(.None, false, .None))
+}
+
+fn from_afar(move host: Option<str>, move site: Option<str>, move origin: Option<str>) -> bool {
+    (Sender { host, site, origin }).home_allowed(47919, ip("10.0.0.5"), addressing(.Some("box.local"), true, .None))
+}
+
+test "a server takes any name but still refuses other websites" {
+    // Its public address behind a router's forwarded port, and a name only DNS knows.
+    assert from_afar(.Some("203.0.113.7:8080"), .Some("none"), .None)
+    assert from_afar(.Some("box.example.net:47919"), .Some("same-origin"), .Some("http://box.example.net:47919"))
+    // Another website, another origin, or no name at all.
+    assert !from_afar(.Some("box.example.net:47919"), .Some("cross-site"), .None)
+    assert !from_afar(.Some("box.example.net:47919"), .Some("same-site"), .None)
+    assert !from_afar(.Some("box.example.net:47919"), .None, .Some("https://example.org"))
+    assert !from_afar(.Some("box.example.net:47919"), .None, .Some("null"))
+    assert !from_afar(.None, .None, .None)
+}
+
+fn through_proxy(host: str, move site: Option<str>, move origin: Option<str>) -> bool {
+    (Sender { host: .Some(host.clone()), site, origin }).home_allowed(47919, ip("127.0.0.1"), addressing(.None, false, .Some("https://tv.example.com")))
+}
+
+test "the public address lets its own https page in and no other" {
+    assert through_proxy("tv.example.com", .Some("same-origin"), .Some("https://tv.example.com"))
+    assert through_proxy("tv.example.com", .Some("none"), .None)
+    assert !through_proxy("tv.example.com", .Some("cross-site"), .None)
+    assert !through_proxy("tv.example.com", .None, .Some("https://example.org"))
+    assert !through_proxy("other.example.com", .None, .None)
+}
+
+fn request_of(text: str) -> Option<Request> {
+    let bytes: [u8] = text
+    match head(bytes) { .Whole(r, _) => .Some(r), _ => .None }
+}
+
+/// How `text` reads: the status of a refusal, or `partial`, `bad`, or the length of a whole head.
+fn reads(text: str) -> str {
+    let bytes: [u8] = text
+    match head(bytes) { .Whole(_, n) => "$n", .Refused(status) => status, .Partial => "partial", .Bad => "bad" }
+}
+
+fn proxied(p: Peer, host: str, by: Option<str>) -> Peer {
+    let line = match by { .Some(from) => "X-Forwarded-For: $from\r\n", .None => "" }
+    match request_of("GET /api/jobs HTTP/1.1\r\nHost: $host\r\n$line\r\n") {
+        .Some(r) => p.of_request(r, addressing(.None, false, .Some("https://tv.example.com"))),
+        .None => p,
+    }
+}
+
+fn network(remote: str) -> Peer { .Network { local: ip("127.0.0.1"), remote: ip(remote) } }
+
+test "a request a local proxy forwards comes from the network and never from this machine" {
+    let here: Peer = .Loopback
+    assert proxied(here, "tv.example.com", .Some("198.51.100.4")) == network("198.51.100.4")
+    assert proxied(here, "tv.example.com", .Some("10.0.0.2, 203.0.113.9")) == network("203.0.113.9")
+    // A proxy that rewrites Host.
+    assert proxied(here, "127.0.0.1:47919", .Some("2001:db8::7")) == network("2001:db8::7")
+    assert proxied(here, "tv.example.com", .None) == network("0.0.0.0")
+    assert proxied(here, "127.0.0.1:47919", .Some("unknown")) == network("0.0.0.0")
+    // The web app on this machine.
+    assert proxied(here, "127.0.0.1:47919", .None) == .Loopback
+    let phone: Peer = .Network { local: ip("192.168.1.23"), remote: ip("192.168.1.40") }
+    // Only a local proxy is believed.
+    assert proxied(phone, "tv.example.com", .Some("6.6.6.6")) == phone
+}
+
+fn asked(header: Option<str>, size: u64) -> str {
+    match range(header, size) { .Part(start, end) => "$start..$end", .Whole => "whole", .Unsatisfiable => "416" }
+}
+
+test "ranges are read as RFC 9110 describes" {
+    let cases: [(str, str)] = [
+        ("bytes=0-99", "0..100"), ("bytes=900-", "900..1000"), ("bytes=990-5000", "990..1000"), ("bytes=-100", "900..1000"),
+        ("bytes=-5000", "0..1000"), ("bytes=1000-", "416"), ("bytes=-0", "416"), ("bytes=5-1", "whole"),
+        ("bytes=0-1,5-6", "whole"), ("items=0-1", "whole"),
+    ]
+    assert asked(.None, 1000) == "whole"
+    for case in cases { assert asked(.Some(case.0.clone()), 1000) == case.1 }
+    // An empty file has no last byte.
+    assert asked(.Some("bytes=-1"), 0) == "416"
+}
+
+test "a head is read once it is whole, and what is no HTTP is refused" {
+    let whole = "GET /a?q=1 HTTP/1.1\r\nHost: x\r\n\r\n"
+    for n in 0..whole.len() { assert reads(whole[0..n].clone()) == "partial" }
+    assert reads("$whole more") == "${whole.len()}"
+    // Empty lines first, and lines that end in LF alone.
+    assert reads("\r\n\nGET / HTTP/1.0\n\n") == "19"
+    for text in [
+        "GET  / HTTP/1.1\r\n", "G@T / HTTP/1.1\r\n", "GET / HTTP/1.2\r\n", "GET / HTTP/2.0\r\n", "GET / http/1.1\r\n", "GET / HTTP/1.1 \r\n",
+        "GET / HTTP/1.1\r\rx", "GET / HTTP/1.1\r\n a: b\r\n", "GET / HTTP/1.1\r\na : b\r\n", "GET / HTTP/1.1\r\n: b\r\n", "GET / HTTP/1.1\r\na\r\n",
+        "GET / HTTP/1.1\r\na: \u{1}\r\n", " GET / HTTP/1.1\r\n",
+    ] { assert reads(text) == "bad" }
+    assert reads("PUT / HTTP/1.1\r\n\r\n") == "405 Method Not Allowed"
+    assert reads("POST / HTTP/1.1\r\n\r\n") == "415 Unsupported Media Type"
+    assert reads("POST / HTTP/1.1\r\nContent-Type: Application/JSON ; charset=utf-8\r\nContent-Length: x\r\n\r\n") == "400 Bad Request"
+    assert reads("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == "411 Length Required"
+}
+
+test "a request keeps the cookie, the token and what follows the connection" {
+    let r = request_of("POST /engine?version=0.8.1&wire=3&none= HTTP/1.1\r\ncookie: a=b; Torrential_Device=AB12\r\nAuthorization: Bearer  C0FFEE \r\ncontent-type: application/json\r\nContent-Length: 12\r\n\r\n") ?? return assert false
+    assert r.cookie == .Some("ab12")
+    assert r.bearer == .Some("c0ffee")
+    assert (r.param("version"), r.param("none"), r.param("more")) == (.Some("0.8.1"), .None, .None)
+    assert (r.length, r.keep_alive, r.chunks) == (12, true, true)
+    let old = request_of("GET / HTTP/1.0\r\n\r\n") ?? return assert false
+    assert (old.keep_alive, old.chunks) == (false, false)
+}
+
+test "fuzz: whatever a client sends is read, waited on or refused" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let t = std.Tape.replaying([rng.next() for _ in 0..24])
+    let parts = [
+        "GET", "POST", " ", "/", "?a=b", " HTTP/1.1", "\r\n", "\n", "\r", "Host", "Content-Length", "Range", ":", ": ", "1", "+", "-", "bytes=", ",", ";", "=", "[",
+        "]", "é", "\0", "\t", "torrential_device", "127.0.0.1", "\r\n\r\n",
+    ]
+    let text = ""
+    for _ in 0..t.pick(24) { text.push(parts[t.pick(parts.len)]) }
+    let bytes: [u8] = text
+    match head(bytes) { .Whole(_, n) => assert n <= bytes.len, _ => {} }
+}

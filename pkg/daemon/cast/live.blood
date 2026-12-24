@@ -1,0 +1,37 @@
+/// What a cast asks of the engine's downloads, title plays and watch history, over the context every part of the engine shares.
+namespace daemon.cast
+
+fn screen(cast: u64) -> daemon.titles.Screen { .Cast(cast) }
+
+pub layer Engine.Live(ctx: daemon.Ctx): Engine needs { daemon.titles.Finding } {
+    fn open() fails { core.Error } {
+        let opened: Result<(), core.Error> = ctx.hub.with { h => try h.playing.open() }
+        opened?
+    }
+    fn done() { ctx.hub.with { h => h.playing.over() } }
+    fn stream(id: core.TorrentId, file: u32) -> u64 fails { core.Error } { ctx.stream(id, file)?.1 }
+    fn release(stream: u64) { ctx.hub.with { h => h.end_lease(stream) } }
+    fn let_go(id: core.TorrentId) { ctx.let_go(id) }
+    fn keep(cast: u64, video: core.VideoRef) { ctx.titles.start(screen(cast), video) }
+    fn leave(cast: u64, video: core.VideoRef) { ctx.titles.stop(screen(cast), video) }
+    fn save(cast: u64, watched: core.Watched) fails { core.Error } { let _ = ctx.titles.save(screen(cast), watched)? }
+    fn resume_at(video: core.VideoRef) -> Option<f64> fails { core.Error } { ctx.titles.resume_at(video)? }
+    fn card(title: core.TitleId) -> core.TitleCard fails { core.Error } { daemon.titles.Catalog.title(title)?.card.clone() }
+    fn pinned(video: core.VideoRef, prefix: str) -> core.Release fails { core.Error } { daemon.titles.pinned(ctx, video, prefix)? }
+    fn play(ask: PlayTitle, report: |core.AttemptEvent| -> ()) -> Played fails { core.Error } {
+        let wanted = daemon.titles.PlayTitle { video: ask.video.clone(), pin: ask.pin.clone(), player: ask.player.clone(), plays: ask.plays.clone() }
+        match daemon.titles.play(ctx, wanted, report) {
+            .Played(p) => Played { name: p.name.clone(), video: p.video.clone(), release: p.release.id.clone(), job: p.job, file: p.file, resume_at: p.resume_at },
+            .Failed { error, .. } => fail error.clone(),
+        }
+    }
+    fn begin(target: core.Target, file: Option<u32>, until: u64, refuse: |str| -> Option<core.Error>) -> Begun fails { core.Error } {
+        let (source, metainfo, playable) = ctx.prepare(target, file, until)?
+        let path = core.text.sanitize(metainfo.files[playable.video.to_u64()].path)
+        if refuse(path) is .Some(error) { fail error }
+        let (job, _) = ctx.begin(source, playable, until)?
+        Begun { id: job.id, file: playable.video, path, title: job.title.clone() }
+    }
+    fn metainfo(id: core.TorrentId, until: u64) -> daemon.Metainfo fails { core.Error } { ctx.metadata(.Job(id), until)?.metainfo.clone() }
+    fn duration(id: core.TorrentId, file: u32) -> Option<f64> { ctx.media.probed(id, file)?.duration }
+}

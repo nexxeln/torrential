@@ -1,0 +1,141 @@
+/// Why a fetch failed.
+namespace fetch
+
+/// Everything a fetch can fail with. A status is not a failure: the answer carries it.
+@derive(Eq, Show)
+pub enum Error {
+    /// The deadline passed, or connecting or waiting for more took longer than it may.
+    Timeout
+    /// The task this ran in was cancelled.
+    Cancelled
+    /// The body is larger than `cap` bytes.
+    TooLarge { cap: u64 }
+    /// There was no answer.
+    Connect { fault: Fault }
+    /// There was an answer, and its body cannot be read to its end.
+    Decode { fault: Fault }
+}
+
+/// What went wrong, from the outside in.
+@derive(Eq, Show)
+pub struct Fault {
+    /// What was being done, as reqwest words it: "error sending request: client error (Connect)".
+    pub doing: str
+    /// What stood in the way: "tcp connect error: Connection refused (os error 111)".
+    pub why: str
+    /// The innermost cause alone: "Connection refused (os error 111)".
+    pub cause: str
+    /// Whether this machine refused to let the packet out (EPERM or EACCES), as a sandbox does.
+    pub denied: bool = false
+}
+
+/// The whole reason in one line.
+pub fn Fault.reason(f: Fault) -> str { "${f.doing}: ${f.why}" }
+
+priv const CONNECTING: str = "error sending request: client error (Connect)"
+priv const ASKING: str = "error sending request: client error (SendRequest)"
+priv const DECODING: str = "error decoding response body"
+priv const REDIRECTING: str = "error following redirect"
+
+priv fn fault_of(doing: str, why: str) -> Fault { Fault { doing: doing.clone(), why: why.clone(), cause: why.clone() } }
+
+/// A failure before the connection was up.
+priv fn unreachable(why: str) -> Error { Error.Connect { fault: fault_of(CONNECTING, why) } }
+
+/// A failure of the connection or of the answer's head.
+priv fn unanswered(why: str) -> Error { Error.Connect { fault: fault_of(ASKING, why) } }
+
+priv fn undecodable(why: str) -> Error { Error.Decode { fault: fault_of(DECODING, why) } }
+
+/// The system's error in the words of Rust's `std::io::Error`.
+priv fn io_text(e: std.sys.IoError) -> str {
+    let code: Option<i32> = io_code(e)
+    match code {
+        .Some(n) => "${core.system.message(n)} (os error $n)"
+        .None => e.kind.message()
+    }
+}
+
+/// The code of the kinds `std` names, which it no longer carries.
+priv fn io_code(e: std.sys.IoError) -> Option<i32> {
+    match e.kind {
+        std.sys.IoKind.Other { code } => .Some(code)
+        std.sys.IoKind.Denied => .Some(std.os.EACCES)
+        std.sys.IoKind.TimedOut => .Some(std.os.ETIMEDOUT)
+        std.sys.IoKind.BrokenPipe => .Some(std.os.EPIPE)
+        std.sys.IoKind.Invalid => .Some(std.os.EINVAL)
+        _ => .None
+    }
+}
+
+priv fn is_denied(e: std.sys.IoError) -> bool {
+    e.kind is std.sys.IoKind.Denied || io_code(e) == .Some(std.os.EPERM)
+}
+
+/// The failure of a TCP dial.
+priv fn dial_failed(e: std.sys.IoError) -> Error {
+    if e.kind is std.sys.IoKind.TimedOut { return Error.Timeout }
+    let cause: str = io_text(e)
+    Error.Connect { fault: Fault { doing: CONNECTING, why: "tcp connect error: $cause", cause, denied: is_denied(e) } }
+}
+
+/// The failure of a connection that was up.
+priv fn socket_failed(e: std.sys.IoError) -> Error {
+    let cause: str = io_text(e)
+    Error.Connect { fault: Fault { doing: ASKING, why: "connection error: $cause", cause, denied: is_denied(e) } }
+}
+
+/// A failure while the body arrives, in the words for that.
+priv fn in_body(move e: Error) -> Error {
+    match move e {
+        .Connect { fault } => {
+            let Fault { cause, denied, .. } = fault
+            let why: str = "error reading a body from connection: $cause"
+            Error.Decode { fault: Fault { doing: DECODING, why, cause, denied } }
+        }
+        other => other
+    }
+}
+
+/// What a refused certificate is called, where rustls has a word for it.
+priv fn certificate_text(fault: tls.CertError, host: str) -> str {
+    match fault {
+        tls.CertError.Expired => "certificate expired"
+        tls.CertError.NotYetValid => "certificate not valid yet"
+        tls.CertError.NameMismatch => "certificate not valid for name \"$host\""
+        tls.CertError.UnknownIssuer => "UnknownIssuer"
+        other => "$other".replace("CertError.", "")
+    }
+}
+
+priv fn tls_failed(e: btorrent.tls.Broken, host: str) -> Error {
+    match e.reason {
+        .Cert { fault, .. } => certificate_refused(certificate_text(fault, host))
+        .Alert { code } => alert_failed(code)
+        .Truncated => unreachable("tls handshake eof")
+        .Rule { rule } => unreachable("the server broke a rule of TLS: $rule")
+        other => unreachable("$other")
+    }
+}
+
+priv fn certificate_refused(why: str) -> Error { unreachable("invalid peer certificate: $why") }
+
+priv fn alert_failed(code: u8) -> Error {
+    let name: str = match code {
+        20 => "BadRecordMac"
+        40 => "HandshakeFailure"
+        42 => "BadCertificate"
+        47 => "IllegalParameter"
+        49 => "AccessDenied"
+        50 => "DecodeError"
+        51 => "DecryptError"
+        70 => "ProtocolVersion"
+        71 => "InsufficientSecurity"
+        80 => "InternalError"
+        112 => "UnrecognisedName"
+        116 => "CertificateRequired"
+        120 => "NoApplicationProtocol"
+        other => "Unknown($other)"
+    }
+    unreachable("received fatal alert: $name")
+}

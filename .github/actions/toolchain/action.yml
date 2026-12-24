@@ -1,65 +1,34 @@
 name: toolchain
-description: Install and cache what scripts/release.sh needs on this runner.
-
-inputs:
-  target:
-    required: true
-  kind:
-    description: test or build, so test and release builds keep separate caches
-    required: true
+description: Install what pkg/release.sh and the tests need on this runner, and fetch btorrent.
 
 runs:
   using: composite
   steps:
-    - if: runner.os == 'macOS'
-      uses: cachix/install-nix-action@v31
-    - if: runner.os == 'macOS'
-      uses: nix-community/cache-nix-action@v7
-      with:
-        primary-key: nix-${{ inputs.target }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-        restore-prefixes-first-match: nix-${{ inputs.target }}-
-        gc-max-store-size: 8G
+    - shell: bash
+      run: git submodule update --init --depth 1 vendor/btorrent
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20
+        echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
+        echo BLOOD_CC=clang-20 >> "$GITHUB_ENV"
     - if: runner.os == 'macOS'
       shell: bash
-      run: nix --extra-experimental-features 'nix-command flakes' develop -c true
-    # The engine's build script builds the web app with bun; the macOS nix shell has its own.
-    - if: runner.os != 'macOS'
-      uses: oven-sh/setup-bun@v2
-    # libtorrent's Boost and OpenSSL, static, on the static C runtime .cargo/config.toml asks for.
-    # Saved as soon as it is built, so a job that fails later still keeps it.
-    - if: runner.os == 'Windows'
-      id: vcpkg
-      uses: actions/cache/restore@v6
-      with:
-        path: ${{ runner.temp }}/vcpkg
-        key: vcpkg-${{ inputs.target }}-${{ hashFiles('crates/engine/vcpkg.json') }}
-    - if: runner.os == 'Windows' && steps.vcpkg.outputs.cache-hit != 'true'
-      shell: pwsh
       run: |
-        & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows-static --x-manifest-root=crates/engine --x-install-root="$env:RUNNER_TEMP\vcpkg"
-        if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    - if: runner.os == 'Windows' && steps.vcpkg.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
-      with:
-        path: ${{ runner.temp }}/vcpkg
-        key: vcpkg-${{ inputs.target }}-${{ hashFiles('crates/engine/vcpkg.json') }}
-    - if: runner.os == 'Windows'
-      shell: pwsh
+        brew install llvm@20 lld@20
+        echo "$(brew --prefix)/opt/lld@20/bin" >> "$GITHUB_PATH"
+        echo "$(brew --prefix)/opt/llvm@20/bin" >> "$GITHUB_PATH"
+        echo BLOOD_CC=clang >> "$GITHUB_ENV"
+    # The version workspace.blood pins. The installer needs the system's own mv, not Homebrew's.
+    - shell: bash
       run: |
-        $root = "$env:RUNNER_TEMP\vcpkg\x64-windows-static"
-        Add-Content $env:GITHUB_ENV "BOOST_ROOT=$root"
-        Add-Content $env:GITHUB_ENV "OPENSSL_INCLUDE_DIR=$root\include"
-        Add-Content $env:GITHUB_ENV "OPENSSL_LIB_DIR=$root\lib"
-    # cl.exe, CMake and Ninja for libtorrent's build.
-    - if: runner.os == 'Windows'
-      uses: ilammy/msvc-dev-cmd@v1
-    - uses: actions/cache@v6
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: cargo-${{ inputs.kind }}-${{ inputs.target }}-${{ hashFiles('Cargo.lock', 'vendor/libtorrent/CMakeLists.txt', 'crates/engine/build.rs') }}-${{ github.sha }}
-        restore-keys: |
-          cargo-${{ inputs.kind }}-${{ inputs.target }}-${{ hashFiles('Cargo.lock', 'vendor/libtorrent/CMakeLists.txt', 'crates/engine/build.rs') }}-
-          cargo-${{ inputs.kind }}-${{ inputs.target }}-
+        version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
+        curl -fsSL "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh" -o "$RUNNER_TEMP/blood-install.sh"
+        PATH=/usr/bin:/bin:/usr/sbin:/sbin sh "$RUNNER_TEMP/blood-install.sh" --version "$version"
+        "$HOME/.blood/bin/blood" --version
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" pkg fetch
+    # wasm-opt, which makes the web app small.
+    - shell: bash
+      run: npm install --global binaryen@134.0.0

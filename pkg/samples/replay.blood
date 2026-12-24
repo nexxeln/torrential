@@ -1,0 +1,205 @@
+/// Serves recorded answers over TLS 1.3 on this machine as the live sources would, each after the same wait, so that
+/// searches can be timed without the network. `samples.bench` searches it.
+///
+/// What was recorded short is made as long as the live one: the catalog of Academic Torrents and Ubuntu's `.torrent` files.
+namespace samples.replay
+
+const SOURCES: [str; 8] = ["archlinux", "ubuntu", "debian", "archive.org", "academictorrents", "knaben", "apibay", "nyaa"]
+const CATALOG_TIMES: u64 = 14
+const PIECES: u64 = 24000
+const IDLE_NS: u64 = 60_000_000_000
+
+const CA_KEY: [u8; 32] = [3u8; 32]
+const SERVER_KEY: [u8; 32] = [4u8; 32]
+/// From 2020 to 2049.
+const VALID: tls.CertValidity = tls.CertValidity { not_before: std.time.Timestamp { ns: 1_577_836_800_000_000_000 }, not_after: std.time.Timestamp { ns: 2_493_072_000_000_000_000 } }
+
+/// The files a benchmark finds the server by.
+pub fn roots_in(folder: str) -> str { "$folder/ca.pem" }
+pub fn endpoints_in(folder: str) -> str { "$folder/endpoints.txt" }
+
+/// Answers until it is killed, each time after `wait` milliseconds. Writes the certificate to trust and a line with the
+/// name and the address of each source to `folder`.
+pub fn run(folder: str, wait: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let ran: Result<(), Unserved> = try { serve(folder, wait)? }
+    if ran is .Err(e) { samples.complain(e.why) }
+    1
+}
+
+/// Why there is no server.
+@derive(Eq, Show)
+struct Unserved { why: str }
+
+fn serve(folder: str, wait: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Unserved } {
+    let authority = tls.cert_ca_p256(tls.CertAuthority { common_name: "samples replay", key: CA_KEY, serial: [1u8; 16], validity: VALID }) ?? fail Unserved { why: "no authority" }
+    let leaf = tls.cert_leaf_p256("localhost", VALID, authority, CA_KEY, SERVER_KEY, [2u8; 16]) ?? fail Unserved { why: "no certificate" }
+    let listeners: Vec<std.os.Fd> = []
+    defer { for fd in move listeners { std.sys.Net.close(move fd) ?? () } }
+    let lines = ""
+    for name in SOURCES {
+        let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0) ?? fail Unserved { why: "no address" }, std.sys.ListenOptions {}) ?? fail Unserved { why: "cannot listen" }
+        let port = std.sys.Net.local_port(fd) ?? 0
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        listeners.push(fd)
+        lines.push("$name https://localhost:$port/\n")
+    }
+    let site = Recorded.read() ?? fail Unserved { why: "cannot read ${samples.FIXTURES}; run this from the root of the repository" }
+    std.sys.Fs.make_dir_all(folder) ?? fail Unserved { why: "cannot write to $folder" }
+    std.sys.Fs.write(roots_in(folder), tls.cert_pem(authority)) ?? fail Unserved { why: "cannot write to $folder" }
+    std.sys.Fs.write(endpoints_in(folder), std.bytes.of_str(lines)) ?? fail Unserved { why: "cannot write to $folder" }
+    samples.say("serving, $wait ms for each answer")
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..listeners.len() { tasks.push(fork { greet_all(listeners[i], SOURCES[i], leaf, site, wait) }) }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// The recorded answers, read once.
+struct Recorded { pages: Map<str, Vec<u8>> }
+
+fn Recorded.read() -> Recorded needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pages: Map<str, Vec<u8>> = Map.new()
+    for (path, name) in [
+        ("archlinux /releng/releases/json/", "archlinux/releng-releases-json.json"), ("ubuntu /", "ubuntu/index.html")
+        ("ubuntu /22.04/", "ubuntu/22.04.html"), ("ubuntu /24.04/", "ubuntu/24.04.html"), ("ubuntu /25.10/", "ubuntu/25.10.html")
+        ("ubuntu /26.04/", "ubuntu/26.04.html"), ("ubuntu /26.10/", "ubuntu/26.10.html")
+        ("debian /debian-cd/current/amd64/bt-cd/", "debian/debian-cd-current-amd64-bt-cd.html")
+        ("debian /debian-cd/current/amd64/bt-dvd/", "debian/debian-cd-current-amd64-bt-dvd.html")
+        ("debian /debian-cd/current/arm64/bt-cd/", "debian/debian-cd-current-arm64-bt-cd.html")
+        ("debian /debian-cd/current/arm64/bt-dvd/", "debian/debian-cd-current-arm64-bt-dvd.html")
+        ("archive.org /advancedsearch.php", "archive.org/advancedsearch.php-big-buck-bunny.json")
+        ("academictorrents /database.xml", "academictorrents/database.xml"), ("knaben /v2/search", "knaben/v2-search-ubuntu.json")
+        ("apibay /q.php", "apibay/q.php-ubuntu.json"), ("nyaa /", "nyaa/index-linux.xml")
+    ] {
+        let body = std.sys.Fs.read("${samples.FIXTURES}/$name")?
+        if path.starts_with("academictorrents") { body = repeated(std.text.from_utf8_lossy(body)) }
+        let _ = pages.insert(path.clone(), body)
+    }
+    Recorded { pages }
+}
+
+/// A feed with its items many times over.
+fn repeated(feed: str) -> Vec<u8> {
+    let from = feed.find("<item>") ?? return std.bytes.of_str(feed)
+    let to = feed.find("</channel>") ?? return std.bytes.of_str(feed)
+    let out = std.bytes.of_str(feed[0..from])
+    for _ in 0..CATALOG_TIMES { out.push_bytes(std.bytes.of_str(feed[from..to])) }
+    out.push_bytes(std.bytes.of_str(feed[to..feed.len()]))
+    out
+}
+
+/// A `.torrent` file that no other path has.
+fn torrent(path: str) -> Vec<u8> {
+    let name = path.replace("/", "-")
+    let out = std.bytes.of_str("d8:announce30:https://torrent.example.org/an4:infod6:lengthi6291456000e4:name${name.len()}:${name}12:piece lengthi262144e6:pieces${PIECES * 20}:")
+    for i in 0..PIECES * 20 { out.push((i % 251).to_u8()) }
+    out.push_bytes(b"ee")
+    out
+}
+
+fn Recorded.answer(r: Recorded, source: str, target: str) -> Vec<u8> {
+    let path = if core.text.split_once(target, "?") is .Some(cut) { cut.0 } else { target.clone() }
+    let body: Option<Vec<u8>> = if path.ends_with(".torrent") { .Some(torrent(path)) } else { try r.pages.get("$source $path") }
+    let status = if body.is_some() { "200 OK" } else { "404 Not Found" }
+    let whole = body ?? []
+    let out = std.bytes.of_str("HTTP/1.1 $status\r\nContent-Length: ${whole.len()}\r\n\r\n")
+    out.push_bytes(whole)
+    out
+}
+
+fn greet_all(listener: std.os.Fd, source: str, leaf: Vec<u8>, site: Recorded, wait: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        while ready(listener, .Readable) {
+            // A fork cannot own what the loop took, so it accepts for itself.
+            tasks.push(fork { greet(listener, source, leaf, site, wait) })
+            let slept: Option<()> = try std.tasks.sleep(std.time.millis(1))
+            if slept.is_none() { break }
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Waits until `fd` is ready, as long as a connection may idle.
+fn ready(fd: std.os.Fd, flag: std.sys.InterestFlag) -> bool needs { std.sys.Poll } {
+    let poll: std.sys.Poller = std.sys.Poll.open() ?? return false
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(flag)) ?? return false
+    let events: Vec<std.sys.PollEvent> = []
+    let n: Option<u64> = try std.sys.Poll.wait(mut poll, mut events, .Some(IDLE_NS))
+    n is .Some(_)
+}
+
+fn send_all(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let at: u64 = 0
+    while at < tx.len() {
+        let sent: Option<u64> = try std.sys.Net.send_from(fd, tx, at)
+        match sent { .Some(n) => at += n, .None => if !ready(fd, .Writable) { return false } }
+    }
+    tx.clear()
+    true
+}
+
+/// Reads what is there, waiting for the first byte. False at the end.
+fn receive(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !ready(fd, .Readable) { return false }
+    let got: Option<u64> = try std.sys.Net.recv_upto(fd, mut rx, 65536)
+    got is .Some(n) && n > 0
+}
+
+/// Serves one connection, and answers each of its hellos and requests after `wait`.
+fn greet(listener: std.os.Fd, source: str, leaf: Vec<u8>, site: Recorded, wait: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let fd: std.os.Fd = std.sys.Net.accept_nonblocking(listener) ?? return
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let drawn = std.sys.Random.bytes(32) ?? return
+    if drawn.len() != 32 { return }
+    // Tasks cannot share a `TlsServer`.
+    let key = tls.ServerKey.p256(SERVER_KEY) ?? return
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [tls.ServerIdentity { chain: [leaf.clone()], key }], fallback: .Some(0), alpn: ["http/1.1"] }) ?? return
+    defer server.close()
+    let hs: tls.ServerHandshake = server.handshake(tls.array32(drawn))
+    loop {
+        let stepped: Result<tls.ServerProgress, tls.Error> = try { hs.step(mut rx, mut tx)? }
+        match move stepped {
+            .Err(_) => return
+            .Ok(.Established { session, .. }) => {
+                if send_all(fd, mut tx) { talk(fd, mut session, mut rx, source, site, wait) }
+                session.abort()
+                return
+            }
+            .Ok(.NeedMore { hs: next }) => {
+                if tx.len() > 0 { std.sys.Clock.sleep(std.time.millis(wait.to_i64())) }
+                if !send_all(fd, mut tx) || !receive(fd, mut rx) {
+                    let _ = next.abort()
+                    return
+                }
+                hs = next
+            }
+        }
+    }
+}
+
+fn talk(fd: std.os.Fd, mut session: tls.Session, mut rx: std.bytes.Bytes, source: str, site: Recorded, wait: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let heard = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    loop {
+        let opened = session.open(mut rx, mut heard, mut tx) ?? return
+        match opened {
+            .PeerClosed => return
+            .NeedMore => if !receive(fd, mut rx) { return }
+            _ => ()
+        }
+        let text = std.text.from_utf8_lossy(heard.view_of())
+        if !text.contains("\r\n\r\n") { continue }
+        heard.clear()
+        let words = core.text.split(text, " ")
+        let reply = site.answer(source, if words.len() > 1 { words[1].clone() } else { "/" })
+        std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+        tx.reserve(tls.sealed_len(reply.len()))
+        if session.seal(reply, mut tx) is .Err(_) { return }
+        if !send_all(fd, mut tx) { return }
+    }
+}

@@ -1,0 +1,136 @@
+/// Builds the commands that turn a download into what a browser plays.
+namespace daemon.media.ffmpeg
+
+/// Keeps the file's own timestamps in the fragments, so a stream that starts at 50 minutes says so. `frag_discont`
+/// writes them, and `-copyts` with `-avoid_negative_ts disabled` keeps ffmpeg from moving them to zero first.
+const FRAGMENTED: str = "frag_keyframe+empty_moov+default_base_moof+frag_discont"
+
+/// Seconds between keyframes when the engine encodes the video, which is how far a seek can miss by.
+const KEYFRAME_EVERY: f64 = 2.0
+/// How much faster than it plays ffmpeg reads a file it converts, once past the burst. A browser that never pushes
+/// back on a stream, as Safari does not, would otherwise make ffmpeg convert the whole film as fast as it can.
+const READ_RATE: str = "1.5"
+/// Seconds of the file ffmpeg reads at full speed first: as much as the web player keeps ahead.
+const READ_BURST: str = "60"
+
+/// Fits the picture in 1920 by 1080.
+const FIT: str = "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p"
+
+/// The video the stream carries.
+@derive(Copy, Eq, Show)
+pub enum Picture {
+    /// The file's own, untouched.
+    Copy,
+    /// Encoded again as H.264, for a codec the browser cannot decode.
+    H264,
+}
+
+/// The encoder to use for `Picture.H264`.
+@derive(Copy, Eq, Show)
+pub enum Encoder {
+    /// Apple's hardware encoder.
+    VideoToolbox,
+    X264,
+}
+
+pub fn Encoder.of_host() -> Encoder { if std.os.macos() { .VideoToolbox } else { .X264 } }
+
+pub fn probe(url: str) -> Vec<str> {
+    ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", url.clone()]
+}
+
+/// A JPEG of the frame at `t` seconds, 240 pixels wide, written to stdout. ffmpeg reads the file on disk and not
+/// through the engine, so it cannot make the engine fetch a piece.
+pub fn thumbnail(path: str, t: f64) -> Vec<str> {
+    [
+        "-v", "error", "-nostdin", "-ss", seconds(t), "-i", "file:$path", "-frames:v", "1", "-an", "-sn", "-dn",
+        "-vf", "scale=240:-2", "-q:v", "5", "-f", "mjpeg", "pipe:1",
+    ]
+}
+
+/// Whether the ffmpeg that printed `version` for `-version` can pace its reading with a burst, which ffmpeg 6.1 and
+/// later can. A build from ffmpeg's main branch names no release, and is newer.
+pub fn paces(version: str) -> bool {
+    let named = match core.text.after(core.text.split(version, "\n")[0], "ffmpeg version ") { .Some(named) => named, .None => return false }
+    if named.starts_with("N-") { return true }
+    // A line that ends in CRLF ends before it.
+    if named.ends_with("\r") { named = named[0..named.len() - 1].clone() }
+    while named.starts_with("n") { named = named[1..named.len()].clone() }
+    let numbers: Vec<u32> = []
+    for part in core.text.split(named.replace("-", ".").replace(" ", "."), ".") {
+        match core.text.parse_u32(part) { .Some(n) => numbers.push(n), .None => break }
+        if numbers.len() == 2 { return numbers[0] > 6 || numbers[0] == 6 && numbers[1] >= 1 }
+    }
+    numbers.len() == 1 && numbers[0] > 6
+}
+
+/// A fragmented MP4 of the file at `url` from `t` seconds on, written to stdout: its video, and `audio` as AAC. With
+/// `paced`, ffmpeg reads no faster than the video plays, past a burst.
+pub fn stream(url: str, media: daemon.media.Media, t: f64, audio: Option<u32>, picture: Picture, encoder: Encoder, paced: bool) -> Vec<str> {
+    let args = opening(url, t, paced)
+    if media.video is .Some(video) {
+        add(mut args, ["-map", "0:${video.stream}"])
+        match picture {
+            .Copy => {
+                add(mut args, ["-c:v", "copy"])
+                if video.codec == "hevc" { add(mut args, ["-tag:v", "hvc1"]) }
+            }
+            .H264 => {
+                let between = std.f64.max(std.f64.round((video.fps ?? 24.0) * KEYFRAME_EVERY), 1.0)
+                add(mut args, ["-vf", FIT, "-g", daemon.media.decimal(between)])
+                match encoder {
+                    .VideoToolbox => add(mut args, ["-c:v", "h264_videotoolbox", "-profile:v", "high", "-b:v", bitrate(video.height)]),
+                    .X264 => add(mut args, ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-profile:v", "high"]),
+                }
+            }
+        }
+    }
+    if media.audio_track(audio) is .Some(track) {
+        add(mut args, ["-map", "0:${track.stream}"])
+        if track.codec == "aac" { add(mut args, ["-c:a", "copy"]) } else { add(mut args, ["-c:a", "aac", "-ac", "2", "-b:a", "192k"]) }
+    }
+    // A chapter list would become a third track, which a Media Source buffer refuses.
+    add(mut args, ["-map_chapters", "-1", "-map_metadata", "-1", "-avoid_negative_ts", "disabled"])
+    add(mut args, ["-movflags", FRAGMENTED, "-f", "mp4", "pipe:1"])
+    args
+}
+
+/// WebVTT of the subtitle track `stream` of the file at `url` from `t` seconds on, on the file's own timeline. With
+/// `paced`, ffmpeg reads no faster than the video plays, past a burst.
+pub fn embedded_subtitles(url: str, stream: u32, t: f64, paced: bool) -> Vec<str> {
+    let args = opening(url, t, paced)
+    add(mut args, ["-map", "0:$stream", "-c:s", "webvtt", "-avoid_negative_ts", "disabled"])
+    add(mut args, ["-flush_packets", "1", "-f", "webvtt", "pipe:1"])
+    args
+}
+
+/// WebVTT of a subtitle file read from stdin. `format` is ffmpeg's name for what the file is, when its name says.
+pub fn subtitle_file(format: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["-v", "error"]
+    if format is .Some(format) { add(mut args, ["-f", format.clone()]) }
+    add(mut args, ["-i", "pipe:0", "-c:s", "webvtt", "-f", "webvtt", "pipe:1"])
+    args
+}
+
+/// ffmpeg's name for the format of a subtitle file, by its extension.
+pub fn subtitle_format(name: str) -> Option<str> {
+    let t = core.FileType.of(name)?
+    if t.kind == Option.Some(core.FileKind.Subtitle) { .Some(t.ffmpeg?.text()) } else { .None }
+}
+
+/// The arguments before the output's: where to start, how fast to read, and what.
+fn opening(url: str, t: f64, paced: bool) -> Vec<str> {
+    let args: Vec<str> = ["-v", "error", "-nostdin"]
+    // A conversion from the start has no seek: a seek reads the file's index, which a Matroska file keeps at its
+    // end, and playing from the beginning would wait for the last piece of the download.
+    if std.f64.is_finite(t) && t > 0.0 { add(mut args, ["-ss", seconds(t)]) }
+    if paced { add(mut args, ["-readrate", READ_RATE, "-readrate_initial_burst", READ_BURST]) }
+    add(mut args, ["-copyts", "-i", url.clone()])
+    args
+}
+
+fn bitrate(height: u32) -> str { if height <= 480 { "2M" } else if height <= 720 { "4M" } else { "8M" } }
+
+fn seconds(t: f64) -> str { std.text.fmt_f64_fixed_ties_even(if std.f64.is_finite(t) && t > 0.0 { t } else { 0.0 }, 3) }
+
+fn add(mut args: Vec<str>, more: [str]) { for i in 0..more.len { args.push(more[i].clone()) } }

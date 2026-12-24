@@ -1,0 +1,110 @@
+/// Putting words and marks on a screen. Positions wrap like 0.8.1's do, and what falls outside is not drawn.
+namespace tui.view
+
+pub fn fg(c: tui.draw.Color) -> tui.draw.Style { tui.draw.Style { fg: c } }
+
+pub fn bold(c: tui.draw.Color) -> tui.draw.Style { tui.draw.Style { fg: c, bold: true } }
+
+/// Writes `text` from `x` in at most `max` cells, with an ellipsis when it is cut. Returns the cells it takes.
+pub fn put(mut buf: tui.draw.Buffer, x: u16, y: u16, max: u16, text: str, style: tui.draw.Style) -> u16 {
+    if max == 0 || y >= buf.height || x >= buf.width { return 0 }
+    let room = std.num.min(max, buf.width - x).to_u64()
+    let shown = tui.format.ellipsize(text, room)
+    buf.write(x, y, shown, room, style)
+    tui.format.width(shown).to_u16()
+}
+
+/// Writes `text` so that it ends before `right`. Returns where it starts.
+pub fn put_right(mut buf: tui.draw.Buffer, right: u16, y: u16, text: str, style: tui.draw.Style) -> u16 {
+    let x = tui.layout.less(right, tui.format.width(text).to_u16())
+    put(mut buf, x, y, right - x, text, style)
+    x
+}
+
+@overflow(wrap)
+pub fn spans(mut buf: tui.draw.Buffer, x: u16, y: u16, max: u16, parts: Vec<(str, tui.draw.Style)>) -> u16 {
+    let used: u16 = 0
+    for p in parts { used += put(mut buf, x + used, y, tui.layout.less(max, used), p.0, p.1) }
+    used
+}
+
+@overflow(wrap)
+pub fn spans_width(parts: Vec<(str, tui.draw.Style)>) -> u16 {
+    let sum: u16 = 0
+    for p in parts { sum += tui.format.width(p.0).to_u16() }
+    sum
+}
+
+pub fn spans_right(mut buf: tui.draw.Buffer, right: u16, y: u16, parts: Vec<(str, tui.draw.Style)>) -> u16 {
+    let w = spans_width(parts)
+    let x = tui.layout.less(right, w)
+    spans(mut buf, x, y, w, parts)
+    x
+}
+
+/// A blank page.
+pub fn paper(width: u16, height: u16) -> tui.draw.Buffer {
+    let blank = tui.draw.Cell { fg: tui.theme.TEXT, bg: tui.theme.PAPER }
+    tui.draw.Buffer { width, height, cells: std.Vec.filled(width.to_u64() * height.to_u64(), blank) }
+}
+
+/// Writes a word in the margin, where there is one.
+pub fn margin(mut buf: tui.draw.Buffer, at: tui.layout.Indent, y: u16, text: str, style: tui.draw.Style) {
+    if at.margin is .Some(edge) { let _ = put_right(mut buf, edge + 1, y, text, style) }
+}
+
+/// Marks the row the cursor is on.
+pub fn mark(mut buf: tui.draw.Buffer, at: tui.layout.Indent, y: u16) { let _ = put(mut buf, at.mark, y, 1, "●", fg(tui.theme.ACTION)) }
+
+/// Says that a list goes on past `y`, unless the row there is marked.
+pub fn arrow(mut buf: tui.draw.Buffer, at: tui.layout.Indent, y: u16, glyph: str) {
+    if buf.symbol(at.mark, y) == "│" { let _ = put(mut buf, at.mark, y, 1, glyph, fg(tui.theme.PENCIL)) }
+}
+
+pub fn rule(mut buf: tui.draw.Buffer, at: tui.layout.Indent, top: u16, bottom: u16) {
+    for y in top..bottom { put(mut buf, at.mark, y, 1, "│", fg(tui.theme.RULE)) }
+}
+
+/// The search line: the words typed or a hint, and on the right a status, `long` where it fits beside the words
+/// and `short` where it does not. Returns where the caret goes while typing.
+@overflow(wrap)
+pub fn search_box(
+    mut buf: tui.draw.Buffer,
+    screen: tui.layout.Screen,
+    input: tui.Input,
+    focused: bool,
+    hint: str,
+    long: Vec<(str, tui.draw.Style)>,
+    short: Vec<(str, tui.draw.Style)>,
+) -> Option<tui.draw.Position> {
+    let at = screen.at
+    let y = tui.layout.SEARCH
+    margin(mut buf, at, y, "search", fg(tui.theme.PENCIL))
+    if focused { mark(mut buf, at, y) } else { rule(mut buf, at, y, y + 1) }
+    let left = tui.format.width(if input.text.is_empty() { hint } else { input.text }).to_u16()
+    let room = screen.right - at.content
+    let long_fits = left + 3 + spans_width(long) <= room
+    let used = if long_fits { spans_width(long) } else { spans_width(short) }
+    spans_right(mut buf, screen.right, y, if long_fits { long } else { short })
+    let x = at.content
+    if used > 0 { room = tui.layout.less(room, used + 3) }
+    if input.text.is_empty() {
+        put(mut buf, x, y, room, hint, fg(tui.theme.PENCIL))
+        return if focused { .Some(tui.draw.Position { x, y }) } else { .None }
+    }
+    if !focused {
+        put(mut buf, x, y, room, input.text, fg(tui.theme.INK))
+        return .None
+    }
+    // The words scroll so that the caret is in the box.
+    let before = tui.format.width(input.text[0..input.caret_byte()]).to_u16()
+    let skip = tui.layout.less(before, tui.layout.less(room, 1))
+    let from: u64 = 0
+    let cells: u16 = 0
+    while cells < skip && from < input.text.len() {
+        cells += tui.format.char_width(std.text.scalar_at(input.text, from)).to_u16()
+        from += std.text.scalar_len(std.text.byte(input.text, from))
+    }
+    put(mut buf, x, y, room, input.text[from..input.text.len()], fg(tui.theme.INK))
+    .Some(tui.draw.Position { x: x + before - skip, y })
+}

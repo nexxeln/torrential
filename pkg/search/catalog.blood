@@ -1,0 +1,439 @@
+/// Films and series from Cinemeta, the catalog Stremio uses, and from IMDb's suggestions, read into the core catalog
+/// types. A search asks both, since IMDb finds what Cinemeta's search misses, such as short films. Details come from
+/// Cinemeta.
+///
+/// Details and pictures are kept under the cache folder, so a title page opens from disk and a picture is fetched
+/// once. Picture addresses come only from Cinemeta's and IMDb's answers and never leave this module: callers name a
+/// picture by title ID and kind.
+namespace search
+
+const CINEMETA: str = "https://v3-cinemeta.strem.io/"
+const ANILIST: str = "https://graphql.anilist.co/"
+const WIKIDATA: str = "https://www.wikidata.org/w/api.php"
+/// A play waits this long at most for an anime's other names, and goes on without them.
+const ALIASES_WITHIN: u64 = 3_000_000_000
+const LARGEST_ALIASES: u64 = 256 << 10
+/// How long an anime's other names stay fresh, and how long it is before a title AniList does not know is asked for
+/// again.
+const ALIASES_FOR: u64 = 30 * DAY
+const NO_ALIASES_FOR: u64 = DAY
+const ALIASES_BUDGET: u64 = 1 << 20
+/// The genre Cinemeta gives every anime. Only such a title is looked up on AniList.
+const ANIMATION: str = "Animation"
+const LARGEST_LANGUAGES: u64 = 64 << 10
+/// How long a title's languages stay fresh, and how long it is before one Wikidata does not know is asked for again.
+const LANGUAGES_FOR: u64 = 30 * DAY
+const NO_LANGUAGES_FOR: u64 = DAY
+const LANGUAGES_BUDGET: u64 = 1 << 20
+const LOOKUP_WITHIN: u64 = 8_000_000_000
+const LARGEST_LISTING: u64 = 1 << 20
+/// A long-running series lists thousands of episodes.
+const LARGEST_DETAILS: u64 = 8 << 20
+const LARGEST_PICTURE: u64 = 5 << 20
+const PICTURES_BUDGET: u64 = 256 << 20
+/// What the kept details of titles may take, four times the largest a title may have. Past it the oldest go first.
+const DETAILS_BUDGET: u64 = 32 << 20
+const MISS_FOR: u64 = DAY
+/// Titles remembered from searches. Past this many the memory starts over.
+const LISTED_MOST: u64 = 4096
+
+/// How long a title's details stay fresh: a film rarely changes, and a series gains episodes.
+fn fresh_for(kind: core.TitleKind) -> u64 { match kind { .Film => 30 * DAY, .Series => DAY } }
+
+/// A picture of a title, as bytes a browser shows.
+@derive(Eq, Show)
+pub struct Picture { pub bytes: Vec<u8>, pub format: ImageFormat }
+
+@derive(Copy, Eq, Show)
+pub enum ImageFormat { Jpeg, Png, Webp }
+
+/// The format `bytes` start like. None for anything that is not a JPEG, PNG, or WebP picture.
+pub fn ImageFormat.of(bytes: [u8]) -> Option<ImageFormat> {
+    if starts(bytes, 0, b"\xff\xd8\xff") { return .Some(.Jpeg) }
+    if starts(bytes, 0, b"\x89PNG\r\n\x1a\n") { return .Some(.Png) }
+    if starts(bytes, 0, b"RIFF") && starts(bytes, 8, b"WEBP") { .Some(.Webp) } else { .None }
+}
+
+fn starts(bytes: [u8], at: u64, with: [u8]) -> bool {
+    if bytes.len < at + with.len { return false }
+    for i in 0..with.len { if bytes[at + i] != with[i] { return false } }
+    true
+}
+
+pub fn ImageFormat.mime(f: ImageFormat) -> str { match f { .Jpeg => "image/jpeg", .Png => "image/png", .Webp => "image/webp" } }
+
+/// Why a title has no picture of a kind. Each is remembered for a day.
+@derive(Eq, Show)
+enum Lack { Unnamed, Status(u16), Elsewhere, NotImage, TooLarge }
+
+fn Lack.error(l: Lack, id: core.TitleId, kind: core.ArtKind) -> core.Error {
+    let what = match kind { .Poster => "poster", .Background => "background", .Logo => "logo", .Thumbnail(e) => "season ${e.season} episode ${e.episode} picture" }
+    let id = id.text()
+    core.Error.new(.NotFound, match l {
+        .Unnamed => "Cinemeta names no $what for $id",
+        .Status(status) => "the $what for $id is gone: HTTP $status",
+        .Elsewhere => "the $what for $id is on a host pictures are not fetched from",
+        .NotImage => "the $what for $id is not a JPEG, PNG, or WebP picture",
+        .TooLarge => "the $what for $id is larger than ${LARGEST_PICTURE >> 20} MiB",
+    })
+}
+
+/// What a search said of a title: its kind and where its poster is.
+@derive(Eq, Show)
+struct Remarks { kind: core.TitleKind, poster: Option<std.url.Url> }
+
+/// Cinemeta and IMDb's suggestions, behind the core catalog types.
+pub struct Catalog {
+    picture_from: PictureFrom
+    cinemeta: std.url.Url
+    imdb: std.url.Url
+    anilist: std.url.Url
+    wikidata: std.url.Url
+    online: bool
+    store: Store
+    /// The kind and poster address of each title recent searches listed, by its ID.
+    listed: std.sync.Mutex<std.BTreeMap<str, Remarks>>
+}
+
+/// Fails with `usage` when an endpoint is not a URL.
+pub fn Catalog.new(config: CatalogConfig) -> Catalog fails { core.Error } {
+    let cinemeta = endpoint(config.endpoint ?? CINEMETA, "catalog")?
+    let mirror: Option<str> = if config.endpoint.is_some() && !cinemeta.host.is_empty() && !is_address(cinemeta.host) { .Some(cinemeta.host.clone()) } else { .None }
+    let imdb = endpoint(config.imdb_endpoint ?? imdb.BASE, "IMDb")?
+    let anilist = plain_endpoint(config.anilist_endpoint ?? ANILIST, "AniList")?
+    let wikidata = plain_endpoint(config.wikidata_endpoint ?? WIKIDATA, "Wikidata")?
+    Catalog {
+        picture_from: PictureFrom { mirror }, cinemeta, imdb, anilist, wikidata, online: config.online, store: Store.new(config.cache_dir)
+        listed: std.sync.Mutex.new<std.BTreeMap<str, Remarks>>(std.BTreeMap.new())
+    }
+}
+
+fn plain_endpoint(url: str, name: str) -> std.url.Url fails { core.Error } {
+    parse_url(url) ?? fail core.Error.new(.Usage, "the $name endpoint is not a URL: ${url_fault(url)}")
+}
+
+pub fn Catalog.close(move c: Catalog) {
+    let Catalog { store, listed, .. } = c
+    Store.close(move store)
+    let _ = std.sync.Mutex.into_inner(move listed)
+}
+
+/// False when title lookups are off, and the catalog answers only from what it keeps.
+pub fn Catalog.online(c: Catalog) -> bool { c.online }
+
+/// Films and series named like `words`: the films and series IMDb suggests, in IMDb's order, then those Cinemeta lists
+/// that IMDb did not. Of Cinemeta's, titles whose normalized name is the words come first, then the rest, each group in
+/// Cinemeta's order with films and series in turn. When any title's name holds every word, only those are listed.
+/// Answers when IMDb or either of Cinemeta's listings does. Empty when turned off.
+pub fn Catalog.search(c: Catalog, words: str) -> Vec<core.TitleCard> needs { Web, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    if !c.online || trim(words).is_empty() { return [] }
+    let until = std.sys.Clock.now() + LOOKUP_WITHIN
+    let got: (Result<Vec<Listed>, FetchError>, Result<Vec<Listed>, FetchError>, Result<Vec<Listed>, FetchError>) = scope {
+        let suggested = fork { c.suggested(words, until) }
+        let films = fork { c.listing(.Film, words, until) }
+        let series = fork { c.listing(.Series, words, until) }
+        (std.tasks.Task.join_ok(move suggested), std.tasks.Task.join_ok(move films), std.tasks.Task.join_ok(move series))
+    }
+    if got.0 is .Err(e) { if got.1 is .Err(_) && got.2 is .Err(_) { fail cannot("search IMDb or Cinemeta", e) } }
+    c.remember(holding(words, one_list(or_none(got.0), by_name(words, or_none(got.1), or_none(got.2)))))
+}
+
+fn or_none(r: Result<Vec<Listed>, FetchError>) -> Vec<Listed> { match r { .Ok(all) => all.clone(), .Err(_) => [] } }
+
+/// The titles of `card`'s kind under its normalized name, `card` among them, in the order a search lists them, IMDb's
+/// first. Whoever plays `card` tells from this whether another title shares its name and which one is listed first.
+/// Empty when turned off.
+pub fn Catalog.namesakes(c: Catalog, card: core.TitleCard) -> Vec<core.TitleCard> needs { Web, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    if !c.online { return [] }
+    let until = std.sys.Clock.now() + LOOKUP_WITHIN
+    let got: (Result<Vec<Listed>, FetchError>, Result<Vec<Listed>, FetchError>) = scope {
+        let suggested = fork { c.suggested(card.name, until) }
+        let listed = fork { c.listing(card.kind, card.name, until) }
+        (std.tasks.Task.join_ok(move suggested), std.tasks.Task.join_ok(move listed))
+    }
+    if got.0 is .Err(e) { if got.1 is .Err(_) { fail cannot("search IMDb or Cinemeta", e) } }
+    let name = core.normalized(card.name)
+    [other.clone() for other in c.remember(one_list(or_none(got.0), or_none(got.1))) if other.kind == card.kind && core.normalized(other.name) == name]
+}
+
+/// The other names the releases of the anime `details` describes go by, as AniList has them: its romaji and English
+/// titles, such as `Sousou no Frieren`, less its own name. None for a title that is not animation, one AniList does not
+/// know, and whenever AniList does not answer in 3 seconds, so a play never fails or waits long for them. Kept for 30
+/// days, and a title AniList does not know is asked for again after a day. Turned off, only what is kept answers.
+pub fn Catalog.anime(c: Catalog, details: core.TitleDetails) -> Option<Vec<str>> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !details.genres.contains(ANIMATION) { return .None }
+    let name = "$ALIASES/${details.card.id.text()}.json"
+    let stale: Option<Vec<str>> = .None
+    if c.store.get(name) is .Some(kept) {
+        let read: Result<Option<Vec<str>>, std.json.Bad> = try { core.json.decode_bytes<Option<Vec<str>>>(kept.bytes)? }
+        if read is .Ok(names) {
+            if kept.age() < (if names.is_some() { ALIASES_FOR } else { NO_ALIASES_FOR }) { return names.clone() }
+            stale = names.clone()
+        }
+    }
+    if !c.online { return stale }
+    let asked: Result<Reply, FetchError> = try {
+        fetch_once(Ask { url: c.anilist.clone(), agent: .Browser, json: .Some(anilist.question(details.card.name)), cap: LARGEST_ALIASES, until: std.sys.Clock.now() + ALIASES_WITHIN })?
+    }
+    let body: Vec<u8> = match asked { .Ok(r) => r.body.clone(), .Err(_) => return stale }
+    let read: Result<Option<Vec<str>>, Unread> = try { anilist.aliases(body, details.card)? }
+    let names: Option<Vec<str>> = match read { .Ok(names) => names.clone(), .Err(_) => return stale }
+    let _ = c.store.put(name, std.bytes.of_str(core.json.encode(names)))
+    c.store.trim(ALIASES, ALIASES_BUDGET)
+    names
+}
+
+/// The languages the title `details` describes was made in, as Wikidata has them. Waits at most `within` nanoseconds, so
+/// a play never fails or waits long for them. Of a title in English and other languages it is English when the title is
+/// from an English-speaking country, and the others when it is not. When Wikidata does not know or answer, a title from
+/// an English-speaking country is in English, and any other's languages are empty. Kept for 30 days, and a title
+/// Wikidata does not know is asked for again after a day. Turned off, only what is kept answers.
+pub fn Catalog.languages(c: Catalog, details: core.TitleDetails, within: u64) -> Vec<core.Language> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let english = !details.countries.is_empty()
+    let known = c.known_languages(details.card.id, within)
+    let spoken: Vec<core.Language> = [l.clone() for l in known if l.is_english()]
+    if !spoken.is_empty() {
+        return if english || known.len() == 1 { [spoken[0].clone()] } else { [l.clone() for l in known if !l.is_english()] }
+    }
+    if known.is_empty() && english { if core.Language.from_locale("en") is .Some(l) { return [l] } }
+    known
+}
+
+fn Catalog.known_languages(c: Catalog, id: core.TitleId, within: u64) -> Vec<core.Language> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let name = "$LANGUAGES/${id.text()}.json"
+    let stale: Vec<core.Language> = []
+    if c.store.get(name) is .Some(kept) {
+        let read: Option<Vec<core.Language>> = try core.json.decode_bytes<Vec<core.Language>>(kept.bytes)
+        if read is .Some(languages) {
+            if kept.age() < (if languages.is_empty() { NO_LANGUAGES_FOR } else { LANGUAGES_FOR }) { return languages.clone() }
+            stale = languages.clone()
+        }
+    }
+    if !c.online { return stale }
+    let languages: Vec<core.Language> = c.ask_languages(id, std.sys.Clock.now() + within) ?? return stale
+    let _ = c.store.put(name, std.bytes.of_str(core.json.encode(languages)))
+    c.store.trim(LANGUAGES, LANGUAGES_BUDGET)
+    languages
+}
+
+/// None when Wikidata does not answer by `until`.
+fn Catalog.ask_languages(c: Catalog, id: core.TitleId, until: u64) -> Option<Vec<core.Language>> needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    let found: Result<Option<str>, Unread> = try { wikidata.item(c.ask_wikidata(wikidata.item_question(id), until) ?? return .None)? }
+    let item: str = match found { .Ok(.Some(item)) => item.clone(), .Ok(.None) => return .Some([]), .Err(_) => return .None }
+    try wikidata.languages(c.ask_wikidata(wikidata.languages_question(item), until) ?? return .None)
+}
+
+fn Catalog.ask_wikidata(c: Catalog, question: Vec<(str, str)>, until: u64) -> Option<Vec<u8>> needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    try fetch(Ask { url: with_query(c.wikidata, question), agent: .Named, cap: LARGEST_LANGUAGES, until })
+}
+
+/// From disk while fresh, a film for 30 days and a series for 1 day. A stale copy answers when Cinemeta does not. Turned
+/// off, only a kept copy answers.
+pub fn Catalog.title(c: Catalog, id: core.TitleId) -> core.TitleDetails needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    c.described(id)?.details
+}
+
+/// The copy of a title's details kept on this machine, however old, without asking Cinemeta.
+pub fn Catalog.kept_title(c: Catalog, id: core.TitleId) -> Option<core.TitleDetails> needs { std.sys.Fs, std.sys.Clock } {
+    match c.kept(id) { .Some(k) => .Some(k.described.details.clone()), .None => .None }
+}
+
+/// A picture Cinemeta named for this title, fetched once and kept. Only from an `https` address on a host the catalogs
+/// keep pictures on, at most 5 MiB, and only bytes that start like JPEG, PNG, or WebP.
+pub fn Catalog.art(c: Catalog, id: core.TitleId, kind: core.ArtKind) -> Picture needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let name = picture_name(id, kind)
+    if c.store.get(name) is .Some(kept) {
+        if ImageFormat.of(kept.bytes) is .Some(format) {
+            c.store.touch(name)
+            return Picture { bytes: kept.bytes.clone(), format }
+        }
+    }
+    let missed = "$name.miss"
+    if c.store.get(missed) is .Some(miss) { if miss.age() < MISS_FOR { fail core.Error.new(.NotFound, std.text.from_utf8_lossy(miss.bytes)) } }
+    if !c.online { fail turned_off("the picture for ${id.text()} is not kept on this machine") }
+    let lack: Lack = match c.address(id, kind)? {
+        .None => .Unnamed,
+        .Some(url) => if !c.picture_from.allows(url) { .Elsewhere } else {
+            let got: Result<Vec<u8>, FetchError> = try {
+                fetch(Ask { url: url.clone(), agent: .Browser, reach: .Pictures(c.picture_from.clone()), cap: LARGEST_PICTURE, until: std.sys.Clock.now() + LOOKUP_WITHIN })?
+            }
+            match got {
+                .Ok(bytes) => {
+                    if ImageFormat.of(bytes) is .Some(format) {
+                        let _ = c.store.put(name, bytes)
+                        c.store.trim(PICTURES, PICTURES_BUDGET)
+                        return Picture { bytes: bytes.clone(), format }
+                    }
+                    .NotImage
+                }
+                .Err(.TooLarge(_)) => .TooLarge,
+                .Err(e) => {
+                    let status: u16 = match e { .Status(s) => s, _ => 0 }
+                    if status >= 300 && status < 400 { .Elsewhere } else if status >= 400 && status < 500 { .Status(status) } else { fail cannot("fetch a picture for ${id.text()}", e) }
+                }
+            }
+        },
+    }
+    let error = lack.error(id, kind)
+    let _ = c.store.put(missed, std.bytes.of_str(error.message))
+    fail error
+}
+
+/// IMDb's films and series for `words`, in its order.
+fn Catalog.suggested(c: Catalog, words: str, until: u64) -> Result<Vec<Listed>, FetchError> needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    try { imdb.listed(imdb.suggestions(c.imdb, as_asked(words), until)?) }
+}
+
+/// Cinemeta's titles of `kind` for `words`.
+fn Catalog.listing(c: Catalog, kind: core.TitleKind, words: str, until: u64) -> Result<Vec<Listed>, FetchError> needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let url = at(c.cinemeta, "catalog/${cinemeta.segment(kind)}/top/search=${percent_all(as_asked(words))}.json")
+        let body = fetch(Ask { url, agent: .Browser, cap: LARGEST_LISTING, until })?
+        cinemeta.listing(body, kind) catch { e => fail FetchError.Decode(e.why.clone()) }
+    }
+}
+
+/// The cards of `listed`, remembering each title's kind and poster address so its details and poster need no second
+/// search.
+fn Catalog.remember(c: Catalog, listed: Vec<Listed>) -> Vec<core.TitleCard> {
+    c.listed.with { mut kept => 
+        if kept.len() + listed.len() > LISTED_MOST { kept.clear() }
+        for l in listed { kept.insert(l.card.id.text(), Remarks { kind: l.card.kind, poster: l.poster.clone() }) }
+    }
+    [l.card.clone() for l in listed]
+}
+
+/// A title as Cinemeta described it, and how long ago.
+struct KeptTitle { age: u64, described: cinemeta.Described }
+
+fn Catalog.described(c: Catalog, id: core.TitleId) -> cinemeta.Described needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let kept: Option<cinemeta.Described> = .None
+    if c.kept(id) is .Some(k) {
+        if k.age < fresh_for(k.described.details.card.kind) { return k.described.clone() }
+        kept = .Some(k.described.clone())
+    }
+    if !c.online { return kept ?? fail turned_off("${id.text()} is not kept on this machine") }
+    let kind: Option<core.TitleKind> = match kept { .Some(d) => .Some(d.details.card.kind), .None => match c.remarks(id) { .Some(r) => .Some(r.kind), .None => .None } }
+    let fetched: Result<Option<(Vec<u8>, cinemeta.Described)>, FetchError> = try { c.fetch_described(id, kind)? }
+    match fetched {
+        .Ok(.Some(got)) => {
+            c.keep_details(id, got.0)
+            got.1.clone()
+        }
+        .Ok(.None) => kept ?? fail core.Error.new(.NotFound, "Cinemeta has no film or series ${id.text()}"),
+        .Err(e) => kept ?? fail cannot("look up ${id.text()} on Cinemeta", e),
+    }
+}
+
+/// Keeps `id`'s details as Cinemeta answered them, and drops the oldest kept past the budget.
+fn Catalog.keep_details(c: Catalog, id: core.TitleId, body: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = c.store.put(details_name(id), body)
+    c.store.trim(TITLES, DETAILS_BUDGET)
+}
+
+/// The kept copy of a title's details and its age.
+fn Catalog.kept(c: Catalog, id: core.TitleId) -> Option<KeptTitle> needs { std.sys.Fs, std.sys.Clock } {
+    let kept: Kept = c.store.get(details_name(id)) ?? return .None
+    let read: Result<Option<cinemeta.Described>, Unread> = try { cinemeta.described(kept.bytes, id)? }
+    match read { .Ok(.Some(described)) => .Some(KeptTitle { age: kept.age(), described: described.clone() }), _ => .None }
+}
+
+/// Asks Cinemeta for `id` as `kind`, or when the kind is not known as a series and then as a film. Asked first as a film,
+/// Cinemeta answers some series with another film's details.
+fn Catalog.fetch_described(c: Catalog, id: core.TitleId, kind: Option<core.TitleKind>) -> Option<(Vec<u8>, cinemeta.Described)>
+    needs { Web, std.sys.Clock, std.tasks.Tasks } fails { FetchError } {
+    let kinds: Vec<core.TitleKind> = match kind { .Some(k) => [k], .None => [.Series, .Film] }
+    let until = std.sys.Clock.now() + LOOKUP_WITHIN
+    for kind in kinds {
+        let url = at(c.cinemeta, "meta/${cinemeta.segment(kind)}/${id.text()}.json")
+        let got: Result<Vec<u8>, FetchError> = try { fetch(Ask { url, agent: .Browser, cap: LARGEST_DETAILS, until })? }
+        let body: Vec<u8> = match got { .Ok(body) => body.clone(), .Err(.Status(404)) => continue, .Err(e) => fail e.clone() }
+        let described: Option<cinemeta.Described> = cinemeta.described(body, id) catch { e => fail FetchError.Decode(e.why.clone()) }
+        if described is .Some(d) { return .Some((body, d.clone())) }
+    }
+    .None
+}
+
+/// Where Cinemeta says a picture is: a poster a search named, or else what the title's details name. A stale copy of the
+/// details names pictures well enough.
+fn Catalog.address(c: Catalog, id: core.TitleId, kind: core.ArtKind) -> Option<std.url.Url> needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    if kind == core.ArtKind.Poster { if c.remarks(id) is .Some(r) { if r.poster is .Some(url) { return .Some(url.clone()) } } }
+    if c.kept(id) is .Some(k) { return k.described.pictures.address(kind) }
+    c.described(id)?.pictures.address(kind)
+}
+
+fn Catalog.remarks(c: Catalog, id: core.TitleId) -> Option<Remarks> { c.listed.with { mut kept => kept.get_cloned(id.text()) } }
+
+/// `words` as they are asked for: lowercase with single spaces, so the same words make the same request.
+fn as_asked(words: str) -> str { core.text.lower(core.text.join(core.text.split_space(words), " ")) }
+
+/// Titles whose normalized name is `words` first, then the rest. Each group keeps Cinemeta's order, taking films and
+/// series in turn. A title listed twice stays where it first appears.
+fn by_name(words: str, films: Vec<Listed>, series: Vec<Listed>) -> Vec<Listed> {
+    let wanted = core.normalized(words)
+    let turns: Vec<Listed> = []
+    for i in 0..std.num.max<u64>(films.len(), series.len()) {
+        if i < films.len() { turns.push(films[i].clone()) }
+        if i < series.len() { turns.push(series[i].clone()) }
+    }
+    let all = each_once(turns)
+    let out: Vec<Listed> = [l.clone() for l in all if core.normalized(l.card.name) == wanted]
+    for l in all { if core.normalized(l.card.name) != wanted { out.push(l.clone()) } }
+    out
+}
+
+fn each_once(all: Vec<Listed>) -> Vec<Listed> {
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let out: Vec<Listed> = []
+    for l in all {
+        if seen.contains(l.card.id.text()) { continue }
+        seen.insert(l.card.id.text(), true)
+        out.push(l.clone())
+    }
+    out
+}
+
+/// The titles of `listed` whose names hold every word of `words`: a word of the name starts with it, or it is the title's
+/// year. All of `listed` when none does, as for misspelled words, which IMDb's suggestions still guess at.
+fn holding(words: str, listed: Vec<Listed>) -> Vec<Listed> {
+    let wanted = core.text.split(core.normalized(words), " ")
+    let held: Vec<Listed> = [l.clone() for l in listed if has_words(l.card, wanted)]
+    if held.is_empty() { listed.clone() } else { held }
+}
+
+fn has_words(card: core.TitleCard, wanted: Vec<str>) -> bool {
+    let name = core.text.split(core.normalized(card.name), " ")
+    let year = match card.year { .Some(y) => "$y", .None => " " }
+    for word in wanted { if word != year && !name.any({ named => named.starts_with(word) }) { return false } }
+    true
+}
+
+/// IMDb's titles in IMDb's order, then Cinemeta's others in Cinemeta's. A title both list keeps IMDb's place and card, and
+/// Cinemeta's poster when IMDb names none.
+fn one_list(from_imdb: Vec<Listed>, from_cinemeta: Vec<Listed>) -> Vec<Listed> {
+    let rest = from_cinemeta.clone()
+    let out: Vec<Listed> = []
+    for l in from_imdb {
+        let listed = l.clone()
+        if rest.find_index({ other => other.card.id == l.card.id }) is .Some(i) {
+            if listed.poster.is_none() { listed.poster = rest[i].poster.clone() }
+            let _: Option<Listed> = try rest.remove(i)
+        }
+        out.push(listed)
+    }
+    for l in rest { out.push(l.clone()) }
+    each_once(out)
+}
+
+fn details_name(id: core.TitleId) -> str { "$TITLES/${id.text()}.json" }
+
+fn picture_name(id: core.TitleId, kind: core.ArtKind) -> str {
+    let kind = match kind { .Poster => "poster", .Background => "background", .Logo => "logo", .Thumbnail(e) => "s${e.season}e${e.episode}" }
+    "$PICTURES/${id.text()}.$kind"
+}
+
+fn turned_off(why: str) -> core.Error {
+    core.Error.new(.Usage, "title lookups are off in config.yaml, and $why").hinted("turn title lookups on in config.yaml")
+}
+
+fn cannot(what: str, e: FetchError) -> core.Error { core.Error.new(.FetchFailed, "cannot $what: ${e.reason()}").hinted("try again in a moment") }

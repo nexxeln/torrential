@@ -1,0 +1,371 @@
+/// config.yaml: what it holds, and the parts of it `torrential setup`, `server` and `indexers` rewrite.
+namespace daemon.config
+
+pub struct Config {
+    pub downloads: Option<str> = .None
+    pub search: search.SearchConfig = search.SearchConfig {}
+    pub file: Option<str> = .None
+    pub preferences: core.Preferences = core.Preferences {}
+    pub updates: Policy = .Auto
+    pub player: Option<daemon.player.Choice> = .None
+    pub subtitles: search.SubtitleConfig = search.SubtitleConfig {}
+    pub catalog: search.CatalogConfig = search.CatalogConfig {}
+    /// The engine fetches a pinned ffmpeg when none is installed and a file needs converting.
+    pub fetch_ffmpeg: bool = true
+    /// The most torrential's plays folder holds before the plays watched longest ago leave it.
+    pub plays_max: u64 = PLAYS_MAX
+    pub exposure: daemon.Exposure = daemon.Exposure {}
+    /// The network interface, such as a VPN's `wg0`, that every torrent socket is bound to. The web app,
+    /// pairing and casting stay on every network.
+    pub torrent_interface: Option<str> = .None
+}
+
+pub const PLAYS_MAX: u64 = 21_474_836_480
+
+/// What `updates:` in config.yaml asks for.
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
+pub enum Policy {
+    /// Show a notice when a newer version is available.
+    Notify,
+    /// Install newer versions in the background, and switch to them when nothing is playing.
+    Auto,
+    /// Never check for newer versions.
+    Off,
+}
+
+pub fn Policy.word(p: Policy) -> str { core.codec.word(p) }
+
+/// Where an indexer's API key is.
+@derive(Eq)
+pub enum Key {
+    None,
+    /// `api_key`, in config.yaml itself.
+    Inline(core.ApiKey),
+    /// `api_key_env`: the engine's environment variable that holds it.
+    Env(str),
+}
+
+/// The key itself, or None when there is none or its variable is not set in `env`.
+pub fn Key.resolve(k: Key, env: daemon.Env) -> Option<core.ApiKey> {
+    match k {
+        .None => .None,
+        .Inline(key) => .Some(key.clone()),
+        .Env(name) => match env.get(name) { .Some(text) => core.ApiKey.new(text), .None => .None },
+    }
+}
+
+pub fn Key.origin(k: Key) -> core.KeyFrom {
+    match k { .None => .None, .Inline(_) => .Config, .Env(name) => .Env(name.clone()) }
+}
+
+/// A `sources.torznab` entry as config.yaml holds it.
+@derive(Eq)
+pub struct IndexerEntry { pub name: str, pub url: str, pub key: Key }
+
+/// The Torznab indexers in config.yaml, and the sources it disables.
+@derive(Eq)
+pub struct Indexers { pub entries: Vec<IndexerEntry> = [], pub disabled: Vec<str> = [] }
+
+pub fn path(paths: daemon.Paths) -> str { daemon.files.join(paths.config, "config.yaml") }
+
+/// A text value and the line it is on.
+struct Spot { text: str, line: u64 }
+
+struct Torznab { name: str, url: str, api_key: Option<Spot>, api_key_env: Option<Spot> }
+
+struct Sources { disabled: Vec<str> = [], torznab: Vec<Torznab> = [] }
+
+struct Overrides {
+    screen: Option<core.Screen> = .None
+    max_size: Option<Spot> = .None
+    playback: Option<core.Playback> = .None
+    /// A language's code or its English name.
+    language: Option<Spot> = .None
+}
+
+/// The whole file as it is written, before any of it is judged.
+struct File {
+    downloads_dir: Option<Spot> = .None
+    sources: Sources = Sources {}
+    preferences: Overrides = Overrides {}
+    updates: Policy = .Auto
+    player: Option<Spot> = .None
+    subtitles_online: bool = true
+    catalog_online: bool = true
+    /// A Cinemeta mirror.
+    catalog_endpoint: Option<str> = .None
+    ffmpeg_fetch: bool = true
+    /// A size, or none to keep every play.
+    plays_max: Option<Spot> = .None
+    server: bool = false
+    torrent_interface: Option<Spot> = .None
+    public_address: Option<Spot> = .None
+}
+
+const FILE_KEYS: [str; 12] = ["downloads", "sources", "preferences", "updates", "player", "subtitles", "catalog", "ffmpeg", "plays", "server", "torrent_interface", "public_address"]
+
+fn spot(mut r: daemon.yaml.Reader) -> Option<Spot> fails { daemon.yaml.Fault } {
+    if r.absent()? { return .None }
+    let line = r.line()?
+    .Some(Spot { text: r.string()?, line })
+}
+
+fn screen(mut r: daemon.yaml.Reader) -> Option<core.Screen> fails { daemon.yaml.Fault } {
+    let all = [core.Screen.Phone, core.Screen.Laptop, core.Screen.Tv, core.Screen.Tv4k]
+    if r.absent()? { .None } else { .Some(all[r.choice("Screen", ["phone", "laptop", "tv", "tv-4k"])?]) }
+}
+
+fn playback(mut r: daemon.yaml.Reader) -> Option<core.Playback> fails { daemon.yaml.Fault } {
+    let all = [core.Playback.HevcHdr, core.Playback.Hevc, core.Playback.H264]
+    if r.absent()? { .None } else { .Some(all[r.choice("Playback", ["hevc-hdr", "hevc", "h264"])?]) }
+}
+
+fn policy(mut r: daemon.yaml.Reader) -> Policy fails { daemon.yaml.Fault } {
+    let all = [Policy.Notify, Policy.Auto, Policy.Off]
+    if r.absent()? { .Auto } else { all[r.choice("Policy", ["notify", "auto", "off"])?] }
+}
+
+fn flag(mut r: daemon.yaml.Reader, unset: bool) -> bool fails { daemon.yaml.Fault } { if r.absent()? { unset } else { r.boolean()? } }
+
+fn overrides(mut r: daemon.yaml.Reader) -> Overrides fails { daemon.yaml.Fault } {
+    let out = Overrides {}
+    if r.absent()? { return out }
+    let m = r.members()?
+    while r.member(mut m, ["screen", "max_size", "playback", "language"])? is .Some(name) {
+        match name {
+            "screen" => out.screen = screen(mut r)?,
+            "max_size" => out.max_size = spot(mut r)?,
+            "playback" => out.playback = playback(mut r)?,
+            _ => out.language = spot(mut r)?,
+        }
+    }
+    out
+}
+
+fn torznab(mut r: daemon.yaml.Reader) -> Torznab fails { daemon.yaml.Fault } {
+    let name: Option<str> = .None
+    let url: Option<str> = .None
+    let api_key: Option<Spot> = .None
+    let api_key_env: Option<Spot> = .None
+    let m = r.members()?
+    while r.member(mut m, ["name", "url", "api_key", "api_key_env"])? is .Some(member) {
+        match member {
+            "name" => name = .Some(r.string()?),
+            "url" => url = .Some(r.string()?),
+            "api_key" => api_key = spot(mut r)?,
+            _ => api_key_env = spot(mut r)?,
+        }
+    }
+    Torznab { name: name ?? fail m.missing("name"), url: url ?? fail m.missing("url"), api_key, api_key_env }
+}
+
+fn torznab_list(mut r: daemon.yaml.Reader) -> Vec<Torznab> fails { daemon.yaml.Fault } {
+    let out: Vec<Torznab> = []
+    let items = r.list("struct Torznab")?
+    while r.item(mut items)? { out.push(torznab(mut r)?) }
+    out
+}
+
+fn sources(mut r: daemon.yaml.Reader) -> Sources fails { daemon.yaml.Fault } {
+    let out = Sources {}
+    let m = r.members()?
+    while r.member(mut m, ["disabled", "torznab"])? is .Some(name) {
+        if name == "torznab" { out.torznab = torznab_list(mut r)?; continue }
+        let items = r.list("a string")?
+        while r.item(mut items)? { out.disabled.push(r.string()?) }
+    }
+    out
+}
+
+fn sole_spot(mut r: daemon.yaml.Reader, known: [str]) -> Option<Spot> fails { daemon.yaml.Fault } {
+    let out: Option<Spot> = .None
+    let m = r.members()?
+    while r.member(mut m, known)? is .Some(_) { out = spot(mut r)? }
+    out
+}
+
+fn sole_flag(mut r: daemon.yaml.Reader, known: [str]) -> bool fails { daemon.yaml.Fault } {
+    let out = true
+    let m = r.members()?
+    while r.member(mut m, known)? is .Some(_) { out = flag(mut r, true)? }
+    out
+}
+
+fn catalog(mut r: daemon.yaml.Reader, mut out: File) fails { daemon.yaml.Fault } {
+    let m = r.members()?
+    while r.member(mut m, ["online", "endpoint"])? is .Some(name) {
+        if name == "online" { out.catalog_online = flag(mut r, true)? }
+        else { out.catalog_endpoint = if r.absent()? { .None } else { .Some(r.string()?) } }
+    }
+}
+
+fn members(mut r: daemon.yaml.Reader) -> File fails { daemon.yaml.Fault } {
+    let out = File {}
+    let m = r.members()?
+    while r.member(mut m, FILE_KEYS)? is .Some(name) {
+        match name {
+            "downloads" => out.downloads_dir = sole_spot(mut r, ["dir"])?,
+            "sources" => out.sources = sources(mut r)?,
+            "preferences" => out.preferences = overrides(mut r)?,
+            "updates" => out.updates = policy(mut r)?,
+            "player" => out.player = spot(mut r)?,
+            "subtitles" => out.subtitles_online = sole_flag(mut r, ["online"])?,
+            "catalog" => catalog(mut r, mut out)?,
+            "ffmpeg" => out.ffmpeg_fetch = sole_flag(mut r, ["fetch"])?,
+            "plays" => out.plays_max = sole_spot(mut r, ["max"])?,
+            "server" => out.server = flag(mut r, false)?,
+            "torrent_interface" => out.torrent_interface = spot(mut r)?,
+            _ => out.public_address = spot(mut r)?,
+        }
+    }
+    out
+}
+
+fn whole(text: str) -> File fails { daemon.yaml.Problem } {
+    let r = daemon.yaml.Reader.of(text)
+    let read: Result<File, daemon.yaml.Fault> = try { members(mut r)? }
+    r.finish(move read)?
+}
+
+fn at(line: u64, message: str) -> daemon.yaml.Problem { daemon.yaml.Problem { line: .Some(line), message: message.clone() } }
+
+fn entry(t: Torznab) -> IndexerEntry fails { daemon.yaml.Problem } {
+    let named = "the ${core.text.quoted(t.name)} indexer"
+    let key: Key = match t.api_key {
+        .Some(inline) => {
+            if t.api_key_env.is_some() { fail at(inline.line, "$named has both api_key and api_key_env; keep one") }
+            match core.ApiKey.new(inline.text) { .Some(key) => .Inline(key), .None => fail at(inline.line, "$named's api_key is empty") }
+        }
+        .None => match t.api_key_env { .Some(name) => .Env(name.text.clone()), .None => .None },
+    }
+    IndexerEntry { name: t.name.clone(), url: t.url.clone(), key }
+}
+
+fn chosen(o: Overrides) -> core.Preferences fails { daemon.yaml.Problem } {
+    let max_size: Option<u64> = .None
+    if o.max_size is .Some(size) {
+        if core.text.trim(size.text) != "none" {
+            max_size = .Some(core.units.parse_size(size.text) ?? fail at(size.line, "preferences.max_size ${core.text.quoted(size.text)} is not a size; use a form like 8GB, or none"))
+        }
+    }
+    let language: Option<core.Language> = .None
+    if o.language is .Some(l) {
+        language = .Some(core.Language.of(l.text) ?? fail at(l.line, "preferences.language ${core.text.quoted(l.text)} is not a language torrential knows; use a form like hi or Hindi"))
+    }
+    core.Preferences { screen: o.screen, max_size, playback: o.playback, language }
+}
+
+/// 1 to 15 ASCII letters, digits, `.`, `-` or `_`, and neither `.` nor `..`.
+pub fn is_interface_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 15 || name == "." || name == ".." { return false }
+    let bytes: [u8] = name
+    for b in bytes {
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+fn parse(text: str, env: daemon.Env) -> Config fails { daemon.yaml.Problem } {
+    let file = whole(text)?
+    let out = Config {}
+    if file.downloads_dir is .Some(dir) {
+        let expanded = env.expand_home(dir.text)
+        if !daemon.files.is_absolute(expanded) { fail at(dir.line, "downloads.dir ${core.text.quoted(dir.text)} must be an absolute path or start with ~/") }
+        out.downloads = .Some(expanded)
+    }
+    for t in file.sources.torznab {
+        let e = entry(t)?
+        let api_key: Option<str> = match e.key {
+            .None => .None,
+            .Inline(key) => .Some(key.expose()),
+            .Env(name) => .Some(env.get(name) ?? fail at(match t.api_key_env { .Some(s) => s.line, .None => 0 }, "the ${core.text.quoted(e.name)} indexer takes its API key from $name, which is not set for the engine; write the key as api_key instead")),
+        }
+        out.search.torznab.push(search.TorznabConfig { name: e.name.clone(), url: e.url.clone(), api_key })
+    }
+    out.search.disabled = file.sources.disabled.clone()
+    out.preferences = chosen(file.preferences)?
+    if file.player is .Some(p) {
+        out.player = .Some(daemon.player.Choice.parse(p.text) ?? fail at(p.line, "player ${core.text.quoted(p.text)} is not iina, mpv, vlc, or an absolute path"))
+    }
+    out.subtitles.online = file.subtitles_online
+    out.catalog.online = file.catalog_online
+    out.catalog.endpoint = file.catalog_endpoint.clone()
+    out.fetch_ffmpeg = file.ffmpeg_fetch
+    out.updates = file.updates
+    if file.plays_max is .Some(max) {
+        out.plays_max = if core.text.trim(max.text) == "none" { std.u64.MAX } else {
+            core.units.parse_size(max.text) ?? fail at(max.line, "plays.max ${core.text.quoted(max.text)} is not a size; use a form like 20GiB, or none")
+        }
+    }
+    out.exposure.server = file.server
+    if file.public_address is .Some(a) {
+        out.exposure.public_address = .Some(daemon.PublicAddress.parse(a.text) ?? fail at(a.line, "public_address ${core.text.quoted(a.text)} is not an address such as https://tv.example.com or http://box.tailnet.ts.net:47919"))
+    }
+    if file.torrent_interface is .Some(name) {
+        // The engine library names Windows adapters by GUID and binds to their addresses rather than to them, so torrent
+        // traffic could still leave by another adapter.
+        if std.os.target() is .Windows { fail at(name.line, "torrent_interface works on Linux and macOS, not on Windows") }
+        if !is_interface_name(name.text) { fail at(name.line, "torrent_interface ${core.text.quoted(name.text)} is not a network interface name; use one like wg0") }
+        out.torrent_interface = .Some(name.text.clone())
+    }
+    out
+}
+
+fn invalid(path: str, problem: daemon.yaml.Problem) -> core.Error {
+    let place = match problem.line { .Some(line) => "$path line $line", .None => path.clone() }
+    core.Error.new(.Usage, "$place: ${problem.message}").hinted("fix $path")
+}
+
+/// What `parsed` read out of the file at `path`, or the error that names it.
+fn judged<T>(path: str, move parsed: Result<T, daemon.yaml.Problem>) -> T fails { core.Error } {
+    match move parsed { .Ok(value) => move value, .Err(problem) => fail invalid(path, problem) }
+}
+
+/// The settings file and its text, if there is one.
+fn read(paths: daemon.Paths) -> Option<(str, str)> needs { std.sys.Fs } fails { core.Error } {
+    let yaml = text_at(path(paths))?
+    let yml = text_at(daemon.files.join(paths.config, "config.yml"))?
+    if yaml is .Some(a) { if yml is .Some(b) {
+        fail core.Error.new(.Usage, "${a.0} and ${b.0} both exist, and only one can be used").hinted("move what you want to keep into one file and delete the other")
+    } }
+    if yaml is .Some(a) { return .Some((a.0.clone(), a.1.clone())) }
+    if yml is .Some(b) { return .Some((b.0.clone(), b.1.clone())) }
+    let toml = daemon.files.join(paths.config, "config.toml")
+    if std.sys.Fs.exists(toml) ?? false {
+        fail core.Error.new(.Usage, "$toml is not supported; the config file is config.yaml")
+            .hinted("write your settings as YAML in ${path(paths)}, then delete config.toml")
+    }
+    .None
+}
+
+fn text_at(path: str) -> Option<(str, str)> needs { std.sys.Fs } fails { core.Error } {
+    try { .Some((path.clone(), std.sys.Fs.read_text(path)?)) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind, path: at } => fail unreadable(path, daemon.files.why(std.sys.IoError { kind, path: at })),
+        std.Malformed { .. } => fail unreadable(path, "stream did not contain valid UTF-8"),
+    }
+}
+
+fn unreadable(path: str, why: str) -> core.Error { invalid(path, daemon.yaml.Problem { line: .None, message: "cannot be read: $why" }) }
+
+pub fn Config.load(paths: daemon.Paths, env: daemon.Env) -> Config needs { std.sys.Fs } fails { core.Error } {
+    let config = Config {}
+    if read(paths)? is .Some(found) {
+        config = judged(found.0, try { parse(found.1, env)? })?
+        config.file = .Some(found.0.clone())
+    }
+    if env.is_test() {
+        config.search.endpoints = env.endpoints(daemon.hooks.ENDPOINTS)?
+        config.subtitles.endpoints = env.endpoints(daemon.hooks.SUBTITLE_ENDPOINTS)?
+        if env.hook(daemon.hooks.CATALOG_ENDPOINT) is .Some(endpoint) { config.catalog.endpoint = .Some(endpoint) }
+    }
+    config
+}
+
+pub fn Config.downloads_dir(c: Config, paths: daemon.Paths) -> str {
+    match c.downloads { .Some(dir) => dir.clone(), .None => paths.downloads.clone() }
+}
+
+pub fn file(paths: daemon.Paths) -> str needs { std.sys.Fs } fails { core.Error } {
+    match read(paths)? { .Some(found) => found.0.clone(), .None => path(paths) }
+}

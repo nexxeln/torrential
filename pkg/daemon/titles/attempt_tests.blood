@@ -1,0 +1,97 @@
+/// Which source a play tries next, and what counts as one that plays.
+namespace daemon.titles
+
+fn asks_for(replace: Option<u8>, pin: Option<u8>) -> PlayTitle fails { core.Error } {
+    PlayTitle {
+        video: film_ref("tt0063350")?, pin: match pin { .Some(n) => .Some(release(n).id), .None => .None }, replace: match replace { .Some(n) => .Some(numbered(n)), .None => .None },
+        player: .External, plays: core.Plays.browser(),
+    }
+}
+
+fn tried_for(n: u8, reason: core.Skip) -> core.Tried { core.Tried { release: release(n).id, reason: reason.clone() } }
+
+/// The numbers of the sources tried next, of twelve.
+fn up_next(replace: Option<u8>, pin: Option<u8>, tried: Vec<u8>) -> Vec<str> fails { core.Error } {
+    let line: Vec<core.Release> = []
+    for n in 1u8..13u8 { line.push(release(n)) }
+    [r.name[8..].clone() for r in next_up(asks_for(replace, pin)?, line, [tried_for(n, .NoVideo) for n in tried])]
+}
+
+test "a play tries at most six sources, never the one it replaces, and with a pin only that" {
+    assert up_next(.None, .None, [])? == ["1", "2", "3", "4", "5", "6"]
+    assert up_next(.None, .None, [1, 4])? == ["2", "3", "5", "6"]
+    assert up_next(.Some(2), .None, [])? == ["1", "3", "4", "5", "6", "7"]
+    assert up_next(.None, .Some(9), [])? == ["9"]
+    assert up_next(.None, .Some(9), [9])?.is_empty()
+}
+
+fn listed_at(source: str, seeders: Option<u32>) -> Option<core.Release> {
+    .Some(core.Release { seeders, sources: [source.clone()], swarm: search.swarm(seeders, search.lawful(source)), ..release(1) })
+}
+
+test "a play starts before its search ends only on a source that could lead" {
+    let ms: u64 = 1_000_000
+    let (archive, crowded, fair) = (listed_at("archive.org", .None), listed_at("knaben", .Some(40)), listed_at("knaben", .Some(9)))
+    assert may_start(archive, 0, false)
+    assert !may_start(crowded, 0, false) && !may_start(crowded, 2499 * ms, false) && may_start(crowded, 2500 * ms, false)
+    assert !may_start(fair, 7000 * ms, false) && may_start(fair, 10 * ms, true)
+    assert !may_start(listed_at("archive.org", .Some(0)), 7000 * ms, false)
+    // A download here.
+    assert !may_start(.Some(release(2)), 7000 * ms, false)
+    assert !may_start(.None, 7000 * ms, false) && may_start(.None, 10 * ms, true)
+}
+
+fn holds(name: str, files: Vec<(str, u64)>) -> daemon.Metainfo fails { core.Error } {
+    (daemon.fake.TorrentFile { info_hash: .V1([7; 20]), name: name.clone(), files: [daemon.fake.File { path: f.0.clone(), size: f.1 } for f in files] }).metainfo()?
+}
+
+/// The video and its subtitles in a browser, or why none plays.
+fn found_in(m: daemon.Metainfo, episode: Option<core.Episode>, remux: bool) -> str {
+    match (try video_of(m, episode, .None, core.Plays.browser(), remux)) { .Ok(p) => "${p.video} ${p.subtitles}", .Err(why) => why.text() }
+}
+
+test "the video is the film or the episode, never a sample, and a browser without ffmpeg opens only its containers" {
+    let film = holds("Night", [("Night.mp4", 900), ("Night.en.srt", 9), ("Sample.mp4", 99)])?
+    let pack = holds("Harbor.Lights.S01.1080p", [("Harbor.Lights.S01E01.mkv", 900), ("Harbor.Lights.S01E02.mp4", 900), ("Harbor.Lights.S01E02.srt", 9)])?
+    let disc = holds("Night DVD", [("NIGHT.iso", 900), ("readme.txt", 9)])?
+    let samples = holds("Night", [("Sample/Night.sample.mp4", 90), ("sample-night.mkv", 80)])?
+    assert found_in(film, .None, false) == "0 [1]"
+    assert found_in(pack, .Some(core.Episode { season: 1, episode: 2 }), false) == "1 [2]"
+    assert found_in(pack, .Some(core.Episode { season: 1, episode: 1 }), true) == "0 [2]"
+    assert found_in(pack, .Some(core.Episode { season: 1, episode: 1 }), false) == (core.Skip.Unplayable { container: "mkv" }).text()
+    assert found_in(pack, .Some(core.Episode { season: 1, episode: 3 }), true) == core.Skip.NoVideo.text()
+    assert found_in(disc, .None, true) == core.Skip.NoVideo.text()
+    assert found_in(samples, .None, true) == core.Skip.NoVideo.text()
+    let paths = ["a.mp4", "a.M4V", "a.mov", "a.webm", "a.mkv", "a.avi", "mp4"]
+    assert [core.Plays.browser().opens_file(p, false) for p in paths] == [true, true, true, true, false, false, false]
+    assert [core.Plays.browser().opens_file(p, true) for p in paths] == [true, true, true, true, true, true, true]
+    assert [core.Plays.any().opens_file(p, false) for p in paths] == [true, true, true, true, true, true, true]
+}
+
+/// Whether a download under test, `waited` seconds into thirty, has started, or why it will not do.
+fn begun_by(status: core.JobStatus, bytes: u64, waited: u64) -> str {
+    match (try first_bytes(status, bytes, waited * daemon.SECOND, 30 * daemon.SECOND)) { .Ok(started) => "$started", .Err(why) => "$why" }
+}
+
+test "a download under test starts with its first bytes and not later than its deadline" {
+    let error = core.Error.new(.StorageError, "cannot write")
+    assert begun_by(.Done { finished_at: 1 }, 0, 0) == "true"
+    assert begun_by(.Downloading, 1, 0) == "true"
+    assert begun_by(.Downloading, 0, 29) == "false"
+    assert begun_by(.Metadata, 0, 29) == "false"
+    assert begun_by(.Downloading, 0, 30) == "${core.Skip.NoData { waited_s: 30 }}"
+    assert begun_by(.Error { error: error.clone() }, 0, 1) == "${core.Skip.Failed { error }}"
+}
+
+fn why_not(tried: Vec<core.Tried>, pinned: bool, replacing: bool) -> str { failure("Night of the Living Dead (1968)", tried, pinned, replacing).line() }
+
+test "a failed play says why no source played" {
+    let too_large = core.Error.new(.DiskFull, "not enough space")
+    assert why_not([], false, false) == "no_source: no source of Night of the Living Dead (1968) was found"
+    assert why_not([tried_for(1, .Unplayable { container: "mkv" })], false, false) == "no_source: no source of Night of the Living Dead (1968) plays in the browser without ffmpeg"
+    assert why_not([tried_for(1, .TooLarge { error: too_large })], false, false) == "disk_full: not enough space"
+    let mixed: Vec<core.Tried> = [tried_for(1, .NoVideo), tried_for(1, .NoData { waited_s: 30 })]
+    assert why_not(mixed, false, false) == "no_source: no source of Night of the Living Dead (1968) plays now"
+    assert why_not([mixed[0].clone()], true, false) == "no_source: this source of Night of the Living Dead (1968) does not play now"
+    assert why_not(mixed, false, true) == "no_source: no other source of Night of the Living Dead (1968) plays now"
+}

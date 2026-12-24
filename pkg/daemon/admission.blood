@@ -1,0 +1,192 @@
+/// Whether a download may start: what it takes, how much that may be, what is in its way, and whether the disk
+/// has room.
+namespace daemon.admission
+
+const GIB: u64 = 1_073_741_824
+pub const DEFAULT_MAX_SIZE: u64 = 53_687_091_200
+
+@derive(Eq, Show)
+pub struct Plan {
+    pub wanted: Vec<bool>
+    pub selected_size: u64
+    pub allocated_size: u64
+    pub destination: str
+    pub links: Vec<str>
+    pub conflicts: Vec<str>
+    pub space: daemon.Space
+}
+
+fn minus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+pub fn Plan.needed(p: Plan, verified: u64) -> u64 { minus(p.selected_size, std.num.max<u64>(p.allocated_size, verified)) }
+
+pub fn Plan.public(p: Plan, cap: Cap) -> core.DownloadPlan {
+    let selected: u32 = 0
+    for w in p.wanted { if w { selected += 1 } }
+    let conflicts = p.links.clone()
+    for c in p.conflicts { conflicts.push(c.clone()) }
+    core.DownloadPlan {
+        selected_files: selected,
+        total_files: p.wanted.len().to_u32(),
+        selected_size: p.selected_size,
+        destination: p.destination.clone(),
+        free_space: p.space.free,
+        conflicts,
+        max_size: .Some(cap.bytes),
+    }
+}
+
+/// What the files `selection` picks take in `dir`, and what is already there.
+pub fn plan(m: daemon.Metainfo, selection: core.Selection, dir: str) -> Plan needs { daemon.Disk } fails { core.Error } {
+    let wanted = daemon.layout.wanted(m, selection)?
+    let selected_size: u64 = 0
+    let conflicts: Vec<str> = []
+    for i in 0..m.files.len() {
+        if !wanted[i] { continue }
+        let file = m.files[i]
+        selected_size += file.size
+        let path = daemon.layout.path(m, file, dir)
+        let untouched_link = file.size == 0 && daemon.Disk.is_link(path)
+        if daemon.exists(path) && daemon.allocated_file_bytes(path).is_none() && !untouched_link { conflicts.push(path) }
+    }
+    let allocated_size = allocated_bytes(m, dir, wanted)
+    let space = match (try daemon.Disk.space(dir)) {
+        .Ok(space) => space,
+        .Err(e) => fail core.Error.new(.StorageError, "cannot read free space at $dir: ${daemon.files.why(e)}"),
+    }
+    let links = links(m, dir, wanted)
+    Plan { wanted, selected_size, allocated_size, destination: daemon.layout.root(dir, m.name), links, conflicts, space }
+}
+
+pub fn allocated_bytes(m: daemon.Metainfo, dir: str, wanted: Vec<bool>) -> u64 needs { daemon.Disk } {
+    let sum: u64 = 0
+    for i in 0..m.files.len() {
+        if wanted[i] { sum += std.num.min<u64>(daemon.allocated_file_bytes(daemon.layout.path(m, m.files[i], dir)) ?? 0, m.files[i].size) }
+    }
+    sum
+}
+
+/// The links on the way to the files `wanted` picks. The engine never writes a file of no length that already
+/// exists: a torrent's own links have none, and lead only to places in the torrent's folder.
+pub fn links(m: daemon.Metainfo, dir: str, wanted: Vec<bool>) -> Vec<str> needs { daemon.Disk } {
+    let links: Vec<str> = []
+    for i in 0..m.files.len() {
+        if !wanted[i] { continue }
+        let parts: Vec<str> = []
+        for part in core.text.split(daemon.layout.relative(m, m.files[i]), "/") { if part != "." || parts.is_empty() { parts.push(part.clone()) } }
+        if m.files[i].size == 0 { let _ = parts.try_pop() }
+        let path = if m.files[i].old { daemon.Disk.on_disk_before(dir) } else { daemon.Disk.on_disk(dir) }
+        for part in parts {
+            path = daemon.files.join(path, part)
+            if daemon.Disk.is_link(path) {
+                if !links.contains(path) { links.push(path) }
+                break
+            }
+        }
+    }
+    links.sort_by({ a, b => by_part(a, b) })
+    links
+}
+
+/// Paths in the order of their parts, so what is in a folder comes right after it.
+fn by_part(a: str, b: str) -> std.Ordering { core.text.split(a, "/").cmp(core.text.split(b, "/")) }
+
+/// The most a download may take, and whether that is from `torrential setup`.
+@derive(Copy, Eq, Show)
+pub struct Cap { pub bytes: u64, pub from_setup: bool }
+
+pub fn Cap.of(flag: Option<u64>, setup: Option<u64>) -> Cap {
+    match (flag, setup) {
+        (.Some(bytes), _) => Cap { bytes, from_setup: false },
+        (.None, .Some(bytes)) => Cap { bytes, from_setup: true },
+        (.None, .None) => Cap { bytes: DEFAULT_MAX_SIZE, from_setup: false },
+    }
+}
+
+pub fn check_size(selected: u64, cap: Cap, job: Option<core.TorrentId>) fails { core.Error } {
+    if selected <= cap.bytes { return }
+    let from = if cap.from_setup { " from torrential setup" } else { "" }
+    let allow = (selected + GIB - 1) / GIB
+    let error = core.Error.new(.TooLarge, "the selection is ${core.units.size(selected)}, over the ${core.units.limit(cap.bytes)} cap$from")
+    match job {
+        .None => fail error.hinted("add --max-size ${allow}GiB to allow it, or pick fewer files with --files"),
+        .Some(id) => {
+            let get = "torrential get ${short(id)} --max-size ${allow}GiB"
+            fail error.hinted("run $get to allow it, or pick fewer files with --files").then(get)
+        }
+    }
+}
+
+/// The start of a torrent's ID, as messages name it.
+pub fn short(id: core.TorrentId) -> str { id.hex()[0..core.SHORT_ID].clone() }
+
+fn paths(list: Vec<str>) -> core.Details { core.Details { paths: .Some(list.clone()) } }
+
+pub fn check_conflicts(plan: Plan) fails { core.Error } {
+    check_links(plan.links, daemon.files.parent(plan.destination) ?? plan.destination.clone(), .None)?
+    let n = plan.conflicts.len()
+    if n == 0 { return }
+    fail core.Error.new(.PathConflict, "${core.units.count(n, "file")} already ${if n == 1 { "exists" } else { "exist" }} under ${plan.destination}")
+        .detailed(paths(plan.conflicts))
+        .hinted("choose another folder with --dir, or move the conflicting paths; only regular files can be reused")
+}
+
+pub fn check_links(links: Vec<str>, dir: str, retry: Option<str>) fails { core.Error } {
+    if links.is_empty() { return }
+    let what = if links.len() == 1 { "${links[0]} is a symbolic link" } else { "${links.len()} paths are symbolic links" }
+    let hint = match retry {
+        .None => "remove the link, or choose another folder with --dir",
+        .Some(retry) => "remove the link, then run $retry",
+    }
+    fail core.Error.new(.PathConflict, "$what, and torrential writes only inside $dir").detailed(paths(links)).hinted(hint)
+}
+
+pub fn claimed(destination: str, owner: core.TorrentId, name: str, taken: Vec<str>, retry: Option<str>) -> core.Error {
+    let n = taken.len()
+    let what = if n == 1 { "is already a file" } else { "are already files" }
+    let other = short(owner)
+    let hint = match retry {
+        .None => "choose another folder with --dir, or remove $other with torrential rm $other",
+        .Some(retry) => "remove $other with torrential rm $other, then run $retry",
+    }
+    core.Error.new(.PathConflict, "${core.units.count(n, "file")} under $destination $what of download $other (${core.text.sanitize(name)})")
+        .detailed(paths(taken))
+        .hinted(hint)
+}
+
+/// The first of `paths` that is not free, with the error when the disk could not say. Only a path the disk
+/// answers is not there is free: one it cannot read may hold a file.
+pub fn taken(paths: Vec<str>) -> Option<(str, Option<str>)> needs { daemon.Disk } {
+    for path in paths {
+        match (try daemon.found(path)) {
+            .Ok(true) => return .Some((path.clone(), .None)),
+            .Ok(false) => {},
+            .Err(e) => return .Some((path.clone(), .Some(daemon.files.why(e)))),
+        }
+    }
+    .None
+}
+
+/// Refuses the download a title play would make when any of the `paths` it writes is not free. The play writes
+/// only where nothing is, so it cannot change a file that was there before it.
+pub fn check_free(paths: Vec<str>, id: core.TorrentId) needs { daemon.Disk } fails { core.Error } {
+    let (path, unread) = match taken(paths) { .Some(t) => t, .None => return }
+    let message = match unread {
+        .None => "$path already exists, and playing a title writes only where nothing is",
+        .Some(why) => "cannot see whether $path exists, and playing a title writes only where nothing is: $why",
+    }
+    fail core.Error.new(.PathConflict, message)
+        .detailed(core.Details { paths: .Some([path]) })
+        .hinted("move it away, or run torrential get ${short(id)} to download this torrent yourself")
+}
+
+pub fn check_disk(space: daemon.Space, needed: u64, others_remaining: u64) fails { core.Error } {
+    let keep = daemon.reserve(space.total)
+    let required = needed + others_remaining + keep
+    if required <= space.free { return }
+    let others = if others_remaining > 0 { " plus ${core.units.size(others_remaining)} for other downloads" } else { "" }
+    let message = "needs ${core.units.size(needed)} more on this disk$others, but only ${core.units.size(space.free)} is free and ${core.units.size(keep)} is kept in reserve"
+    fail core.Error.new(.DiskFull, message)
+        .detailed(core.Details { space: .Some(core.Space { required, available: space.free }) })
+        .hinted("free some space, or choose another disk with --dir")
+}

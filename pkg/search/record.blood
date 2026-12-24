@@ -1,0 +1,48 @@
+/// What a source answered, kept to be written as a test fixture.
+namespace search
+
+
+/// Asks the network, and keeps each body it answers with. An answer both of a hedged pair brought is kept once.
+layer Recording(kept: std.sync.Shared<std.sync.Mutex<Vec<(str, Vec<u8>)>>>): Web needs { Web } {
+    fn ask(ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply fails { FetchError } {
+        let reply = Web.ask(ask, at, events)?
+        if !ask.landing && ask.json.is_none() && reply.status < 300 {
+            let one = (ask.url.text.clone(), reply.body.clone())
+            std.sync.Shared.with_mutex(kept, |mut all: Vec<(str, Vec<u8>)>| { if !all.contains(one) { all.push(one.clone()) } })
+        }
+        reply
+    }
+}
+
+/// Asks `source` for `query` alone, with a minute to answer, and gives how that went and every body it was sent.
+/// Fails with `usage` for a source that is not enabled.
+pub fn record(config: SearchConfig, source: str, query: str) -> (str, Vec<(str, Vec<u8>)>) needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let s = Search.new(config, ResultCache.new())?
+    let found = s.sources_now().named(source)
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<(str, Vec<u8>)>>> = std.sync.Shared.new_mutex<Vec<(str, Vec<u8>)>>([])
+    let outcome = ""
+    if found is .Some(one) { provide { Recording(kept) } { outcome = s.outcome_of(one, query) } }
+    let bodies: Vec<(str, Vec<u8>)> = std.sync.Shared.with_mutex(kept, |mut all: Vec<(str, Vec<u8>)>| all.clone())
+    std.sync.Shared.release_mutex(move kept)
+    ResultCache.close(Search.close(move s))
+    if found.is_none() { fail core.Error.new(.Usage, "unknown source ${core.text.quoted(source)}") }
+    (outcome, bodies)
+}
+
+fn Search.outcome_of(s: Search, source: Source, query: str) -> str needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    let c = Ctx { terms: Terms.parse(query), adult: false, fresh: true, wanted: .None, started, deadline: started + 60 * SECOND, partial: std.sync.Atomic.new<bool>(false) }
+    let rows: Result<Vec<Observation>, Failure> = try { s.ask_source(source, c)? }
+    match rows { .Ok(rows) => "${rows.len()} rows", .Err(failure) => failure.debug() }
+}
+
+/// As Rust's `{:?}` writes it.
+fn Failure.debug(f: Failure) -> str {
+    match f {
+        .Timeout => "Timeout",
+        .Http(status) => "Http($status)",
+        .Connect(why) => "Connect(${core.text.quoted(why)})",
+        .BadResponse(why) => "BadResponse(${core.text.quoted(why)})",
+        .Irrelevant => "Irrelevant",
+    }
+}

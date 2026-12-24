@@ -1,0 +1,25 @@
+namespace daemon.indexers
+
+fn named(url: str) -> str { match search.parse_url(url) { .Some(u) => derived(u), .None => "no URL" } }
+
+test "names come from the indexer the address names" {
+    assert named("http://127.0.0.1:9117/api/v2.0/indexers/filelist/results/torznab/api") == "filelist"
+    assert named("http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/") == "jackett"
+    assert named("http://nas.local:9696/prowlarr/12/api") == "nas.local"
+    assert named("http://127.0.0.1:9696/12/api") == "prowlarr-12"
+    assert named("http://bitmagnet.lan:3333/torznab") == "bitmagnet.lan"
+    assert slug("The Pirate Bay") == "the-pirate-bay"
+    assert slug("FileList.io") == "filelist.io"
+    assert slug("Ро́ (RO)") == "ro"
+    assert slug("!!") == "indexer"
+}
+
+fn read(text: str, key: Option<core.ApiKey>) -> (str, Option<str>) {
+    match (try parse(text, key)) { .Ok(p) => (p.0.text.clone(), match p.1 { .Some(k) => .Some(k.expose()), .None => .None }), .Err(e) => (e.message, .None) }
+}
+
+test "a key in the address moves out of it" {
+    assert read("http://127.0.0.1:9696/3/api?apikey=k3y&extended=1", .None) == ("http://127.0.0.1:9696/3/api?extended=1", .Some("k3y"))
+    assert read("http://127.0.0.1:9696/3/api?apikey=old", core.ApiKey.new("new")) == ("http://127.0.0.1:9696/3/api", .Some("new"))
+    assert read("ftp://127.0.0.1/?apikey=k3y", .None) == ("the indexer's address is not an http or https URL", .None)
+}

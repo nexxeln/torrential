@@ -1,0 +1,52 @@
+/// Ubuntu's release directories: the five newest series, and the newest point release of each image.
+namespace search.ubuntu
+
+const SERIES: u64 = 5
+
+pub fn current_series(index: str) -> Vec<str> {
+    let series: Vec<(Vec<u32>, str)> = []
+    for href in search.listing.hrefs(index) {
+        if !href.ends_with("/") { continue }
+        let name = href[0..href.len() - 1].clone()
+        let parts = version(name) ?? continue
+        if parts.len() == 2 { series.push((parts, name)) }
+    }
+    series.sort_by(|a, b| b.0.cmp(a.0))
+    [series[i].1.clone() for i in 0..std.num.min<u64>(series.len(), SERIES)]
+}
+
+struct Newest { image: str, version: Vec<u32>, final_build: bool, entry: search.listing.Entry }
+
+pub fn newest_point_releases(entries: Vec<search.listing.Entry>) -> Vec<search.listing.Entry> {
+    let newest: Vec<Newest> = []
+    for entry in entries {
+        let one = ranked(entry)
+        match newest.find_index({ n => n.image == one.image }) {
+            .Some(at) => if less(newest[at], one) { newest[at] = one },
+            .None => newest.push(one),
+        }
+    }
+    [n.entry.clone() for n in newest]
+}
+
+fn ranked(entry: search.listing.Entry) -> Newest {
+    let name = entry.name()
+    if core.text.split_once(name, "-") is .Some(first) {
+        if core.text.split_once(first.1, "-") is .Some(second) {
+            let beta = second.1.starts_with("beta-")
+            let image = if beta { second.1[5..second.1.len()].clone() } else { second.1.clone() }
+            return Newest { image, version: version(second.0) ?? [], final_build: !beta, entry: entry.clone() }
+        }
+    }
+    Newest { image: name, version: [], final_build: true, entry: entry.clone() }
+}
+
+fn less(a: Newest, b: Newest) -> bool {
+    match a.version.cmp(b.version) { .Less => true, .Greater => false, .Equal => !a.final_build && b.final_build }
+}
+
+fn version(s: str) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    for p in core.text.split(s, ".") { out.push(core.text.parse_u32(p) ?? return .None) }
+    .Some(out)
+}

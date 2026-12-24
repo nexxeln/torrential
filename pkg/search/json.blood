@@ -1,0 +1,814 @@
+/// JSON as `serde_json` 1.0.154 reads it into a type, with the same answers and the same error texts, which
+/// reach whoever searched when a source answers something else.
+///
+/// A type is read field by field from the list of its fields. A name there that ends in `?` may be left out,
+/// one that ends in `=` keeps the value it started with when it is left out, and any other must be there.
+namespace search.json
+
+const DEEPEST: u64 = 127
+
+pub struct Reader { bytes: Vec<u8>, at: u64, open: Vec<Frame> }
+
+/// An object or a list whose end is still to come.
+struct Frame { list: bool, first: bool, seen: u64, index: u64 }
+
+@derive(Eq, Show)
+pub enum Num { Whole(u64), Negative(i64), Float(f64) }
+
+/// Any value, for what is read by more than one type. Of two members with one name the last stays.
+@derive(Eq, Show)
+pub enum Value { Null, Bool(bool), Number(Num), Text(str), List(Vec<Value>), Map(Vec<Member>) }
+
+@derive(Eq, Show)
+pub struct Member { pub name: str, pub value: Value }
+
+pub fn Reader.new(body: [u8]) -> Reader {
+    // In one go, where `to_vec` goes byte by byte.
+    let bytes: Vec<u8> = Vec.with_capacity(body.len)
+    bytes.push_bytes(body)
+    Reader { bytes, at: 0, open: [] }
+}
+
+/// Fails when anything but whitespace is left.
+pub fn Reader.end(mut r: Reader) fails { search.Unread } {
+    if r.look().is_some() { fail r.ahead("trailing characters") }
+}
+
+fn Reader.place(r: Reader, why: str, at: u64) -> search.Unread {
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..at {
+        if r.bytes[i] == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    search.Unread { why: "$why at line $line column ${at - start}" }
+}
+
+/// Something wrong in what was just read.
+fn Reader.here(r: Reader, why: str) -> search.Unread { r.place(why, r.at) }
+
+/// Something wrong with the byte that comes next.
+fn Reader.ahead(r: Reader, why: str) -> search.Unread { r.place(why, std.num.min<u64>(r.bytes.len(), r.at + 1)) }
+
+/// Something wrong with a value that reads as JSON. `serde_json` says where only once it has tried to close
+/// what the value is in.
+pub fn Reader.about(mut r: Reader, why: str) -> search.Unread {
+    if !r.open.is_empty() {
+        let list = r.open[r.open.len() - 1].list
+        let next = r.look() ?? 0
+        if next == (if list { ']' } else { '}' }) { r.at += 1 }
+        if list && next == ',' {
+            r.at += 1
+            let _ = r.look()
+        }
+    }
+    r.here(why)
+}
+
+fn Reader.peek(r: Reader) -> Option<u8> { if r.at < r.bytes.len() { .Some(r.bytes[r.at]) } else { .None } }
+
+/// The next byte, or 0 at the end.
+fn Reader.byte(r: Reader) -> u8 { if r.at < r.bytes.len() { r.bytes[r.at] } else { 0 } }
+
+fn Reader.take(mut r: Reader) -> Option<u8> {
+    let b = r.peek()
+    if b.is_some() { r.at += 1 }
+    b
+}
+
+/// The next byte that is not whitespace, still to be read.
+fn Reader.look(mut r: Reader) -> Option<u8> {
+    while r.at < r.bytes.len() {
+        let b = r.bytes[r.at]
+        if b != ' ' && b != '\n' && b != '\t' && b != '\r' { return .Some(b) }
+        r.at += 1
+    }
+    .None
+}
+
+fn Reader.value_ahead(mut r: Reader) -> u8 fails { search.Unread } {
+    match r.look() { .Some(b) => b, .None => fail r.ahead("EOF while parsing a value") }
+}
+
+fn Reader.ident(mut r: Reader, rest: str) fails { search.Unread } {
+    for i in 0..rest.len() {
+        match r.take() {
+            .None => fail r.here("EOF while parsing a value"),
+            .Some(b) => if b != std.text.byte(rest, i) { fail r.here("expected ident") },
+        }
+    }
+}
+
+// ---- values ----
+
+pub fn Reader.text(mut r: Reader) -> str fails { search.Unread } {
+    if r.value_ahead()? != '"' { fail r.mismatch("a string") }
+    r.at += 1
+    r.quoted()?
+}
+
+pub fn Reader.truth(mut r: Reader) -> bool fails { search.Unread } {
+    match r.value_ahead()? {
+        't' => {
+            r.at += 1
+            r.ident("rue")?
+            true
+        }
+        'f' => {
+            r.at += 1
+            r.ident("alse")?
+            false
+        }
+        _ => fail r.mismatch("a boolean"),
+    }
+}
+
+/// A whole number up to `most`, of the Rust type `named`.
+fn Reader.whole(mut r: Reader, named: str, most: u64) -> u64 fails { search.Unread } {
+    let first = r.value_ahead()?
+    if first != '-' && !is_digit(first) { fail r.mismatch(named) }
+    match r.number()? {
+        .Whole(n) => if n <= most { n } else { fail r.here("invalid value: integer `$n`, expected $named") },
+        .Negative(n) => fail r.here("invalid value: integer `$n`, expected $named"),
+        .Float(f) => fail r.here("invalid type: floating point `${float_text(f)}`, expected $named"),
+    }
+}
+
+pub fn Reader.u64(mut r: Reader) -> u64 fails { search.Unread } { r.whole("u64", std.u64.MAX)? }
+pub fn Reader.u32(mut r: Reader) -> u32 fails { search.Unread } { r.whole("u32", 4294967295)?.to_u32() }
+pub fn Reader.u16(mut r: Reader) -> u16 fails { search.Unread } { r.whole("u16", 65535)?.to_u16() }
+
+pub fn Reader.i64(mut r: Reader) -> i64 fails { search.Unread } {
+    let first = r.value_ahead()?
+    if first != '-' && !is_digit(first) { fail r.mismatch("i64") }
+    match r.number()? {
+        .Whole(n) => if n <= 9223372036854775807 { n.to_i64() } else { fail r.here("invalid value: integer `$n`, expected i64") },
+        .Negative(n) => n,
+        .Float(f) => fail r.here("invalid type: floating point `${float_text(f)}`, expected i64"),
+    }
+}
+
+/// Reads past `null` and answers whether it was there.
+pub fn Reader.null(mut r: Reader) -> bool fails { search.Unread } {
+    if (r.look() ?? 0) != 'n' { return false }
+    r.at += 1
+    r.ident("ull")?
+    true
+}
+
+pub fn Reader.maybe_text(mut r: Reader) -> Option<str> fails { search.Unread } { if r.null()? { .None } else { .Some(r.text()?) } }
+pub fn Reader.maybe_u64(mut r: Reader) -> Option<u64> fails { search.Unread } { if r.null()? { .None } else { .Some(r.u64()?) } }
+pub fn Reader.maybe_u16(mut r: Reader) -> Option<u16> fails { search.Unread } { if r.null()? { .None } else { .Some(r.u16()?) } }
+pub fn Reader.maybe_i64(mut r: Reader) -> Option<i64> fails { search.Unread } { if r.null()? { .None } else { .Some(r.i64()?) } }
+
+pub fn Reader.texts(mut r: Reader) -> Vec<str> fails { search.Unread } {
+    let out: Vec<str> = []
+    r.list()?
+    while r.more()? { out.push(r.text()?) }
+    out
+}
+
+/// A value of the Rust enum `named`, which takes either of several types, or fails when `read` answers None.
+pub fn Reader.untagged<T>(mut r: Reader, named: str, read: (Value) -> Option<T>) -> T fails { search.Unread } {
+    let value = r.value()?
+    match read(value) { .Some(x) => x, .None => fail r.about("data did not match any variant of untagged enum $named") }
+}
+
+/// A word out of `words`, as its place there.
+pub fn Reader.word(mut r: Reader, words: [str]) -> u64 fails { search.Unread } {
+    match r.look() {
+        .Some('{') => {
+            r.enter(false)?
+            let at = r.variant(words)?
+            r.colon()?
+            if r.value_ahead()? != 'n' { fail r.mismatch("unit") }
+            r.at += 1
+            r.ident("ull")?
+            match r.look() {
+                .Some('}') => r.at += 1,
+                .Some(_) => fail r.ahead("expected value"),
+                .None => fail r.ahead("EOF while parsing an object"),
+            }
+            let _ = r.open.pop() ?? Frame { list: false, first: false, seen: 0, index: 0 }
+            at
+        }
+        .Some('"') => r.variant(words)?,
+        .Some(_) => fail r.ahead("expected value"),
+        .None => fail r.ahead("EOF while parsing a value"),
+    }
+}
+
+fn Reader.variant(mut r: Reader, words: [str]) -> u64 fails { search.Unread } {
+    if r.value_ahead()? != '"' { fail r.mismatch("variant identifier") }
+    r.at += 1
+    let word = r.quoted()?
+    for i in 0..words.len { if words[i] == word { return i } }
+    let known: Vec<str> = ["`$w`" for w in words]
+    fail r.about("unknown variant `$word`, expected one of ${core.text.join(known, ", ")}")
+}
+
+pub fn Reader.value(mut r: Reader) -> Value fails { search.Unread } {
+    match r.value_ahead()? {
+        'n' => {
+            r.at += 1
+            r.ident("ull")?
+            .Null
+        }
+        't' | 'f' => .Bool(r.truth()?),
+        '"' => .Text(r.text()?),
+        '[' => {
+            let items: Vec<Value> = []
+            r.enter(true)?
+            while r.more()? { items.push(r.value()?) }
+            .List(items)
+        }
+        '{' => {
+            let members: Vec<Member> = []
+            r.enter(false)?
+            loop {
+                match r.key()? {
+                    .None => break,
+                    .Some(name) => {
+                        r.colon()?
+                        let value = r.value()?
+                        members.push(Member { name, value })
+                    }
+                }
+            }
+            .Map(members)
+        }
+        b => if b == '-' || is_digit(b) { .Number(r.number()?) } else { fail r.ahead("expected value") },
+    }
+}
+
+/// The member `name` of an object. The last one with that name counts.
+pub fn Value.member(v: Value, name: str) -> Option<Value> {
+    if v is .Map(members) {
+        for i in 0..members.len() {
+            let at = members.len() - 1 - i
+            if members[at].name == name { return .Some(members[at].value.clone()) }
+        }
+    }
+    .None
+}
+
+// ---- types ----
+
+fn Reader.enter(mut r: Reader, list: bool) fails { search.Unread } {
+    if r.open.len() >= DEEPEST { fail r.ahead("recursion limit exceeded") }
+    r.at += 1
+    r.open.push(Frame { list, first: true, seen: 0, index: 0 })
+}
+
+fn Reader.leave(mut r: Reader) {
+    r.at += 1
+    r.open.truncate(r.open.len() - 1)
+}
+
+/// Goes into a list, whose items `more` then counts out.
+pub fn Reader.list(mut r: Reader) fails { search.Unread } {
+    if r.value_ahead()? != '[' { fail r.mismatch("a sequence") }
+    r.enter(true)?
+}
+
+/// Whether the list has another item, which is read next. Leaves the list when it has none.
+pub fn Reader.more(mut r: Reader) -> bool fails { search.Unread } {
+    if r.item()? { return true }
+    r.leave()
+    false
+}
+
+fn Reader.item(mut r: Reader) -> bool fails { search.Unread } {
+    let top = r.open.len() - 1
+    match r.look() {
+        .None => fail r.ahead("EOF while parsing a list"),
+        .Some(']') => false,
+        .Some(b) => {
+            if r.open[top].first {
+                r.open[top].first = false
+                return true
+            }
+            if b != ',' { fail r.ahead("expected `,` or `]`") }
+            r.at += 1
+            match r.look() {
+                .Some(']') => fail r.ahead("trailing comma"),
+                .Some(_) => true,
+                .None => fail r.ahead("EOF while parsing a value"),
+            }
+        }
+    }
+}
+
+/// The name of the next member. Leaves the object when there is none.
+fn Reader.key(mut r: Reader) -> Option<str> fails { search.Unread } { if r.key_ahead()? { .Some(r.quoted()?) } else { .None } }
+
+/// Whether another member follows, whose name is read next, its first quote behind it. Leaves the object when none does.
+fn Reader.key_ahead(mut r: Reader) -> bool fails { search.Unread } {
+    let top = r.open.len() - 1
+    match r.look() {
+        .None => fail r.ahead("EOF while parsing an object"),
+        .Some('}') => {
+            r.leave()
+            return false
+        }
+        .Some(b) => {
+            if r.open[top].first {
+                r.open[top].first = false
+                if b != '"' { fail r.ahead("key must be a string") }
+            } else {
+                if b != ',' { fail r.ahead("expected `,` or `}`") }
+                r.at += 1
+                match r.look() {
+                    .Some('"') => {}
+                    .Some('}') => fail r.ahead("trailing comma"),
+                    .Some(_) => fail r.ahead("key must be a string"),
+                    .None => fail r.ahead("EOF while parsing a value"),
+                }
+            }
+        }
+    }
+    r.at += 1
+    true
+}
+
+/// The place in `fields` of the name that is read next, looking first where the last one leads. Reads past the name when it
+/// finds it.
+fn Reader.known(mut r: Reader, fields: [str]) -> Option<u64> {
+    let top = r.open.len() - 1
+    let to = r.plain_to()
+    if to == r.bytes.len() || r.bytes[to] != '"' { return .None }
+    let (from, last) = (r.at, r.open[top].index)
+    for n in 0..fields.len {
+        let i = (last + n) % fields.len
+        if is_named(fields[i], r.bytes[from..to]) {
+            r.at = to + 1
+            r.open[top].index = i + 1
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn Reader.colon(mut r: Reader) fails { search.Unread } {
+    match r.look() {
+        .Some(':') => r.at += 1,
+        .Some(_) => fail r.ahead("expected `:`"),
+        .None => fail r.ahead("EOF while parsing an object"),
+    }
+}
+
+/// Goes into the Rust type `named`, whose fields `field` then finds. It may also be a list of all of them.
+pub fn Reader.object(mut r: Reader, named: str) fails { search.Unread } {
+    match r.value_ahead()? {
+        '{' => r.enter(false)?,
+        '[' => r.enter(true)?,
+        _ => fail r.mismatch("struct $named"),
+    }
+}
+
+/// The place in `fields` of the field whose value is read next. None at the end of the type, once every field
+/// that must be there was.
+pub fn Reader.field(mut r: Reader, named: str, fields: [str]) -> Option<u64> fails { search.Unread } {
+    let top = r.open.len() - 1
+    if r.open[top].list {
+        loop {
+            let i = r.open[top].index
+            if i == fields.len {
+                if (r.look() ?? 0) == ']' {
+                    r.leave()
+                    return .None
+                }
+                if r.look().is_none() { fail r.ahead("EOF while parsing a list") }
+                if r.byte() == ',' {
+                    r.at += 1
+                    if (r.look() ?? 0) == ']' { fail r.ahead("trailing comma") }
+                }
+                fail r.ahead("trailing characters")
+            }
+            r.open[top].index = i + 1
+            if r.item()? { return .Some(i) }
+            if !fields[i].ends_with("=") {
+                fail r.about("invalid length $i, expected struct $named with ${fields.len} element${if fields.len == 1 { "" } else { "s" }}")
+            }
+        }
+    }
+    loop {
+        let seen = r.open[top].seen
+        if !r.key_ahead()? {
+            for i in 0..fields.len {
+                let field = fields[i]
+                if (seen >> i) & 1 == 0 && !field.ends_with("=") && !field.ends_with("?") { fail r.here("missing field `$field`") }
+            }
+            return .None
+        }
+        let known = r.known(fields)
+        if known.is_none() {
+            let name = r.quoted()?
+            for i in 0..fields.len { if is_named(fields[i], name) { known = .Some(i) } }
+        }
+        match known {
+            .Some(i) => {
+                if (seen >> i) & 1 == 1 { fail r.about("duplicate field `${bare_name(fields[i])}`") }
+                r.open[top].seen = seen | (1 << i)
+                r.colon()?
+                return .Some(i)
+            }
+            .None => {
+                r.colon()?
+                r.skip()?
+            }
+        }
+    }
+}
+
+fn bare_name(field: str) -> view str { if field.ends_with("=") || field.ends_with("?") { field[0..field.len() - 1] } else { field } }
+
+fn is_named(field: str, name: [u8]) -> bool {
+    let bytes: [u8] = field
+    if bytes.len < name.len || bytes.len > name.len + 1 { return false }
+    for i in 0..name.len { if bytes[i] != name[i] { return false } }
+    bytes.len == name.len && bytes[name.len - 1] != '=' && bytes[name.len - 1] != '?' || bytes.len > name.len && (bytes[name.len] == '=' || bytes[name.len] == '?')
+}
+
+/// Another type than `expected` is there.
+fn Reader.mismatch(mut r: Reader, expected: str) -> search.Unread {
+    let found: Result<str, search.Unread> = try { r.described()? }
+    match found { .Ok(what) => r.here("invalid type: $what, expected $expected"), .Err(e) => e }
+}
+
+fn Reader.described(mut r: Reader) -> str fails { search.Unread } {
+    match r.byte() {
+        'n' => {
+            r.at += 1
+            r.ident("ull")?
+            "null"
+        }
+        't' | 'f' => "boolean `${r.truth()?}`",
+        '"' => {
+            r.at += 1
+            "string ${core.text.quoted(r.quoted()?)}"
+        }
+        '[' => "sequence",
+        '{' => "map",
+        b => {
+            if b != '-' && !is_digit(b) { fail r.ahead("expected value") }
+            match r.number()? { .Whole(n) => "integer `$n`", .Negative(n) => "integer `$n`", .Float(f) => "floating point `${float_text(f)}`" }
+        }
+    }
+}
+
+// ---- strings ----
+
+/// The rest of a string whose first quote was read.
+fn Reader.quoted(mut r: Reader) -> str fails { search.Unread } {
+    let out: Vec<u8> = []
+    let from = r.at
+    r.at = r.plain_to()
+    out.push_bytes(r.bytes[from..r.at])
+    loop {
+        let b = match r.take() { .Some(b) => b, .None => fail r.here("EOF while parsing a string") }
+        if b == '"' { break }
+        if b < 0x20 { fail r.here("control character (\\u0000-\\u001F) found while parsing a string") }
+        if b == '\\' { r.escape(mut out)? } else { out.push(b) }
+    }
+    let read: Option<str> = try std.text.from_utf8_slice(out)
+    match read { .Some(s) => s, .None => fail r.garbled(out) }
+}
+
+/// Where the text that starts here first needs a closer look, which is at its closing quote for most.
+fn Reader.plain_to(r: Reader) -> u64 {
+    let bytes: [u8] = r.bytes
+    let at = r.at
+    while at < bytes.len {
+        let b = bytes[at]
+        if b == '"' || b == '\\' || b < 0x20 { break }
+        at += 1
+    }
+    at
+}
+
+/// `serde_json` counts back from the closing quote to the first byte that is not UTF-8. That is off by what
+/// escapes took, and across a line break.
+fn Reader.garbled(r: Reader, text: Vec<u8>) -> search.Unread {
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..r.at {
+        if r.bytes[i] == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    let back = text.len() - valid_to(text)
+    let column = r.at - start
+    search.Unread { why: "invalid unicode code point at line $line column ${if column > back { column - back } else { 0 }}" }
+}
+
+/// How many bytes come before the first that is not UTF-8.
+fn valid_to(bytes: Vec<u8>) -> u64 {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let lead = bytes[at]
+        let more: u64 = if lead < 0x80 { 0 } else if lead >= 0xC2 && lead < 0xE0 { 1 } else if lead >= 0xE0 && lead < 0xF0 { 2 } else if lead >= 0xF0 && lead < 0xF5 { 3 } else { return at }
+        if at + more >= bytes.len() { return at }
+        for i in 1..more + 1 {
+            let b = bytes[at + i]
+            let low: u8 = if i > 1 { 0x80 } else if lead == 0xE0 { 0xA0 } else if lead == 0xF0 { 0x90 } else { 0x80 }
+            let high: u8 = if i > 1 { 0xBF } else if lead == 0xED { 0x9F } else if lead == 0xF4 { 0x8F } else { 0xBF }
+            if b < low || b > high { return at }
+        }
+        at += more + 1
+    }
+    at
+}
+
+fn Reader.escape(mut r: Reader, mut out: Vec<u8>) fails { search.Unread } {
+    let b = match r.take() { .Some(b) => b, .None => fail r.here("EOF while parsing a string") }
+    match b {
+        '"' | '\\' | '/' => out.push(b),
+        'b' => out.push(8),
+        'f' => out.push(12),
+        'n' => out.push(10),
+        'r' => out.push(13),
+        't' => out.push(9),
+        'u' => {
+            let first = r.hex()?
+            if first >= 0xDC00 && first <= 0xDFFF { fail r.here("lone leading surrogate in hex escape") }
+            if first < 0xD800 || first > 0xDFFF {
+                put(first, mut out)
+                return
+            }
+            for i in 0..2 {
+                match r.take() {
+                    .None => fail r.here("EOF while parsing a string"),
+                    .Some(b) => if b != (if i == 0 { '\\' } else { 'u' }) { fail r.here("unexpected end of hex escape") },
+                }
+            }
+            let second = r.hex()?
+            if second < 0xDC00 || second > 0xDFFF { fail r.here("lone leading surrogate in hex escape") }
+            put(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00), mut out)
+        }
+        _ => fail r.here("invalid escape"),
+    }
+}
+
+fn put(code: u32, mut out: Vec<u8>) {
+    if code < 0x80 {
+        out.push(code.to_u8())
+    } else if code < 0x800 {
+        out.push((0xC0 | (code >> 6)).to_u8())
+        out.push((0x80 | (code & 0x3F)).to_u8())
+    } else if code < 0x10000 {
+        out.push((0xE0 | (code >> 12)).to_u8())
+        out.push((0x80 | ((code >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (code & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (code >> 18)).to_u8())
+        out.push((0x80 | ((code >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((code >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (code & 0x3F)).to_u8())
+    }
+}
+
+fn Reader.hex(mut r: Reader) -> u32 fails { search.Unread } {
+    if r.at + 4 > r.bytes.len() {
+        r.at = r.bytes.len()
+        fail r.here("EOF while parsing a string")
+    }
+    let code: u32 = 0
+    let bad = false
+    for i in r.at..r.at + 4 {
+        match std.enc.hex_nibble(r.bytes[i]) { .Some(n) => code = code * 16 + n.to_u32(), .None => bad = true }
+    }
+    r.at += 4
+    if bad { fail r.here("invalid escape") }
+    code
+}
+
+// ---- numbers ----
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+const MOST: u64 = 18446744073709551615
+
+/// Whether `n` with one more digit is still a u64.
+fn holds(n: u64, digit: u64) -> bool { n < MOST / 10 || (n == MOST / 10 && digit <= MOST % 10) }
+
+/// A number that starts here. It keeps as many digits as a u64 holds and scales them, which is how
+/// `serde_json` rounds a long fraction.
+fn Reader.number(mut r: Reader) -> Num fails { search.Unread } {
+    let positive = r.byte() != '-'
+    if !positive { r.at += 1 }
+    let first = match r.take() { .Some(b) => b, .None => fail r.here("EOF while parsing a value") }
+    if !is_digit(first) { fail r.here("invalid number") }
+    let n: u64 = (first - '0').to_u64()
+    if n == 0 {
+        if is_digit(r.byte()) { fail r.ahead("invalid number") }
+    } else {
+        while is_digit(r.byte()) {
+            let digit = (r.byte() - '0').to_u64()
+            if !holds(n, digit) { return .Float(r.long(positive, n)?) }
+            r.at += 1
+            n = n * 10 + digit
+        }
+    }
+    match r.byte() {
+        '.' => .Float(r.decimal(positive, n, 0)?),
+        'e' | 'E' => .Float(r.exponent(positive, n, 0)?),
+        _ => {
+            if positive { return .Whole(n) }
+            if n == 0 || n > 9223372036854775808 { return .Float(-n.to_f64()) }
+            if n == 9223372036854775808 { .Negative(std.i64.MIN) } else { .Negative(0 - n.to_i64()) }
+        }
+    }
+}
+
+fn Reader.long(mut r: Reader, positive: bool, n: u64) -> f64 fails { search.Unread } {
+    let exponent: i64 = 0
+    while is_digit(r.byte()) {
+        r.at += 1
+        exponent += 1
+    }
+    match r.byte() {
+        '.' => r.decimal(positive, n, exponent)?,
+        'e' | 'E' => r.exponent(positive, n, exponent)?,
+        _ => r.float(positive, n, exponent)?,
+    }
+}
+
+fn Reader.decimal(mut r: Reader, positive: bool, start: u64, before: i64) -> f64 fails { search.Unread } {
+    r.at += 1
+    let n = start
+    let after: i64 = 0
+    while is_digit(r.byte()) {
+        let digit = (r.byte() - '0').to_u64()
+        if !holds(n, digit) {
+            while is_digit(r.byte()) { r.at += 1 }
+            return match r.byte() { 'e' | 'E' => r.exponent(positive, n, before + after)?, _ => r.float(positive, n, before + after)? }
+        }
+        r.at += 1
+        n = n * 10 + digit
+        after -= 1
+    }
+    if after == 0 { fail r.ahead(if r.peek().is_some() { "invalid number" } else { "EOF while parsing a value" }) }
+    match r.byte() { 'e' | 'E' => r.exponent(positive, n, before + after)?, _ => r.float(positive, n, before + after)? }
+}
+
+fn Reader.exponent(mut r: Reader, positive: bool, n: u64, start: i64) -> f64 fails { search.Unread } {
+    r.at += 1
+    let up = r.byte() != '-'
+    if r.byte() == '+' || r.byte() == '-' { r.at += 1 }
+    let first = match r.take() { .Some(b) => b, .None => fail r.here("EOF while parsing a value") }
+    if !is_digit(first) { fail r.here("invalid number") }
+    let exp: i64 = (first - '0').to_i64()
+    while is_digit(r.byte()) {
+        let digit = (r.byte() - '0').to_i64()
+        r.at += 1
+        if exp * 10 + digit > 2147483647 {
+            if n != 0 && up { fail r.here("number out of range") }
+            while is_digit(r.byte()) { r.at += 1 }
+            return if positive { 0.0 } else { -0.0 }
+        }
+        exp = exp * 10 + digit
+    }
+    r.float(positive, n, if up { start + exp } else { start - exp })?
+}
+
+fn Reader.float(r: Reader, positive: bool, n: u64, scale: i64) -> f64 fails { search.Unread } {
+    let f = n.to_f64()
+    let exponent = scale
+    loop {
+        if exponent >= -308 && exponent <= 308 {
+            if exponent >= 0 {
+                f = f * power(exponent)
+                if !std.f64.is_finite(f) { fail r.here("number out of range") }
+            } else {
+                f = f / power(0 - exponent)
+            }
+            break
+        }
+        if f == 0.0 { break }
+        if exponent >= 0 { fail r.here("number out of range") }
+        f = f / 1e308
+        exponent += 308
+    }
+    if positive { f } else { -f }
+}
+
+/// Ten to the power of `n`, which a double holds.
+fn power(n: i64) -> f64 {
+    let p: Option<f64> = try std.num.parse_f64("1e$n")
+    p ?? 0.0
+}
+
+/// A number as `serde_json` writes it.
+pub fn Num.text(n: Num) -> str { match n { .Whole(n) => "$n", .Negative(n) => "$n", .Float(f) => float_text(f) } }
+
+fn float_text(f: f64) -> str { core.json.encode(f) }
+
+// ---- what nobody asked for ----
+
+/// Reads past a value of any type and depth, looking at no more of it than its shape.
+fn Reader.skip(mut r: Reader) fails { search.Unread } {
+    let open: Vec<bool> = []
+    loop {
+        let entered = false
+        match r.value_ahead()? {
+            'n' => {
+                r.at += 1
+                r.ident("ull")?
+            }
+            't' => {
+                r.at += 1
+                r.ident("rue")?
+            }
+            'f' => {
+                r.at += 1
+                r.ident("alse")?
+            }
+            '"' => {
+                r.at += 1
+                r.skip_text()?
+            }
+            '[' => {
+                r.at += 1
+                open.push(true)
+                entered = true
+            }
+            '{' => {
+                r.at += 1
+                open.push(false)
+                entered = true
+            }
+            b => if b == '-' || is_digit(b) { r.skip_number()? } else { fail r.ahead("expected value") },
+        }
+        loop {
+            if open.is_empty() { return }
+            let list = open[open.len() - 1]
+            match r.look() {
+                .None => fail r.ahead(if list { "EOF while parsing a list" } else { "EOF while parsing an object" }),
+                .Some(b) => {
+                    if b == (if list { ']' } else { '}' }) {
+                        r.at += 1
+                        open.truncate(open.len() - 1)
+                        entered = false
+                        continue
+                    }
+                    if entered { break }
+                    if b != ',' { fail r.ahead(if list { "expected `,` or `]`" } else { "expected `,` or `}`" }) }
+                    r.at += 1
+                    break
+                }
+            }
+        }
+        if !open[open.len() - 1] {
+            match r.look() {
+                .Some('"') => r.at += 1,
+                .Some(_) => fail r.ahead("key must be a string"),
+                .None => fail r.ahead("EOF while parsing an object"),
+            }
+            r.skip_text()?
+            r.colon()?
+        }
+    }
+}
+
+fn Reader.skip_text(mut r: Reader) fails { search.Unread } {
+    loop {
+        let b = match r.peek() { .Some(b) => b, .None => fail r.here("EOF while parsing a string") }
+        if b < 0x20 { fail r.here("control character (\\u0000-\\u001F) found while parsing a string") }
+        r.at += 1
+        if b == '"' { return }
+        if b == '\\' {
+            match r.take() {
+                .None => fail r.here("EOF while parsing a string"),
+                .Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') => {}
+                .Some('u') => { let _ = r.hex()? }
+                .Some(_) => fail r.here("invalid escape"),
+            }
+        }
+    }
+}
+
+fn Reader.skip_number(mut r: Reader) fails { search.Unread } {
+    if r.byte() == '-' { r.at += 1 }
+    let first = r.take() ?? 0
+    if !is_digit(first) { fail r.here("invalid number") }
+    if first == '0' {
+        if is_digit(r.byte()) { fail r.ahead("invalid number") }
+    } else {
+        while is_digit(r.byte()) { r.at += 1 }
+    }
+    if r.byte() == '.' {
+        r.at += 1
+        if !is_digit(r.byte()) { fail r.ahead("invalid number") }
+        while is_digit(r.byte()) { r.at += 1 }
+    }
+    if r.byte() == 'e' || r.byte() == 'E' {
+        r.at += 1
+        if r.byte() == '+' || r.byte() == '-' { r.at += 1 }
+        if !is_digit(r.take() ?? 0) { fail r.here("invalid number") }
+        while is_digit(r.byte()) { r.at += 1 }
+    }
+}

@@ -1,0 +1,629 @@
+/// How the screens draw.
+namespace tui
+
+/// One size on each side of the layout's width breakpoint, each short enough to clip.
+const SIZES: [(u16, u16); 2] = [(80, 24), (47, 19)]
+
+const MARK: u16 = 12
+
+fn render(state: State) -> tui.draw.Buffer { render_in(state, .TrueColor) }
+
+fn render_in(state: State, mode: ColorMode) -> tui.draw.Buffer { tui.view.render(state, state.size.0, state.size.1, mode).0 }
+
+fn cell(buf: tui.draw.Buffer, x: u16, y: u16) -> view tui.draw.Cell { buf.cells[buf.at(x, y)] }
+
+fn line(buf: tui.draw.Buffer, y: u16) -> str {
+    let out = ""
+    for x in 0..buf.width { out.push(buf.symbol(x, y)) }
+    std.text.trim_end(out).clone()
+}
+
+/// Every row as ratatui's test terminal writes it, where a wide character hides the cells it covers.
+fn shot_rows(state: State) -> Vec<str> {
+    let buf = render(state)
+    let rows: Vec<str> = []
+    for y in 0..buf.height {
+        let row = ""
+        let skip: u64 = 0
+        for x in 0..buf.width {
+            if skip == 0 { row.push(buf.symbol(x, y)) }
+            skip = std.num.max(skip, tui.draw.cluster_width(buf.symbol(x, y))).saturating_sub(1)
+        }
+        rows.push(row)
+    }
+    rows
+}
+
+fn shot(state: State) -> str { core.text.join(shot_rows(state), "\n") }
+
+/// Where `text` starts on the screen.
+fn find(buf: tui.draw.Buffer, text: str) -> (u16, u16) {
+    for y in 0..buf.height {
+        let row = line(buf, y)
+        let at: Option<u64> = try std.text.find(row, text)
+        if at is .Some(at) { return (std.text.char_count(row[0..at]).to_u16(), y) }
+    }
+    // The text is not on the screen.
+    assert text == ""
+    (0, 0)
+}
+
+/// The rows with the mark on them.
+fn marks(buf: tui.draw.Buffer) -> Vec<u16> { [y for y in 0..buf.height if buf.symbol(MARK, y) == "●"] }
+
+fn heads_row(state: State) -> str {
+    let buf = render(state)
+    line(buf, find(buf, "results │").1)
+}
+
+fn panel_rows(state: State) -> Vec<str> {
+    let buf = render(state)
+    let y = find(buf, "ranking │").1
+    [line(buf, row) for row in y..y + 4]
+}
+
+fn idle(size: (u16, u16)) -> State {
+    let state = with_downloads(size)
+    files(mut state, .Download(id("6f2c81")), wikipedia_files())
+    state
+}
+
+fn streaming(size: (u16, u16)) -> State {
+    let state = with_downloads(size)
+    press(mut state, "/")
+    press(mut state, "night of the living dead")
+    hit(mut state, .Enter)
+    state.update(.SearchUpdate { search: 1, result: partial(), pending: pending_sources() })
+    state
+}
+
+fn file_tree(size: (u16, u16)) -> State {
+    let state = searched(size)
+    press(mut state, "j")
+    hit(mut state, .Enter)
+    files(mut state, .Result(result_id("b7f20d")), dvd_files())
+    press(mut state, "jjjj jj ")
+    state
+}
+
+fn download(size: (u16, u16)) -> State {
+    let state = searched(size)
+    press(mut state, "d")
+    files(mut state, .Download(id("6f2c81")), wikipedia_files())
+    state
+}
+
+fn download_files(size: (u16, u16)) -> State {
+    let state = with_downloads(size)
+    press(mut state, "jj")
+    files(mut state, .Download(id("91fd3b")), stackexchange_files())
+    hit(mut state, .Enter)
+    press(mut state, "jjjjjjjjjjjjjj")
+    state
+}
+
+fn ranking(size: (u16, u16)) -> State {
+    let state = searched(size)
+    press(mut state, "Sjjlll")
+    state
+}
+
+/// The downloads with openwebtext-2019 failed with `code`.
+fn failed_with(code: core.ErrorCode, size: (u16, u16)) -> tui.draw.Buffer {
+    let state = with_downloads(size)
+    let job = jobs()[1].clone()
+    job.status = .Error { error: core.Error.new(code, "the engine stopped it") }
+    state.update(.Watch(.Job { job }))
+    render(state)
+}
+
+fn row_of(buf: tui.draw.Buffer, text: str) -> str { line(buf, find(buf, text).1) }
+
+fn wikipedia_with(move status: core.JobStatus, map: Option<str>) -> State {
+    let state = with_downloads((100, 30))
+    let job = jobs()[0].clone()
+    job.status = move status
+    job.progress.piece_map = match map { .Some(text) => pieces_of(text), .None => .None }
+    state.update(.Watch(.Job { job }))
+    state
+}
+
+/// The row of the download `wikipedia_with` changed.
+fn wikipedia_row(move status: core.JobStatus, map: Option<str>) -> str { row_of(render(wikipedia_with(move status, map)), "wikipedia-en-2026-09-text") }
+
+const SCATTERED: str = "8-8---440--0-01-8--712------6666-22-3-4-----88880-0---0--0--4444"
+
+const ONE_FILE: str = "----------------------------------------84026-------------------"
+
+fn wikipedia_at(rate: u64) -> Msg {
+    let job = jobs()[0].clone()
+    job.progress.down_rate = rate
+    job.progress.eta = .None
+    .Watch(.Job { job })
+}
+
+fn iso(name: str) -> core.Release {
+    core.Release { category: .Some(.Software), ..release("6a1f00", name, "knaben", [], .Some(950), 6100 * MIB, 400) }
+}
+
+fn ubuntu(releases: Vec<core.Release>) -> State {
+    let state = with_downloads((100, 30))
+    press(mut state, "/ubuntu")
+    hit(mut state, .Enter)
+    state.update(.SearchDone { search: 1, result: .Ok(result(releases.clone(), final_sources())) })
+    state
+}
+
+fn searched_for(size: (u16, u16), detected: Option<core.Machine>, preferences: core.Preferences) -> State {
+    let state = with_downloads(size)
+    press(mut state, "/night")
+    hit(mut state, .Enter)
+    let found = result(night(), final_sources())
+    found.query.profile = core.Profile { detected: detected.clone(), preferences: preferences.clone() }
+    state.update(.SearchDone { search: 1, result: .Ok(found) })
+    state
+}
+
+/// The heads of a search that ranked for a 4K TV.
+fn tv_heads(size: (u16, u16)) -> str { heads_row(searched_for(size, .Some(mac()), core.Preferences { screen: .Some(.Tv4k) })) }
+
+fn newer(size: (u16, u16)) -> State {
+    let state = idle(size)
+    state.update(.NewerVersion("0.1.1"))
+    state
+}
+
+fn footer(state: State) -> str { line(render(state), state.size.1 - 1) }
+
+/// `n` spaces, then `text`.
+fn after(n: u64, text: str) -> str { "${std.text.repeat(" ", n)}$text" }
+
+test "a failed download says why in a few words at every width" {
+    let full = failed_with(.DiskFull, (80, 24))
+    assert row_of(full, "openwebtext-2019").ends_with("━━╸─────   36%     disk full")
+    // The reason takes the error ink.
+    let y = find(full, "openwebtext-2019").1
+    assert cell(full, find(full, "disk full").0, y).fg == tui.theme.ERROR
+    assert cell(full, find(full, "disk full").0 - 2, y).fg != tui.theme.ERROR
+    assert row_of(failed_with(.NoSource, (100, 30)), "openwebtext-2019").ends_with("36%     no source")
+    // The reason stands in for the bar.
+    assert row_of(failed_with(.NoSource, (47, 19)), "openwebtext-2019") == "│ openwebtext-2019              no source  36%"
+    // Wider than the bar it stands in for.
+    assert row_of(failed_with(.MetadataTimeout, (40, 19)), "openwebtext-2019") == "│ openwebtext-2019     no metadata  36%"
+}
+
+test "a download getting bytes shows where its pieces sit" {
+    let state = wikipedia_with(.Downloading, .Some(SCATTERED))
+    let buf = render(state)
+    let (x, y) = find(buf, "█▄▁▁▇")
+    assert line(buf, y) == "downloading ● wikipedia-en-2026-09-text                       █▄▁▁▇▂▆▆▂▄██▁▁▄▄   22%      30m left"
+    let plain = render_in(state, .NoColor)
+    // Nothing has arrived: a faint floor.
+    assert cell(plain, x + 2, y).dim
+    // An eighth has arrived: a full-ink floor.
+    assert !cell(plain, x + 3, y).dim
+}
+
+test "a gauge spreads a few wanted slices across every cell" {
+    let one = wikipedia_row(.Downloading, .Some(ONE_FILE))
+    assert one == "downloading ● wikipedia-en-2026-09-text                       ████▄▄▄▁▁▁▂▂▂▆▆▆   22%      30m left"
+    // Nothing wanted.
+    assert wikipedia_row(.Downloading, .Some(std.text.repeat("-", 64))).contains(" ━━━╸──────────── ")
+}
+
+test "a stalled download draws the rule until bytes arrive again" {
+    let state = with_downloads((100, 30))
+    files(mut state, .Download(id("6f2c81")), wikipedia_files())
+    let gauge = "downloading ● wikipedia-en-2026-09-text                       ▃▂▁▄▂▂▁▃▂▁▃▂▂▂▁▁   22%"
+    state.update(wikipedia_at(600))
+    let buf = render(state)
+    let x = find(buf, "▃▂▁▄").0
+    let y = find(buf, "s-multistream.xml.bz2").1
+    assert line(buf, 4) == gauge
+    assert cell(buf, x, y).fg == tui.theme.ACTION
+    later(mut state, 20000)
+    state.update(wikipedia_at(0))
+    // Quiet for 20 s.
+    assert line(render(state), 4) == gauge
+    later(mut state, 10000)
+    state.update(.Tick)
+    let quiet = render(state)
+    assert line(quiet, 4) == "downloading ● wikipedia-en-2026-09-text                       ━━━╸────────────   22%       stalled"
+    // No bytes: pencil, not sage.
+    assert cell(quiet, x, 4).fg == tui.theme.PENCIL
+    assert cell(quiet, x, y).fg == tui.theme.PENCIL
+    state.update(wikipedia_at(600))
+    assert line(render(state), 4) == gauge
+}
+
+test "a download keeps the rule until it has a map and while it is not getting bytes" {
+    assert wikipedia_row(.Downloading, .None).contains(" ━━━╸──────────── ")
+    assert wikipedia_row(.Paused, .Some(SCATTERED)).contains(" ━━━╸──────────── ")
+}
+
+test "a long query is cut so failed sources stay in view" {
+    let state = with_downloads((80, 24))
+    press(mut state, "/night of the living dead 1968 1080p bluray x264")
+    hit(mut state, .Enter)
+    state.update(.SearchDone { search: 1, result: .Ok(result([night()[2].clone()], final_sources())) })
+    let buf = render(state)
+    assert line(buf, 2) == "     search │ night of the living dead 1968 1080p blura…   1 result · 2 failed"
+    let (x, y) = find(buf, "2 failed")
+    assert cell(buf, x, y).fg == tui.theme.ERROR
+    press(mut state, "/")
+    let (typing, caret) = tui.view.render(state, 80, 24, .TrueColor)
+    assert line(typing, 2) == "     search ● of the living dead 1968 1080p bluray x264    1 result · 2 failed"
+    assert caret == Option.Some(tui.draw.Position { x: 55, y: 2 })
+}
+
+test "a toast never pushes out the first hint" {
+    let started = "Started Night of the Living Dead (1968) [DVD]"
+    let state = searched((100, 30))
+    press(mut state, "d")
+    state.say(.Success, started)
+    assert footer(state) == after(14, "$started        space pause   P play   x remove")
+    state.update(.Resize(60, 16))
+    assert footer(state) == after(14, "Started Night of the Living…     space pause")
+}
+
+test "every file of a download is one key away" {
+    let state = with_downloads((80, 24))
+    press(mut state, "jj")
+    files(mut state, .Download(id("91fd3b")), stackexchange_files())
+    assert shot(state).contains("and 15 more files · press enter to list them")
+    hit(mut state, .Enter)
+    press(mut state, "G")
+    let buf = render(state)
+    let y = find(buf, "part20.7z").1
+    assert buf.symbol(MARK, y) == "●"
+    assert line(buf, y).ends_with("100%       100 MiB")
+    // More files above.
+    assert buf.symbol(MARK, y - 12) == "↑"
+    assert line(buf, 23).ends_with("space resume   esc back   o open   ? keys")
+    hit(mut state, .Esc)
+    assert state.focus == .List
+}
+
+test "one peer reads as one peer" {
+    let state = with_downloads((100, 30))
+    let job = jobs()[0].clone()
+    job.progress.peers = 1
+    state.update(.Watch(.Job { job: job.clone() }))
+    assert line(render(state), 6) == "            │   5.3 GiB of 23.0 GiB · 10.0 MiB/s · 1 peer"
+    job.status = .Metadata
+    state.update(.Watch(.Job { job }))
+    assert line(render(state), 4).ends_with("1 peer")
+    assert line(render(state), 6) == "            │   fetching the file list from peers · 1 peer"
+}
+
+test "one source reads as one source" {
+    let state = with_downloads((100, 30))
+    press(mut state, "/night")
+    hit(mut state, .Enter)
+    let one = partial()
+    one.sources.truncate(1)
+    state.update(.SearchUpdate { search: 1, result: one, pending: [] })
+    assert line(render(state), 2).ends_with("searching · 1 of 1 source")
+}
+
+test "every footer keeps its way out and its keys hint at every width" {
+    for w in 40..161u16 {
+        let idling = newer((w, 24))
+        assert footer(idling).ends_with("? keys")
+        assert footer(idling).contains("U update")
+        press(mut idling, "/")
+        assert footer(idling).ends_with("f1 keys")
+        assert footer(idling).contains("0.1.1 available")
+        let picking = file_tree((w, 24))
+        assert footer(picking).ends_with("? keys")
+        assert footer(picking).contains("esc back")
+    }
+    assert footer(newer((47, 19))).ends_with("U update to 0.1.1       space pause   ? keys")
+    // The lower pairs go first.
+    assert footer(file_tree((47, 19))).ends_with("space pick   esc back   ? keys")
+}
+
+test "a typing user sees that f1 opens the keys" {
+    let state = with_downloads((100, 30))
+    press(mut state, "/")
+    assert line(render(state), 29).ends_with("enter search   ↓ list   f1 keys")
+    press(mut state, "night")
+    hit(mut state, .F(1))
+    assert shot(state).contains("     always │ ? f1 keys")
+}
+
+test "a cut name keeps its end" {
+    let screen = shot(searched((80, 24)))
+    assert screen.contains("Night of…(1968) [DVD]")
+    assert screen.contains("Night.of.the…BluRay.x264")
+}
+
+test "a row shows the resolution and its details spell out the quality" {
+    let state = searched((100, 30))
+    press(mut state, "jj")
+    let buf = render(state)
+    let y = find(buf, "BluRay.x264").1
+    assert line(buf, y).ends_with("BluRay.x264      trusted   1080p   7.8 GiB    214    3y")
+    assert line(buf, y + 1) == "            │   knaben · trusted uploader · 1080p h264"
+    let y = find(buf, "CAM.x264").1
+    assert line(buf, y).ends_with("CAM.x264        cam               1.4 GiB     41   60d")
+    let y = find(buf, "(1968) colorized").1
+    assert line(buf, y).ends_with("colorized     pd                734 MiB    web    6y")
+}
+
+test "a film search says what it ranked for in as many parts as fit" {
+    assert heads_row(searched((160, 45))) == "    results │ ranked for this Mac: 1080p screen, HDR, HEVC, arm64, English                       size  seeds   age"
+    assert heads_row(searched((80, 24))) == "    results │ ranked for this Mac: 1080p screen, HDR, HEVC   size  seeds   age"
+    assert heads_row(searched((70, 20))) == "    results │ ranked for this Mac: 1080p screen    size  seeds   age"
+    assert heads_row(searched((60, 16))) == "    results │ ranked for this Mac        size  seeds   age"
+    let state = searched((100, 30))
+    press(mut state, "s")
+    assert heads_row(state).contains("results │ most seeds first")
+}
+
+test "a search ranks for what its results depend on" {
+    // Software that names an architecture.
+    let named = heads_row(ubuntu([iso("ubuntu-24.04.1-desktop-amd64.iso")]))
+    assert named == "    results │ ranked for this Mac: arm64                                         size  seeds   age"
+    let book = heads_row(ubuntu([iso("Ubuntu Linux Bible, 10th Edition")]))
+    assert book == "    results │ best match first                                                   size  seeds   age"
+}
+
+test "a search before detection says so without cutting the words" {
+    let wide = heads_row(searched_for((80, 24), .None, core.Preferences {}))
+    assert wide == "    results │ ranked for this machine, not detected yet      size  seeds   age"
+    // Never "ranked for this machine".
+    let narrow = heads_row(searched_for((60, 16), .None, core.Preferences {}))
+    assert narrow == "    results │ best match first           size  seeds   age"
+}
+
+test "a search with overrides names them or only the machine" {
+    assert tv_heads((160, 45)) == "    results │ ranked for this Mac: 2160p screen, arm64, English · overrides: screen tv-4k        size  seeds   age"
+    assert tv_heads((100, 30)) == "    results │ ranked for this Mac: 2160p screen · overrides: screen tv-4k        size  seeds   age"
+    assert tv_heads((80, 24)) == "    results │ ranked for this Mac · overrides: screen tv-4k  size  seeds   age"
+    // Not "1080p screen, no HDR" without the H.264 that the override set.
+    let h264 = heads_row(searched_for((80, 24), .Some(mac()), core.Preferences { playback: .Some(.H264) }))
+    assert h264 == "    results │ ranked for this Mac                            size  seeds   age"
+}
+
+test "the ranking panel shows what was detected and takes the one mark" {
+    let state = searched((80, 24))
+    press(mut state, "S")
+    assert panel_rows(state) == [
+        "    ranking │ for this Mac: 1080p screen, HDR, HEVC, arm64, English",
+        "            ● screen    [auto] phone  laptop  tv  tv-4k         detected 1080p",
+        "            │ max size  [none] 2 GiB  8 GiB  20 GiB",
+        "            │ playback  [auto] hevc-hdr  hevc  h264          detected hevc-hdr",
+    ]
+    let buf = render(state)
+    // The panel has the keys, not the result under the cursor.
+    assert marks(buf) == [find(buf, "screen    [auto]").1]
+    // The cursor's details close.
+    assert !shot(state).contains("archive.org · public domain")
+    assert line(buf, 23).ends_with("enter save   esc close   ← → choose")
+    press(mut state, "l")
+    let plain = render_in(state, .NoColor)
+    let (x, y) = find(plain, "[phone]")
+    // The pick is bold without color, and the other choices are faint.
+    assert cell(plain, x, y).bold
+    assert cell(plain, x - 5, y).dim
+    // The words stay put.
+    assert line(plain, y).contains("screen     auto [phone] laptop  tv")
+}
+
+test "the panel previews what search would rank for" {
+    let state = searched((100, 30))
+    press(mut state, "Sllll")
+    // A TV's player is not this Mac's, so nothing limits playback.
+    assert panel_rows(state) == [
+        "    ranking │ for this Mac: 2160p screen, arm64, English",
+        "            ● screen     auto  phone  laptop  tv [tv-4k]                            detected 1080p",
+        "            │ max size  [none] 2 GiB  8 GiB  20 GiB",
+        "            │ playback  [auto] hevc-hdr  hevc  h264                                      any codec",
+    ]
+    // The list keeps its order until a save, and says it ranks for the saved picks.
+    assert heads_row(state).contains("ranked for this Mac: 1080p screen")
+    assert heads_row(state).contains(", arm64 (saved)")
+    press(mut state, "jl")
+    assert panel_rows(state)[2] == "            ● max size   none [2 GiB] 8 GiB  20 GiB                        blocks larger downloads"
+}
+
+test "before any search the panel shows the machine detected at start" {
+    let state = with_downloads((100, 30))
+    press(mut state, "S")
+    assert panel_rows(state)[0] == "    ranking │ for this machine, not detected yet"
+    assert panel_rows(state)[1].ends_with("not detected yet")
+    state.update(Msg.Machine(mac()))
+    assert panel_rows(state)[0] == "    ranking │ for this Mac: 1080p screen, HDR, HEVC, arm64, English"
+    assert panel_rows(state)[1].ends_with("detected 1080p")
+}
+
+test "the panel opens on the saved overrides and fits 60 columns" {
+    let five = core.Preferences { screen: .Some(.Laptop), max_size: .Some(5000000000), playback: .Some(.H264) }
+    let state = searched_for((60, 16), .Some(mac()), five)
+    press(mut state, "S")
+    // The notes at the ends drop where they do not fit.
+    assert panel_rows(state) == [
+        "    ranking │ for this Mac: 1080p screen, no HDR",
+        "            ● screen     auto  phone [laptop] tv  tv-4k",
+        "            │ max size   none  2 GiB [5 GB] 8 GiB  20 GiB",
+        "            │ playback   auto  hevc-hdr  hevc [h264]",
+    ]
+}
+
+test "help lists the ranking key" {
+    let state = searched((100, 30))
+    press(mut state, "?")
+    assert shot(state).contains("S ranking")
+    press(mut state, "S")
+    assert state.help == false
+    assert state.ranking.is_some() == true
+}
+
+test "a file list error sits three cells after the facts" {
+    let state = searched((100, 30))
+    let error = core.Error.new(.MetadataTimeout, "no peer sent the file list")
+    state.update(Msg.Files { item: Item.Result(result_id("4c1e9a")), result: .Err(error) })
+    let buf = render(state)
+    let y = find(buf, "no peer sent").1
+    assert line(buf, y) == "            │   archive.org · public domain   no peer sent the file list"
+}
+
+test "a narrow window keeps the room for names" {
+    let buf = render(searched((60, 16)))
+    let y = find(buf, "3.4 GiB").1
+    assert line(buf, y) == "            │ Night…[DVD]  pd         3.4 GiB    web   12y"
+}
+
+test "a search without qualities keeps the room for names" {
+    let release = release("6a1f00", "ubuntu-24.04.1-desktop-amd64.iso", "knaben", [.Official], .Some(950), 6100 * MIB, 400)
+    let row = row_of(render(ubuntu([release])), "ubuntu-24.04.1")
+    assert row.ends_with("amd64.iso                     official   6.0 GiB    950    1y")
+}
+
+test "a small window asks to grow" {
+    assert shot(app((80, 9))).contains("Make the window at least 30×10.")
+    let narrow = shot(app((24, 12)))
+    assert narrow.contains("Make the window") && narrow.contains("at least 30×10.")
+}
+
+test "every screen draws at every size from the smallest up" {
+    let drawn: u64 = 0
+    for w in tui.layout.MIN_WIDTH..62 {
+        for h in [tui.layout.MIN_HEIGHT, 12, 16, 19, 24] {
+            let size = (w, h)
+            let help = searched(size)
+            press(mut help, "?")
+            let confirm = with_downloads(size)
+            press(mut confirm, "jjx")
+            for state in [idle(size), streaming(size), file_tree(size), download(size), ranking(size), help, confirm] {
+                let buf = render(state)
+                assert buf.cells.len() == w.to_u64() * h.to_u64()
+                drawn += 1
+            }
+        }
+    }
+    assert drawn == 1120
+}
+
+test "the selected row is bright and bold with the mark beside it" {
+    let state = searched((100, 30))
+    press(mut state, "j")
+    let buf = render(state)
+    let (x, y) = find(buf, "Night of the Living Dead (1968) [DVD]")
+    assert cell(buf, x, y).fg == tui.theme.INK
+    assert cell(buf, x, y).bold == true
+    assert buf.symbol(MARK, y) == "●"
+    assert cell(buf, MARK, y).fg == tui.theme.ACTION
+    let (x, y) = find(buf, "Night.of.the…Dead.1968.1080p")
+    assert cell(buf, x, y).fg == tui.theme.TEXT
+    assert buf.symbol(MARK, y) == "│"
+}
+
+test "the mark shows where keys go" {
+    let state = searched((100, 30))
+    press(mut state, "/")
+    let buf = render(state)
+    // Typing: the mark is on the search line.
+    assert marks(buf) == [tui.layout.SEARCH]
+    // No row is selected while typing.
+    let (x, y) = find(buf, "Night of the Living Dead (1968)")
+    assert cell(buf, x, y).fg == tui.theme.TEXT
+}
+
+test "the margin labels each group once" {
+    let buf = render(searched((100, 30)))
+    let labels: Vec<str> = []
+    for y in 0..30u16 {
+        let word = ""
+        for x in 0..11u16 { word.push(buf.symbol(x, y)) }
+        if !std.text.trim(word).is_empty() { labels.push(std.text.trim(word).clone()) }
+    }
+    assert labels == ["torrential", "search", "downloading", "error", "paused", "done", "results"]
+    let (x, y) = find(buf, "error │")
+    assert x == 6
+    assert cell(buf, x, y).fg == tui.theme.ERROR
+}
+
+test "errors and warnings take the error ink" {
+    let buf = render(searched((100, 30)))
+    for text in ["apibay and nyaa failed", "cam "] {
+        let (x, y) = find(buf, text)
+        assert cell(buf, x, y).fg == tui.theme.ERROR
+    }
+    // No seeds is in the red.
+    let y = find(buf, "720p WEB").1
+    let zero: u16 = 0
+    for x in 0..100u16 { if buf.symbol(x, y) == "0" { zero = x } }
+    assert cell(buf, zero, y).fg == tui.theme.ERROR
+}
+
+test "remove asks in the margin and says the files stay" {
+    let state = searched((100, 30))
+    press(mut state, "djjx")
+    let buf = render(state)
+    let (x, y) = find(buf, "remove?")
+    assert x == 4
+    assert cell(buf, x, y).fg == tui.theme.ERROR
+    assert line(buf, y).contains("● stackexchange")
+    assert line(buf, y + 1).contains("Files are kept in ~/Downloads/torrential.")
+    assert line(buf, y + 1).ends_with("enter remove   esc cancel")
+    assert line(buf, 29) == ""
+}
+
+test "a result in downloads offers the way there" {
+    let state = searched((100, 30))
+    let job = core.Job { id: id("4c1e9a"), ..jobs()[0].clone() }
+    state.update(.Started { release: result_id("4c1e9a"), result: .Ok(started_reply(job)) })
+    state.toast = .None
+    assert footer(state).ends_with("d downloads   s sort   ? keys")
+    assert shot(state).contains("in downloads · press d to view it")
+}
+
+test "without color the mark the ticks and the words still carry meaning" {
+    let state = searched((100, 30))
+    press(mut state, "j")
+    hit(mut state, .Enter)
+    files(mut state, .Result(result_id("b7f20d")), dvd_files())
+    press(mut state, "jj ")
+    let buf = render_in(state, .NoColor)
+    for c in buf.cells { assert c.fg == .Reset && c.bg == .Reset }
+    let (x, y) = find(buf, "Night.asr.srt")
+    assert buf.symbol(MARK, y) == "●"
+    assert cell(buf, x, y).bold
+    // Space left it out.
+    assert line(buf, y).contains("· Night.asr.srt")
+    assert line(buf, y + 1).contains("✓ Night.gif")
+    // Pencil turns faint.
+    let (x, y) = find(buf, "ranked for this Mac")
+    assert cell(buf, x, y).dim
+    assert shot(state).contains("1 executable excluded")
+}
+
+test "low disk space is said in words" {
+    let state = searched((100, 30))
+    press(mut state, "j")
+    hit(mut state, .Enter)
+    files(mut state, .Result(result_id("b7f20d")), dvd_files())
+    state.update(.FreeSpace(.Some(3 * GIB)))
+    let low = render_in(state, .NoColor)
+    assert line(low, 0).ends_with("↓ 10.0 MiB/s   low on space · 3.0 GiB free")
+    let y = find(low, "11 of 12 files").1
+    assert line(low, y).contains("11 of 12 files · 398 MiB short of space")
+    state.update(.FreeSpace(.Some(40 * GIB)))
+    let enough = render_in(state, .NoColor)
+    // Nothing follows the rate.
+    assert line(enough, 0).ends_with("     ↓ 10.0 MiB/s")
+    assert line(enough, y).contains("11 of 12 files · 40.0 GiB free")
+}
+
+test "an unreachable engine says so with its hint" {
+    let state = app((100, 30))
+    let error = core.Error.new(.DaemonUnavailable, "the engine did not start within 10s").hinted("see ~/.local/state/torrential/engine.log")
+    state.update(.WatchLost(error))
+    let screen = shot(state)
+    assert screen.contains("engine unreachable")
+    assert screen.contains("engine │ Cannot reach the engine.")
+    assert screen.contains("see ~/.local/state/torrential/engine.log")
+    assert screen.contains("Cannot reach the engine: the engine did not start within 10s")
+}

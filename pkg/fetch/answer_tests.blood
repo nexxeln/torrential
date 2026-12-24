@@ -1,0 +1,60 @@
+/// What the client makes of answers, whole and broken. The words are the ones reqwest 0.13.5 gave to
+/// the same bytes.
+namespace fetch
+
+/// An answer in a line: its status and body, or its failure.
+priv fn told(r: Result<Reply, Error>) -> str {
+    match r {
+        .Ok(reply) => "${reply.status} ${std.text.from_utf8_lossy(reply.body)}"
+        .Err(.Connect { fault }) => "connect ${fault.reason()}"
+        .Err(.Decode { fault }) => "decode ${fault.reason()}"
+        .Err(e) => "$e"
+    }
+}
+
+test "an answer is read as reqwest reads it" {
+    let asking: str = "connect error sending request: client error (SendRequest): "
+    let decoding: str = "decode error decoding response body: "
+    let cases: Vec<(str, str)> = [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", "200 hello")
+        ("HTTP/1.1 200\r\nContent-Length: 5\r\n\r\nhello", "200 hello")
+        ("HTTP/1.1 200 OK\nContent-Length: 5\n\nhello", "200 hello")
+        ("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello", "200 hello")
+        ("HTTP/1.0 200 OK\r\n\r\nhello", "200 hello")
+        ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA", "200 hello")
+        ("HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello", "200 hello")
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2;x=y\r\nlo\r\n0\r\nTrailer: 1\r\n\r\n", "200 hello")
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\nA\r\nhellohello\r\n0\r\n\r\n", "200 hellohello")
+        ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", "200 hello")
+        ("HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: 5\r\n\r\nhello", "200 hello")
+        ("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n", "200 ")
+        ("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early\r\nLink: x\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", "200 hello")
+        ("HTTP/1.1 204 N\r\n\r\n", "204 ")
+        ("HTTP/1.1 304 N\r\nContent-Length: 5\r\n\r\n", "304 ")
+        ("HTTP/1.1 404 Nope\r\nContent-Length: 2\r\n\r\nno", "404 no")
+        ("HTTP/1.1 302 F\r\nContent-Length: 0\r\n\r\n", "302 ")
+        ("HTTP/1.1 302 F\r\nLocation: http://[bad\r\nContent-Length: 0\r\n\r\n", "302 ")
+        ("HTTP/1.1 302 F\r\nLocation: ftp://x/y\r\nContent-Length: 0\r\n\r\n", "connect builder error: URL scheme is not allowed")
+        ("", "${asking}connection closed before message completed")
+        ("HTTP/1.1 200 OK\r\nContent-", "${asking}connection closed before message completed")
+        ("not http at all\r\n\r\n", "${asking}invalid HTTP version parsed")
+        ("HTTP/2.0 200 OK\r\n\r\nhello", "${asking}invalid HTTP version parsed")
+        ("HTTP/1.1 099 X\r\n\r\n", "${asking}invalid HTTP status-code parsed")
+        ("HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n", "${asking}invalid HTTP header parsed")
+        ("HTTP/1.1 200 OK\r\nX: a\r\n b\r\n\r\n", "${asking}invalid HTTP header parsed")
+        ("HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhello", "${asking}invalid HTTP header parsed")
+        ("HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nhello", "${asking}invalid content-length parsed")
+        ("HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello", "${asking}invalid content-length parsed")
+        ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello", "${asking}invalid content-length parsed")
+        ("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "${asking}unexpected transfer-encoding parsed")
+        ("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nhello", "${decoding}error reading a body from connection: end of file before message length reached")
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel", "${decoding}error reading a body from connection: end of file before message length reached")
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhel", "${decoding}error reading a body from connection: Invalid chunk size line: missing size digit")
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffff\r\nhel", "${decoding}error reading a body from connection: invalid chunk size: overflow")
+        ("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhello", "${decoding}Invalid gzip header")
+        ("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 5\r\n\r\nhello", "${decoding}reached unexpected EOF")
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (bytes, expected) in cases { assert told(get_reply(bytes)?) == expected }
+    }
+}

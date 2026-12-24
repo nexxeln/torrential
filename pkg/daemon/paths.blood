@@ -1,0 +1,198 @@
+/// Where torrential keeps its files.
+namespace daemon
+
+@derive(Eq, Show)
+pub struct Paths {
+    pub config: str
+    pub state: str
+    pub cache: str
+    /// What torrential keeps for the person, such as the plays it is downloading.
+    pub data: str
+    pub runtime: str
+    pub downloads: str
+}
+
+/// The longest path of a socket: `sun_path` is 104 bytes on macOS and 108 on Linux, each with the final zero.
+pub fn max_socket_path() -> u64 { if std.os.macos() { 103 } else { 107 } }
+
+pub fn Paths.from_process(env: Env) -> Paths needs { std.sys.Fs, host.Calls } fails { core.Error } {
+    Paths.resolve(env, host.uid(), os_downloads(env))?
+}
+
+/// The person's download folder as the desktop names it: `XDG_DOWNLOAD_DIR` in `user-dirs.dirs` on Linux,
+/// `Downloads` on macOS, and where the person moved it on Windows.
+fn os_downloads(env: Env) -> Option<str> needs { std.sys.Fs, host.Calls } {
+    if std.os.target() is .Windows { return host.downloads_folder() }
+    let home = match env.home() { .Some(home) => home, .None => return .None }
+    if std.os.macos() { return .Some(daemon.files.join(home, "Downloads")) }
+    let set = env.get("XDG_CONFIG_HOME") ?? ""
+    let config = if daemon.files.is_absolute(set) { set } else { daemon.files.join(home, ".config") }
+    match daemon.files.text(daemon.files.join(config, "user-dirs.dirs")) {
+        .Some(text) => download_dir(home, text),
+        .None => .None,
+    }
+}
+
+/// The download folder in the text of `user-dirs.dirs`.
+fn download_dir(home: str, text: str) -> Option<str> {
+    for line in core.text.split(text, "\n") {
+        let pair = match core.text.split_once(line, "=") { .Some(pair) => pair, .None => continue }
+        if blank_trimmed(pair.0) != "XDG_DOWNLOAD_DIR" { continue }
+        let value = blank_trimmed(pair.1)
+        if value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"") { continue }
+        let inner = value[1..value.len() - 1].clone()
+        // A folder set to the home folder is turned off.
+        if inner == "$$HOME/" { continue }
+        if core.text.after(inner, "$$HOME/") is .Some(rest) { return .Some(daemon.files.join(home, unescaped(rest))) }
+        if inner.starts_with("/") { return .Some(unescaped(inner)) }
+    }
+    .None
+}
+
+fn blank_trimmed(s: str) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && (std.text.byte(s, from) == ' ' || std.text.byte(s, from) == '\t') { from += 1 }
+    while to > from && (std.text.byte(s, to - 1) == ' ' || std.text.byte(s, to - 1) == '\t') { to -= 1 }
+    s[from..to].clone()
+}
+
+fn unescaped(s: str) -> str {
+    let out = ""
+    let escaped = false
+    for c in s.chars() {
+        if c == '\\' && !escaped { escaped = true; continue }
+        escaped = false
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+pub fn Paths.resolve(env: Env, uid: u32, os_downloads: Option<str>) -> Paths fails { core.Error } {
+    let home = env.home()
+    let own = env.get("TORRENTIAL_HOME")
+    let downloads = if os_downloads is .Some(d) { daemon.files.join(d, "torrential") }
+        else if home is .Some(h) { daemon.files.join(h, "Downloads/torrential") }
+        else if own is .Some(r) { daemon.files.join(r, "downloads") }
+        else { fail no_home() }
+    if own is .Some(root) { return Paths.under(root, downloads) }
+    if std.os.target() is .Windows {
+        // Windows keeps an app's own files under the person's local app data folder.
+        return match env.get("LOCALAPPDATA") {
+            .Some(local) => Paths.under(daemon.files.join(local, "torrential"), downloads),
+            .None => fail no_home(),
+        }
+    }
+    let home = match home { .Some(home) => home, .None => fail no_home() }
+    Paths {
+        config: xdg(env, "XDG_CONFIG_HOME", home, ".config"),
+        state: xdg(env, "XDG_STATE_HOME", home, ".local/state"),
+        cache: xdg(env, "XDG_CACHE_HOME", home, ".cache"),
+        data: xdg(env, "XDG_DATA_HOME", home, ".local/share"),
+        runtime: match env.get("XDG_RUNTIME_DIR") {
+            .Some(dir) => daemon.files.join(dir, "torrential"),
+            .None => "/tmp/torrential-$uid",
+        },
+        downloads,
+    }
+}
+
+fn xdg(env: Env, key: str, home: str, fallback: str) -> str {
+    daemon.files.join(env.get(key) ?? daemon.files.join(home, fallback), "torrential")
+}
+
+fn Paths.under(root: str, downloads: str) -> Paths {
+    Paths {
+        config: daemon.files.join(root, "config"),
+        state: daemon.files.join(root, "state"),
+        cache: daemon.files.join(root, "cache"),
+        data: daemon.files.join(root, "data"),
+        runtime: daemon.files.join(root, "run"),
+        downloads: downloads.clone(),
+    }
+}
+
+/// A new path for a player's socket. `n` tells the sockets of one engine apart. On Windows it is a named pipe, which is what
+/// mpv opens there.
+pub fn Paths.player_socket(p: Paths, pid: u32, n: u64) -> str {
+    if std.os.target() is .Windows { "\\\\.\\pipe\\torrential-player-$pid-$n" } else { daemon.files.join(p.runtime, "player-$pid-$n.sock") }
+}
+
+pub fn Paths.lock(p: Paths) -> str { daemon.files.join(p.state, "engine.lock") }
+
+/// Where the engine that holds the lock at `lock` writes its process ID: in the lock file, or beside it on Windows, which
+/// lets no other process read a locked file.
+pub fn pid_file(lock: str) -> str { if std.os.target() is .Windows { std.path.with_extension_in(.Windows, lock, "pid") ?? lock } else { lock.clone() } }
+
+pub fn Paths.log(p: Paths) -> str { daemon.files.join(p.state, "engine.log") }
+
+/// The log before the last time it grew too long.
+pub fn Paths.previous_log(p: Paths) -> str { daemon.files.join(p.state, "engine.log.1") }
+
+pub fn Paths.database(p: Paths) -> str { daemon.files.join(p.state, "state.db") }
+
+/// torrential's own folder for plays. Each play downloads into a folder of its own inside it, and nothing
+/// else writes there.
+pub fn Paths.plays(p: Paths) -> str { daemon.files.join(p.data, "plays") }
+
+pub fn Paths.startup_error(p: Paths) -> str { daemon.files.join(p.state, "engine.error") }
+
+/// Keeps why the engine could not start, for the client that started it to report.
+pub fn Paths.record_startup_error(p: Paths, error: core.Error) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let file = p.startup_error()
+    let text: [u8] = core.json.encode(error)
+    try { std.sys.Fs.write(file, text.to_vec())? } catch {
+        std.sys.IoError { kind, path } => daemon.log.lost("write $file", daemon.files.why(std.sys.IoError { kind, path })),
+    }
+}
+
+/// Why the engine last could not start, or None when it left no record. A record that does not parse is an
+/// error.
+pub fn Paths.recorded_startup_error(p: Paths) -> Option<core.Error> needs { std.sys.Fs } fails { std.json.Bad } {
+    match daemon.files.text(p.startup_error()) {
+        .Some(text) => .Some(core.json.decode<core.Error>(text)?),
+        .None => .None,
+    }
+}
+
+/// Left by the engine for the next command to say it added the login service.
+pub fn Paths.login_service_added(p: Paths) -> str { daemon.files.join(p.state, "login-service-added") }
+
+/// Left by `torrential engine uninstall`, so the engine never adds the login service again.
+pub fn Paths.login_service_declined(p: Paths) -> str { daemon.files.join(p.state, "no-login-service") }
+
+/// Left by `torrential server install` when it turned lingering on, so uninstall turns it off.
+pub fn Paths.server_lingers(p: Paths) -> str { daemon.files.join(p.state, "server-lingers") }
+
+/// Holds the port the engine last served the web app on.
+pub fn Paths.http_port(p: Paths) -> str { daemon.files.join(p.state, "http-port") }
+
+/// Holds the port the engine serves on now and the token that lets this user's torrential in, which only
+/// this user can read. It stays while the engine restarts for an update.
+pub fn Paths.engine_token(p: Paths) -> str { daemon.files.join(p.state, "engine-token") }
+
+/// The engines on other machines that `torrential connect` paired with, their device tokens, and the one
+/// this torrential drives, which only this user can read.
+pub fn Paths.remotes(p: Paths) -> str { daemon.files.join(p.state, "remotes.json") }
+
+/// Left by an engine that exits for the login service to start the next one.
+pub fn Paths.switching(p: Paths) -> str { daemon.files.join(p.state, "engine.switching") }
+
+/// Makes the state folder, if it is not there, so that only this user can change it.
+pub fn Paths.make_state(p: Paths) needs { std.sys.Fs } fails { std.sys.IoError } { daemon.files.make_folders(p.state, 0o700)? }
+
+fn no_home() -> core.Error {
+    core.Error.new(.StateCorrupt, "HOME is not set, so torrential has no default location for its files")
+        .hinted("set HOME, or set TORRENTIAL_HOME to a directory for torrential's files")
+}
+
+/// Refuses a state folder on a network file system.
+pub fn check_state_filesystem(state: str) needs { host.Calls } fails { core.Error } {
+    let kind: Option<str> = try { host.network_kind(state)? } catch {
+        std.sys.IoError { kind, path } => fail core.Error.new(.StateCorrupt, "cannot inspect $state: ${daemon.files.why(std.sys.IoError { kind, path })}"),
+    }
+    if kind is .Some(name) {
+        fail core.Error.new(.StateCorrupt, "the state directory $state is on a network filesystem ($name)")
+            .hinted("set TORRENTIAL_HOME to a directory on a local disk")
+    }
+}

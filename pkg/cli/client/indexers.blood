@@ -1,0 +1,42 @@
+/// `torrential indexers`: the Torznab indexers the engine searches, such as the trackers added to Jackett or
+/// Prowlarr.
+namespace cli.client
+
+/// How many category names a row shows.
+const CATEGORIES_SHOWN: u64 = 4
+
+pub fn indexers_doc(list: core.IndexerList) -> cli.output.Doc {
+    let summary = [core.units.count(list.indexers.len(), "indexer")].to_vec()
+    if !list.added.is_empty() { summary.push("added ${core.text.join(list.added, ", ")}") }
+    for i in list.indexers { if i.check is .Fails { reason } { summary.push("${i.name} does not answer: $reason") } }
+    if list.indexers.is_empty() { summary.push("add one with torrential indexers add <address> --key <key>") }
+    cli.output.Doc { body: .Table { header: ["NAME", "ANSWERS", "KEY", "CATEGORIES", "URL"], rows: [indexer_row(i) for i in list.indexers] }, summary, next: .None }
+}
+
+fn indexer_row(i: core.Indexer) -> Vec<cli.output.Cell> {
+    let categories = cli.output.NONE
+    if i.check is .Answers { categories: list } {
+        let names = [list[n].name.clone() for n in 0..std.num.min<u64>(list.len(), CATEGORIES_SHOWN)]
+        if list.len() > CATEGORIES_SHOWN { names.push("+${list.len() - CATEGORIES_SHOWN}") }
+        if !names.is_empty() { categories = core.text.join(names, ", ") }
+    }
+    [
+        cli.output.styled(i.name, .Accent),
+        if i.check is .Answers { .. } { cli.output.styled("yes", .Mint) } else { cli.output.styled("no", .Error) },
+        cli.output.cell(match i.key { .None => cli.output.NONE, .Config => "config.yaml", .Env(name) => "$$$name" }),
+        cli.output.cell(categories),
+        cli.output.cell(i.url),
+    ]
+}
+
+pub fn indexers_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    let request: core.Request = match m.command {
+        "indexers add" => .AddIndexer { url: m.text("url") ?? "", name: m.text("name"), key: match m.text("key") { .Some(k) => core.ApiKey.new(k), .None => .None } },
+        "indexers remove" => .RemoveIndexer { name: m.text("name") ?? "" },
+        _ => .Indexers,
+    }
+    match conn.ask(request)? {
+        .Indexers { list } => cli.output.emit(mode, indexers_doc(list), cli.output.typed("indexers", list)),
+        other => fail unexpected(other),
+    }
+}

@@ -1,0 +1,80 @@
+/// A film's or an episode's sources as a list to choose from, in a panel that is open.
+namespace web
+
+/// The sources to choose from, the one that plays first, then in the order Play tries them. `current` is the
+/// source that plays, as it was when it started, and `playing` the IDs a list may give it.
+fn choices(found: Vec<core.Release>, current: Option<core.Release>, playing: Vec<str>) -> Vec<core.Release> {
+    let at = found.find_index({ r => playing.contains(r.id.text()) })
+    let here: Option<core.Release> = match at { .Some(i) => .Some(found[i].clone()), .None => current.clone() }
+    let out: Vec<core.Release> = []
+    if here is .Some(h) {
+        out.push(h.clone())
+        for r in found { if r.id != h.id { out.push(r.clone()) } }
+        out
+    } else {
+        found.clone()
+    }
+}
+
+/// The release of a list that was chosen.
+pub fn App.chosen(a: App, owner: Owner, id: str, current: Option<core.Release>) -> Option<core.Release> {
+    if current is .Some(c) { if c.id.text() == id { return .Some(c.clone()) } }
+    a.releases(owner).find { r => r.id.text() == id }
+}
+
+/// Focus starts on the source that plays. `switching` is the ID of the source being switched to.
+pub fn source_choices(a: App, owner: Owner, current: Option<core.Release>, playing: Vec<str>, switching: str) -> Vec<web.dom.Node> needs { Page } {
+    let state = a.search(owner)
+    let releases = choices(a.releases(owner), current, playing)
+    let items: Vec<web.dom.Node> = []
+    let others = false
+    for r in releases {
+        let id = r.id.text()
+        let here = playing.contains(id)
+        if !here { others = true }
+        items.push(box("li", "", [press("flex w-full items-start gap-2 rounded-lg px-3 py-2 text-left text-sm hover:bg-white/10 focus-visible:bg-white/10 aria-current:bg-white/10 pointer-coarse:py-3", .Choose { owner, id: id.clone() }, [set_if(here, "aria-current", "true")], [
+            choice(r, here),
+            if id == switching { spinner("mt-0.5 size-4 shrink-0 text-soft") } else { none() },
+        ])]).keyed(id))
+    }
+    let says = match state {
+        .Looking { pending, .. } => if pending.is_empty() { "Looking for sources" } else { web.text.glue(["Looking for sources, waiting for ", web.format.list(pending)]) },
+        .Done { .. } => if others { "" } else { "No other source was found." },
+        .Failed { error } => web.format.sentence(error.message),
+        .Idle => "",
+    }
+    let some = !items.is_empty()
+    [
+        // Keyed by whether it lists any, so that the first ones to arrive take the focus.
+        el("ul", "flex flex-col gap-px", [
+            set("role", "list"), set("aria-label", "Sources"), if some { ready(.FocusFirst) } else { web.dom.NO },
+        ], items).keyed(word(some)),
+        el("p", "px-3 py-2 text-xs text-pretty text-pencil", [set("aria-live", "polite")], [txt(says)]),
+    ]
+}
+
+fn choice(r: core.Release, playing: bool) -> web.dom.Node needs { Page } {
+    let quality = r.quality()
+    let spoken = web.release.spoken_in(r.spoken)
+    let picture = web.text.joined([
+        match quality.resolution { .Some(p) => .Some(web.release.resolution(p)), .None => .None },
+        if quality.hdr { .Some("HDR") } else { .None },
+        if r.flags.contains(.Cam) { .Some("Cam") } else { .None },
+    ], " · ")
+    let facts = web.text.joined([
+        if playing { .Some("Playing") } else { .None },
+        match r.size { .Some(size) => .Some(web.format.bytes(size.to_f64())), .None => .None },
+        match r.seeders { .Some(n) => .Some(web.format.count(n.to_u64(), "seeder")), .None => .None },
+        match r.failed { .Some(skip) => .Some(web.words.skipped(skip)), .None => .None },
+    ], " · ")
+    let dot = if picture.is_empty() { "" } else { " · " }
+    let title: Vec<web.dom.Node> = match spoken {
+        .Some(s) => [txt(web.text.glue([s, dot, picture]))],
+        .None => [txt(picture), say("span", "font-normal text-soft", web.text.glue([dot, "Language not stated"]))],
+    }
+    div("min-w-0 flex-1", [
+        div("truncate font-medium text-ink", title),
+        say("div", "text-xs text-pretty text-soft tabular-nums", facts),
+        el("div", "truncate text-xs text-pencil", [set("title", r.name)], [txt(r.name)]),
+    ])
+}

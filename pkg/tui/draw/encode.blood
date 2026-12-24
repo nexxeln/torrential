@@ -1,0 +1,121 @@
+/// The bytes that draw a screen, as crossterm 0.29 writes them.
+namespace tui.draw
+
+pub const ENTER: str = "\x1b[?1049h"
+pub const LEAVE: str = "\x1b[?1049l"
+pub const SHOW_CURSOR: str = "\x1b[?25h"
+
+const CLEAR: str = "\x1b[2J"
+const HIDE_CURSOR: str = "\x1b[?25l"
+
+/// The screen a terminal shows, so that the next frame sends only what changed.
+pub struct Painter {
+    shown: Buffer
+    /// `NO_COLOR` is set. Crossterm then writes every colour as nothing.
+    plain: bool
+    pub cursor_hidden: bool = false
+}
+
+pub fn Painter.new(width: u16, height: u16, plain: bool) -> Painter { Painter { shown: Buffer.empty(width, height), plain } }
+
+/// Something else drew on the terminal, so the next frame clears it and draws every cell.
+pub fn Painter.forget(mut p: Painter) { p.shown = Buffer.empty(0, 0) }
+
+/// Adds to `out` what turns the terminal's screen into `next`, with the caret at `cursor` or hidden.
+pub fn Painter.frame(mut p: Painter, move next: Buffer, cursor: Option<Position>, mut out: std.bytes.Bytes) {
+    if next.width != p.shown.width || next.height != p.shown.height {
+        if next.width < p.shown.width { out.push_str(CLEAR) }
+        out.push_str(CLEAR)
+        p.shown = Buffer.empty(next.width, next.height)
+    }
+    draw_changes(p.shown, next, p.plain, mut out)
+    if cursor is .Some(at) {
+        out.push_str(SHOW_CURSOR)
+        move_to(at.x, at.y, mut out)
+    } else {
+        out.push_str(HIDE_CURSOR)
+    }
+    p.cursor_hidden = cursor.is_none()
+    p.shown = move next
+}
+
+fn draw_changes(prev: Buffer, next: Buffer, plain: bool, mut out: std.bytes.Bytes) {
+    let fg = Color.Reset
+    let bg = Color.Reset
+    let bold = false
+    let dim = false
+    let width = next.width.to_u64()
+    let after: Option<u64> = .None
+    for i in changes(prev, next) {
+        let follows = after == Option.Some(i) && i % width != 0
+        after = .Some(i + 1)
+        if !follows { move_to((i % width).to_u16(), (i / width).to_u16(), mut out) }
+        let cell: view Cell = next.cells[i]
+        if cell.bold != bold || cell.dim != dim {
+            push_weight(bold, dim, cell.bold, cell.dim, mut out)
+            bold = cell.bold
+            dim = cell.dim
+        }
+        if cell.fg != fg || cell.bg != bg {
+            out.push_str("\x1b[")
+            push_color(cell.fg, 30, plain, mut out)
+            out.push_str(";")
+            push_color(cell.bg, 40, plain, mut out)
+            out.push_str("m")
+            fg = cell.fg
+            bg = cell.bg
+        }
+        out.push_str(cell.symbol)
+    }
+    // The foreground, the background, the underline's colour, and every attribute, back to the terminal's own.
+    out.push_str(if plain { "\x1b[m\x1b[m\x1b[m\x1b[0m" } else { "\x1b[39m\x1b[49m\x1b[59m\x1b[0m" })
+}
+
+fn move_to(x: u16, y: u16, mut out: std.bytes.Bytes) {
+    out.push_str("\x1b[")
+    out.push_u64(y.to_u64() + 1)
+    out.push_str(";")
+    out.push_u64(x.to_u64() + 1)
+    out.push_str("H")
+}
+
+/// From one weight to the next. One code ends both bold and dim, so the one that stays is set again.
+fn push_weight(was_bold: bool, was_dim: bool, bold: bool, dim: bool, mut out: std.bytes.Bytes) {
+    let ended = was_bold && !bold || was_dim && !dim
+    if ended {
+        out.push_str("\x1b[22m")
+        if dim { out.push_str("\x1b[2m") }
+        if bold { out.push_str("\x1b[1m") }
+        return
+    }
+    if bold && !was_bold { out.push_str("\x1b[1m") }
+    if dim && !was_dim { out.push_str("\x1b[2m") }
+}
+
+/// A colour's parameters. `base` is 30 for the foreground and 40 for the background.
+fn push_color(c: Color, base: u64, plain: bool, mut out: std.bytes.Bytes) {
+    if plain { return }
+    if c == Color.Reset {
+        out.push_u64(base + 9)
+        return
+    }
+    out.push_u64(base + 8)
+    match c {
+        .Reset => {}
+        .Red => out.push_str(";5;1"),
+        .Green => out.push_str(";5;2"),
+        .DarkGray => out.push_str(";5;8"),
+        .Indexed(n) => {
+            out.push_str(";5;")
+            out.push_u64(n.to_u64())
+        }
+        .Rgb(r, g, b) => {
+            out.push_str(";2;")
+            out.push_u64(r.to_u64())
+            out.push_str(";")
+            out.push_u64(g.to_u64())
+            out.push_str(";")
+            out.push_u64(b.to_u64())
+        }
+    }
+}

@@ -1,0 +1,277 @@
+/// The spinner, the bars and the status lines a terminal shows while a command works, drawn as indicatif 0.18 draws them:
+/// on standard error, at most 20 times a second after a first burst, each over the one before.
+namespace cli.output
+
+const TICKS: [str; 29] = ["⠁", "⠁", "⠉", "⠙", "⠚", "⠒", "⠂", "⠂", "⠒", "⠲", "⠴", "⠤", "⠄", "⠄", "⠤", "⠠", "⠠", "⠤", "⠦", "⠖", "⠒", "⠐", "⠐", "⠒", "⠓", "⠋", "⠉", "⠈", "⠈"]
+
+/// How long the spinner shows each of its shapes.
+const TICK: std.time.Duration = std.time.millis(100)
+
+const BAR_WIDTH: u64 = 32
+
+/// Lets a burst of `most` through, and after it one each `every` nanoseconds.
+@derive(Copy, Eq, Show)
+struct Limiter { every: u64, most: u64, left: u64, last: u64 }
+
+fn Limiter.new(every: u64, most: u64, now: u64) -> Limiter { Limiter { every, most, left: most, last: now } }
+
+fn Limiter.allows(mut l: Limiter, now: u64) -> bool {
+    let passed = now.saturating_sub(l.last)
+    if l.left == 0 && passed < l.every { return false }
+    l.left = std.num.min<u64>(l.most, l.left + passed / l.every - 1)
+    l.last = now - passed % l.every
+    true
+}
+
+/// Whether standard error is a terminal that can redraw a line.
+pub fn redraws() -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if !std.sys.Stdio.is_tty(2) { return false }
+    let dumb: Option<bool> = match std.sys.Env.var("TERM") { .Some(term) => .Some(term == "dumb"), .None => .None }
+    obeys(dumb, std.os.target() is .Windows) && console_obeys(2)
+}
+
+/// Whether a bar shows its colours, which follows standard output as indicatif's styles do.
+fn bar_colors() -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let forced = match std.sys.Env.var("CLICOLOR_FORCE") { .Some(v) => v != "0", .None => false }
+    if forced { return true }
+    if !std.sys.Stdio.is_tty(1) || std.sys.Env.var("NO_COLOR").is_some() { return false }
+    // A Windows console shows them whatever `TERM` says.
+    let shows = if std.os.target() is .Windows { console_obeys(1) } else { (std.sys.Env.var("TERM") ?? "dumb") != "dumb" }
+    shows && std.sys.Env.var("CLICOLOR") != Option.Some("0")
+}
+
+/// The lines at the bottom of the terminal that are drawn again and again.
+pub struct Live {
+    /// False where nothing can be drawn.
+    pub shown: bool
+    colors: bool
+    /// The rows the last drawing took.
+    rows: u64 = 0
+    limit: Limiter
+}
+
+pub fn Live.new(on: bool) -> Live needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    Live { shown: on && redraws(), colors: bar_colors(), limit: Limiter.new(50_000_000, 20, std.sys.Clock.now()) }
+}
+
+/// Draws `bars` over what was there, when it is time to.
+pub fn Live.draw(mut l: Live, bars: Vec<str>) needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    if l.shown && l.limit.allows(std.sys.Clock.now()) { l.paint([], bars) }
+}
+
+/// Draws `bars` below `text`, which stays.
+pub fn Live.paint(mut l: Live, text: Vec<str>, bars: Vec<str>) needs { std.sys.Stdio, std.os.Libc } {
+    if !l.shown { return }
+    let (height, width) = size_of_terminal()
+    let out = ""
+    if l.rows > 1 { out.push("\u{1b}[${l.rows - 1}A") }
+    for i in 0..l.rows {
+        out.push("\r\u{1b}[2K")
+        if i + 1 != l.rows { out.push("\u{1b}[1B") }
+    }
+    if l.rows > 1 { out.push("\u{1b}[${l.rows - 1}A") }
+    for line in text { out.push(filled(line, width).0) }
+    let rows: u64 = 0
+    for line in bars {
+        let (whole, taken) = filled(line, width)
+        if rows + taken > height { break }
+        rows += taken
+        out.push(whole)
+    }
+    l.rows = rows
+    if out != "" { let _ = try std.sys.Stdio.write_err_bytes(out) }
+}
+
+/// The terminal's rows and columns.
+fn size_of_terminal() -> (u64, u64) needs { std.os.Libc } {
+    let size: Option<std.sys.Winsize> = try std.os.term_winsize(2)
+    if size is .Some(s) { if s.rows > 0 && s.cols > 0 { return (s.rows.to_u64(), s.cols.to_u64()) } }
+    (24, 80)
+}
+
+/// `line` with spaces up to the right edge of a terminal `width` columns wide, and the rows that takes. A wide character
+/// that does not fit goes to the next row, and leaves a column empty.
+fn filled(line: str, width: u64) -> (str, u64) {
+    let rows: u64 = 1
+    let column: u64 = 0
+    let escape = false
+    let opened = false
+    for c in line.chars() {
+        if escape {
+            if !opened && c == '[' { opened = true; continue }
+            if opened && c >= 0x40 && c <= 0x7e || !opened { escape = false; opened = false }
+            continue
+        }
+        if c == 0x1b { escape = true; continue }
+        if c < 0x20 || c >= 0x7f && c < 0xa0 { continue }
+        let cells = tui.draw.char_width(c)
+        column += cells
+        if column > width { rows += 1; column = cells }
+    }
+    ("$line${std.text.repeat(" ", width.saturating_sub(column))}", rows)
+}
+
+fn untabbed(text: str) -> str { text.replace("\t", "        ") }
+
+/// The lines of `text` as a status line shows them.
+pub fn status_lines(text: str) -> Vec<str> { if text == "" { [] } else { core.text.split(untabbed(text), "\n") } }
+
+fn tinted(token: Token, text: str, colors: bool) -> str {
+    if !colors { return text.clone() }
+    match token.rgb() { .Some(c) => "\u{1b}[38;2;${c.0};${c.1};${c.2}m$text\u{1b}[0m", .None => "\u{1b}[37m$text\u{1b}[0m" }
+}
+
+/// A bar in which `done` of `total` is `full`, before the `rest`.
+fn bar_of(done: u64, total: u64, full: Token, rest: Token, colors: bool) -> str {
+    let part: f32 = if total == 0 { 1.0f32 } else if done == 0 { 0.0f32 } else { std.f32.clamp(done.to_f32() / total.to_f32(), 0.0f32, 1.0f32) }
+    let fill = part * BAR_WIDTH.to_f32()
+    let whole = fill.to_u64()
+    // The cell the bar is in counts as full.
+    if fill > 0.0f32 && whole < BAR_WIDTH { whole += 1 }
+    tinted(full, "${std.text.repeat("━", whole)}${tinted(rest, std.text.repeat("─", BAR_WIDTH - whole), colors)}", colors)
+}
+
+/// The bar of a download that is `thousandths` done, with `id` before it and `message` after it.
+pub fn download_bar(l: Live, id: str, thousandths: u64, message: str) -> Vec<str> {
+    core.text.split("${tinted(.Accent, id, l.colors)} ${bar_of(thousandths, 1000, .Mint, .Muted, l.colors)} ${untabbed(message)}", "\n")
+}
+
+/// A spinner that says what a command waits for.
+pub struct Spinner { state: std.sync.Mutex<Spin> }
+
+struct Spin { live: Live, tick: u64 = 0, message: str }
+
+fn Spin.line(s: Spin) -> Vec<str> { core.text.split("${TICKS[s.tick % 29]} ${untabbed(s.message)}", "\n") }
+
+/// Whether the terminal shows it.
+pub fn Spinner.shown(s: Spinner) -> bool { s.state.with { mut spin => spin.live.shown } }
+
+pub fn Spinner.say(s: Spinner, message: str) needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    s.state.with { mut spin =>
+        spin.message = message.clone()
+        spin.live.draw(spin.line())
+    }
+}
+
+/// Prints `line` above the spinner, where it stays.
+pub fn Spinner.print(s: Spinner, line: str) needs { std.sys.Stdio, std.os.Libc } {
+    s.state.with { mut spin => spin.live.paint(core.text.split(line, "\n"), spin.line()) }
+}
+
+fn Spinner.turn(s: Spinner) needs { std.sys.Stdio, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        s.state.with { mut spin =>
+            spin.tick += 1
+            spin.live.draw(spin.line())
+        }
+        if (try std.tasks.sleep(TICK)) is .Err(_) { return }
+    }
+}
+
+/// Runs `work` below a spinner that says `message`, when it is `on` and the terminal can show one, and takes the spinner
+/// away once `work` is done.
+pub fn spinning<T>(on: bool, message: str, work: |Spinner| -> T) -> T needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let s = Spinner { state: std.sync.Mutex.new<Spin>(Spin { live: Live.new(on), message: message.clone() }) }
+    defer (move s).stop()
+    if !s.shown() { return work(s) }
+    s.state.with { mut spin => spin.live.draw(spin.line()) }
+    scope {
+        let turning = fork { s.turn() }
+        defer turning.cancel()
+        work(s)
+    }
+}
+
+/// Takes the spinner away.
+fn Spinner.stop(move s: Spinner) needs { std.sys.Stdio, std.os.Libc } {
+    let Spinner { state } = s
+    let spin = std.sync.Mutex.into_inner(move state)
+    spin.live.paint([], [])
+}
+
+/// How far a copy has come, with its speed and the time left.
+pub struct Transfer { live: Live, total: u64, at: u64 = 0, asks: Limiter, speed: Speed }
+
+pub fn Transfer.new(on: bool, total: u64) -> Transfer needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let now = std.sys.Clock.now()
+    Transfer { live: Live.new(on), total, asks: Limiter.new(1_000_000, 10, now), speed: Speed { seen: 0, last: now, start: now } }
+}
+
+pub fn Transfer.advance(mut t: Transfer, bytes: u64) needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } { t.move_to(t.at + bytes) }
+
+/// Goes back by `bytes`, which are copied again.
+pub fn Transfer.rewind(mut t: Transfer, bytes: u64) needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } { t.move_to(t.at.saturating_sub(bytes)) }
+
+fn Transfer.move_to(mut t: Transfer, at: u64) needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    t.at = at
+    let now = std.sys.Clock.now()
+    if !t.asks.allows(now) { return }
+    t.speed.record(at, now)
+    if t.live.shown && t.live.limit.allows(now) { t.live.paint([], [t.line(std.sys.Clock.now())]) }
+}
+
+pub fn Transfer.finish(mut t: Transfer) needs { std.sys.Stdio, std.os.Libc } { t.live.paint([], []) }
+
+fn Transfer.line(t: Transfer, now: u64) -> str {
+    let speed = t.speed.per_second(now)
+    let left = if speed == 0.0 { 0.0 } else { t.total.saturating_sub(t.at).to_f64() / speed }
+    "${bar_of(t.at, t.total, .Mint, .Muted, t.live.colors)} ${binary(t.at.to_f64())} of ${binary(t.total.to_f64())} · ${binary(std.f64.trunc(speed))}/s · ${about(left)} left"
+}
+
+/// A speed that forgets: what is 15 seconds old weighs a tenth, twice over, so a jump shows softly.
+@derive(Copy)
+struct Speed { once: f64 = 0.0, twice: f64 = 0.0, seen: u64, last: u64, start: u64 }
+
+fn seconds(ns: u64) -> f64 { (ns / 1_000_000_000).to_f64() + (ns % 1_000_000_000).to_f64() / 1e9 }
+
+/// What a measurement `age` seconds old still weighs.
+fn weight(age: f64) -> f64 { std.f64.pow(0.1, age / 15.0) }
+
+fn Speed.record(mut s: Speed, at: u64, now: u64) {
+    if at <= s.seen || now <= s.last {
+        if at < s.seen {
+            s.seen = at
+            s.once = 0.0
+            s.twice = 0.0
+            s.last = now
+            s.start = now
+        }
+        return
+    }
+    let passed = seconds(now - s.last)
+    let kept = weight(passed)
+    s.once = s.once * kept + (at - s.seen).to_f64() / passed * (1.0 - kept)
+    let normal = s.once / (1.0 - weight(seconds(now - s.start)))
+    s.twice = s.twice * kept + normal * (1.0 - kept)
+    s.seen = at
+    s.last = now
+}
+
+fn Speed.per_second(s: Speed, now: u64) -> f64 {
+    let kept = weight(seconds(now.saturating_sub(s.last)))
+    let whole = 1.0 - weight(seconds(now.saturating_sub(s.start)))
+    let once = s.once * kept / whole
+    let speed = (s.twice * kept + once * (1.0 - kept)) / whole
+    // Nothing is known at the very start.
+    if speed == speed { speed } else { 0.0 }
+}
+
+/// A size as indicatif writes it, such as `1.46 KiB`.
+fn binary(bytes: f64) -> str {
+    if bytes < 1024.0 { return "${std.text.fmt_f64_fixed_ties_even(bytes, 0)} B" }
+    let units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let i: u64 = 0
+    let n = bytes / 1024.0
+    while n >= 1024.0 && i + 1 < units.len { n /= 1024.0; i += 1 }
+    "${std.text.fmt_f64_fixed_ties_even(n, 2)} ${units[i]}"
+}
+
+/// A time as indicatif writes it, in its nearest unit, such as `89s` or `2m`.
+fn about(left: f64) -> str {
+    let units: [(f64, str); 6] = [(31536000.0, "y"), (604800.0, "w"), (86400.0, "d"), (3600.0, "h"), (60.0, "m"), (1.0, "s")]
+    let i: u64 = 0
+    while i < 5 && left + units[i + 1].0 / 2.0 < units[i].0 * 1.5 { i += 1 }
+    let n = std.f64.round(left / units[i].0).to_u64()
+    if i < 5 && n < 2 { n = 2 }
+    "$n${units[i].1}"
+}

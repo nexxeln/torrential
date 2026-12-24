@@ -1,0 +1,100 @@
+/// Where one grapheme cluster ends and the next begins, by the rules of unicode-segmentation 1.13.3: Unicode's
+/// extended grapheme clusters.
+namespace tui.draw
+
+/// The classes of the segmentation rules, numbered as the generated table numbers them.
+const ANY: u32 = 0
+const CR: u32 = 1
+const CONTROL: u32 = 2
+const EXTEND: u32 = 3
+const PICTOGRAPH: u32 = 4
+const CONSONANT: u32 = 5
+const HANGUL_L: u32 = 6
+const LF: u32 = 7
+const HANGUL_LV: u32 = 8
+const HANGUL_LVT: u32 = 9
+const PREPEND: u32 = 10
+const FLAG_LETTER: u32 = 11
+const SPACING: u32 = 12
+const HANGUL_T: u32 = 13
+const HANGUL_V: u32 = 14
+const ZWJ: u32 = 15
+
+fn class(c: u32) -> u32 {
+    if c >= 0x20 && c <= 0x7e { return ANY }
+    // The table holds the Hangul syllables as one run: every 28th has no final consonant.
+    if c >= 0xac00 && c <= 0xd7a3 { return if (c - 0xac00) % 28 == 0 { HANGUL_LV } else { HANGUL_LVT } }
+    cluster_bits(c) & 15
+}
+
+fn starts(s: str, at: u64) -> bool {
+    let after = class(std.text.scalar_at(s, at))
+    let before = class(std.text.scalar_at(s, std.text.char_start_before(s, at)))
+    if before == CR && after == LF { return false }
+    if before == CONTROL || before == CR || before == LF || after == CONTROL || after == CR || after == LF { return true }
+    if before == HANGUL_L && (after == HANGUL_L || after == HANGUL_V || after == HANGUL_LV || after == HANGUL_LVT) { return false }
+    if (before == HANGUL_LV || before == HANGUL_V) && (after == HANGUL_V || after == HANGUL_T) { return false }
+    if (before == HANGUL_LVT || before == HANGUL_T) && after == HANGUL_T { return false }
+    if after == EXTEND || after == ZWJ || after == SPACING || before == PREPEND { return false }
+    if after == CONSONANT { return !follows_linked_consonant(s, at) }
+    if before == ZWJ && after == PICTOGRAPH { return !follows_pictograph(s, at) }
+    if before == FLAG_LETTER && after == FLAG_LETTER { return flag_letters_before(s, at) % 2 == 0 }
+    true
+}
+
+/// Whether a consonant and at least one linker, among any extenders, stand before `at`.
+fn follows_linked_consonant(s: str, at: u64) -> bool {
+    let linked = false
+    let i = at
+    while i > 0 {
+        i = std.text.char_start_before(s, i)
+        let c = std.text.scalar_at(s, i)
+        let bits = cluster_bits(c)
+        if bits & 16 != 0 {
+            linked = true
+        } else if bits & 32 == 0 {
+            return linked && class(c) == CONSONANT
+        }
+    }
+    false
+}
+
+/// Whether the joiner before `at` follows an emoji and its extenders.
+fn follows_pictograph(s: str, at: u64) -> bool {
+    let i = std.text.char_start_before(s, at)
+    while i > 0 {
+        i = std.text.char_start_before(s, i)
+        let k = class(std.text.scalar_at(s, i))
+        if k != EXTEND { return k == PICTOGRAPH }
+    }
+    false
+}
+
+fn flag_letters_before(s: str, at: u64) -> u64 {
+    let n: u64 = 0
+    let i = at
+    while i > 0 {
+        i = std.text.char_start_before(s, i)
+        if class(std.text.scalar_at(s, i)) != FLAG_LETTER { break }
+        n += 1
+    }
+    n
+}
+
+/// Where the cluster that starts at `at` ends.
+pub fn next_cluster(s: str, at: u64) -> u64 {
+    let i = at + std.text.scalar_len(std.text.byte(s, at))
+    while i < s.len() && !starts(s, i) { i += std.text.scalar_len(std.text.byte(s, i)) }
+    i
+}
+
+pub fn clusters(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let end = next_cluster(s, at)
+        out.push(s[at..end].clone())
+        at = end
+    }
+    out
+}

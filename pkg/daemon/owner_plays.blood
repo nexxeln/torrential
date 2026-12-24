@@ -1,0 +1,402 @@
+/// torrential's own folder for plays. Each play downloads into a folder of its own inside it. Plays no one streams stop
+/// downloading, the plays watched longest ago leave once the folder is over its limit, and torrential deletes only inside it,
+/// unless the person asks.
+namespace daemon
+
+/// How long a play no one streams keeps downloading. Long enough that a break, or a phone that locked, comes back to a play
+/// still downloading. Short enough that a film left after a few minutes soon stops taking bandwidth and disk.
+pub const IDLE_AFTER: u64 = 600 * SECOND
+
+/// How long a play the person switched away from keeps downloading once no one streams it. A player asks for a file a range at
+/// a time, so a moment without a stream is not the end of it.
+const LEFT_AFTER: u64 = 10 * SECOND
+
+/// How often the owner looks for plays to pause or to take out of the plays folder.
+const TEND_EVERY: u64 = SECOND
+
+/// The plays folder and its limits.
+@derive(Eq, Show)
+pub struct Plays {
+    pub root: str
+    /// The most the plays that may leave take up before those watched longest ago leave.
+    pub max: u64
+    /// How long a play no one streams keeps downloading, in nanoseconds.
+    pub idle_after: u64
+}
+
+/// A play's share of the plays folder, for choosing which plays leave. A `busy` one is streamed, or a title play is testing it.
+@derive(Copy, Eq, Show)
+struct Share { id: core.TorrentId, bytes: u64, watched_at: i64, busy: bool }
+
+/// The plays that leave so the rest fit in `max`, those watched longest ago first. A busy play never leaves, and neither does
+/// the one watched last, so a play larger than `max` still plays and is there to go on with.
+fn leaving(shares: Vec<Share>, max: u64) -> Vec<core.TorrentId> {
+    let total: u64 = 0
+    for s in shares { total += s.bytes }
+    let order = shares.clone()
+    order.sort_by({ a, b => if a.watched_at == b.watched_at { a.id.cmp(b.id) } else { a.watched_at.cmp(b.watched_at) } })
+    let _ = order.try_pop()
+    let out: Vec<core.TorrentId> = []
+    for s in order {
+        if s.busy { continue }
+        if total <= max { break }
+        total -= s.bytes
+        out.push(s.id)
+    }
+    out
+}
+
+/// What the owner keeps track of for plays and deletions.
+struct Tending {
+    /// The folder and the files of each download taken off the list that the engine has yet to let go of.
+    letting_go: std.BTreeMap<core.TorrentId, (str, Vec<str>)> = std.BTreeMap.new()
+    /// Plays leaving the plays folder, on the list until the engine lets go of them, and when each may leave.
+    leaving: std.BTreeMap<core.TorrentId, u64> = std.BTreeMap.new()
+    /// Plays the person switched away from, until one is played again.
+    left: std.BTreeSet<core.TorrentId> = std.BTreeSet.new()
+    tended_at: Option<u64> = .None
+    /// Why no play may leave the plays folder now, once said.
+    refused: Option<str> = .None
+}
+
+/// An `rm` waiting for its deletions.
+linear struct Removal { waiting: std.BTreeSet<core.TorrentId>, changes: Vec<core.Change>, deadline: u64, reply: Reply<Vec<core.Change>> }
+
+/// The folder and the home of a new download a play makes. A play into the plays folder gets a new folder of its own.
+fn Owner.destination(o: Owner, id: core.TorrentId, to: Destination) -> (Option<str>, Home) needs { host.FolderCalls, std.os.Libc, std.sys.Clock } fails { core.Error } {
+    match to {
+        .Folder(dir) => (dir.clone(), .Folder),
+        .Plays => {
+            let (dir, folder) = o.deleter.make_play(id)?
+            (.Some(dir), .Plays(Play { watched_at: wall_ms(), by_hand: false, folder }))
+        },
+    }
+}
+
+/// What removing the download at `i` leaves to delete: a play's folder always, and the files of a download in a folder the
+/// person chose only when they `delete` them.
+fn Owner.doom(mut o: Owner, i: u64, delete: bool) -> Option<Doom> needs { Disk, std.sys.Clock } {
+    let dir = o.jobs[i].record.dir.clone()
+    match o.jobs[i].record.home {
+        .Plays(play) => .Some(.Play { dir, folder: play.folder, bytes: o.play_bytes(i) }),
+        .Folder => {
+            if !delete { return .None }
+            let c = o.jobs[i].chosen()?
+            let folder = daemon.layout.folder(c.metainfo, dir)
+            let files: Vec<str> = []
+            for n in 0..c.metainfo.files.len() {
+                let inside = daemon.layout.relative(c.metainfo, c.metainfo.files[n])
+                // Never a file of someone else's that is at the same place below the other folder.
+                if c.wanted[n] && daemon.files.join(folder, inside) == daemon.layout.path(c.metainfo, c.metainfo.files[n], dir) { files.push(inside) }
+            }
+            .Some(.Files { dir: folder, files })
+        },
+    }
+}
+
+/// Someone pressed play on `id`. A play is watched now, and one played to keep is the person's.
+fn Owner.pressed_play(mut o: Owner, id: core.TorrentId, finish: Finish) needs { Owning } fails { core.Error } {
+    let _ = o.tending.left.remove(id)
+    o.watched_now(id)
+    if finish == Finish.Keep { o.keep_play(id)? }
+}
+
+/// Makes a play the person's, as one they started by hand, so it never leaves the plays folder or stops by itself. It is theirs
+/// from now on even when that cannot be put on record, until the engine stops. It is put on record each time, so a record that
+/// failed before is made now.
+fn Owner.keep_play(mut o: Owner, id: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
+    let i = match o.at(id) { .Some(i) => i, .None => return }
+    if o.jobs[i].record.home is .Plays(play) {
+        o.jobs[i].record.home = .Plays(Play { watched_at: play.watched_at, by_hand: true, folder: play.folder })
+        match (try o.store.by_hand(id)) {
+            .Ok(_) => {},
+            .Err(e) => {
+                e.message = "${o.named(id)} is yours now, but the engine cannot note that, so it may leave the plays folder once the engine starts again: ${e.message}"
+                fail e
+            },
+        }
+    }
+}
+
+fn Owner.watched_now(mut o: Owner, id: core.TorrentId) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let i = match o.at(id) { .Some(i) => i, .None => return }
+    if o.jobs[i].record.home is .Plays(play) {
+        let at = wall_ms()
+        o.jobs[i].record.home = .Plays(Play { watched_at: at, by_hand: play.by_hand, folder: play.folder })
+        match (try o.store.watched(id, at)) { .Ok(_) => {}, .Err(e) => daemon.log.say("cannot note when ${id.hex()} was watched: ${e.message}") }
+    }
+}
+
+/// The first stream of `id` opened: marks when the play was watched, and resumes it if it stopped.
+fn Owner.first_stream(mut o: Owner, id: core.TorrentId) needs { Owning } {
+    o.watched_now(id)
+    if o.at(id) is .Some(i) && o.jobs[i].record.intent is .Paused && o.jobs[i].record.home is .Plays(_) {
+        match (try o.resume(.Some([id]))) { .Ok(_) => {}, .Err(e) => daemon.log.say("${id.hex()} is streaming but cannot resume: ${e.message}") }
+    }
+}
+
+/// `rm`: takes downloads off the list, and answers once what it deletes is deleted, or once the engine has had as long to let
+/// go as a pause has to stop writing.
+fn Owner.rm(mut o: Owner, removing: Vec<Removing>, delete: bool, move reply: Reply<Vec<core.Change>>) needs { host.FolderCalls, Owning } {
+    let changes = match (try o.remove(removing, delete)) {
+        .Ok(changes) => changes,
+        .Err(e) => { let _ = reply.send(.Err(e)); return },
+    }
+    let waiting = no_ids()
+    for c in changes { if core.TorrentId.of_hex(c.id) is .Some(id) && o.deleter.waiting_in(id).is_some() { let _ = waiting.insert(id) } }
+    o.removals.push_linear(Removal { waiting, changes, deadline: std.sys.Clock.now() + o.config.writes_stop_within, reply: move reply })
+    o.finish_deletions()
+}
+
+/// Runs each deletion whose download the engine has let go of, and answers the `rm`s whose deletions are done.
+fn Owner.finish_deletions(mut o: Owner) needs { host.FolderCalls, Owning } {
+    if o.deleter.ready(o.draining) {
+        let in_use = o.in_use()
+        for done in o.deleter.run(o.draining, in_use, mut o.store, mut o.reach) {
+            for i in 0..o.removals.len_linear() { if o.removals[i].waiting.remove(done.0) { add_report(mut o.removals[i].changes, done.0, done.1) } }
+        }
+    }
+    o.finish_removals()
+}
+
+fn add_report(mut changes: Vec<core.Change>, id: core.TorrentId, r: Report) {
+    for i in 0..changes.len() {
+        if changes[i].id != id.hex() { continue }
+        for path in r.deleted { changes[i].deleted.push(path.clone()) }
+        for t in r.trashed { changes[i].trashed.push(t.0.clone()) }
+        for k in r.kept { changes[i].kept.push(core.Kept { path: k.0.clone(), reason: k.1.clone() }) }
+        return
+    }
+}
+
+fn Owner.finish_removals(mut o: Owner) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let all = std.mem.replace<Vec<Removal>>(mut o.removals, Vec.new_linear<Removal>())
+    for r in move all {
+        if !r.waiting.is_empty() && r.deadline > now { o.removals.push_linear(move r); continue }
+        let Removal { waiting, changes, reply, .. } = move r
+        for id in waiting.to_vec_cloned() {
+            if o.deleter.waiting_in(id) is .Some(place) {
+                add_report(mut changes, id, Report { kept: [(place.clone(), "the engine still has it open, so it goes once the engine lets go")] })
+            }
+        }
+        let _ = reply.send(.Ok(changes))
+    }
+}
+
+/// The folder and the files `j` writes.
+fn JobEntry.writes(j: JobEntry) -> (str, Vec<str>) needs { Disk } {
+    let targets: Vec<str> = match j.chosen() { .Some(c) => daemon.layout.targets(c.metainfo, j.record.dir, c.wanted), .None => [] }
+    (Disk.on_disk(j.record.dir), targets)
+}
+
+/// What the downloads on the list, and those the engine has yet to let go of, write, found by what each file and folder is
+/// rather than by its path, so no other name or link hides one. Each folder is looked in once, for every download in it.
+fn Owner.in_use(mut o: Owner) -> Result<InUse, str> needs { Disk, std.sys.Clock } {
+    let folders: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let all: Vec<(str, Vec<str>)> = [job.writes() for job in o.jobs]
+    for kv in o.tending.letting_go.entries_cloned() { all.push(kv.1.clone()) }
+    for w in all {
+        let targets = folders.get_cloned(w.0) ?? []
+        for t in w.1 { targets.push(t.clone()) }
+        folders.insert(w.0.clone(), targets)
+    }
+    let used = InUse {}
+    for kv in folders.entries_cloned() {
+        let found: Option<Found> = try o.reach.ask(kv.0, .InUse { targets: kv.1.clone() })
+        match found {
+            .Some(.InUse(.Ok(more))) => used.merge(more),
+            .Some(.InUse(.Err(why))) => return .Err("torrential cannot tell whether another download uses it: $why"),
+            _ => return .Err("torrential is waiting for access to ${kv.0}, where another download is"),
+        }
+    }
+    .Ok(used)
+}
+
+/// Pauses the plays no one has streamed for a while, sooner when the person switched away from them, and takes the plays
+/// watched longest ago out of the plays folder while it is over its limit. A play the person started by hand, or whose title is
+/// in the library, is the person's: it does neither, and does not count.
+fn Owner.tend_plays(mut o: Owner, at: u64) needs { host.FolderCalls, Owning } {
+    if o.stop.on { return }
+    if o.tending.tended_at is .Some(last) && less(at, last) < TEND_EVERY { return }
+    o.tending.tended_at = .Some(at)
+    // A play whose last stream closed was watched until then.
+    let closed: Vec<core.TorrentId> = o.hub.with { h => h.leases.closed() }
+    for id in closed { o.watched_now(id) }
+    let clock = wall_ms()
+    let idle: Vec<(core.TorrentId, u64)> = []
+    for job in o.jobs {
+        let id = job.record.id
+        if job.record.home is .Plays(play) && o.tended(job) && job.record.intent is .Running && !o.is_playing(id) {
+            let within = if o.tending.left.contains(id) { std.num.min<u64>(o.config.plays.idle_after, LEFT_AFTER) } else { o.config.plays.idle_after }
+            if clock >= play.watched_at && (clock - play.watched_at).to_u64() * 1_000_000 >= within || within == 0 { idle.push((id, within)) }
+        }
+    }
+    for x in idle {
+        daemon.log.say("${o.named(x.0)} paused, for no one has streamed it for ${core.units.elapsed(x.1 / SECOND)}")
+        o.pause([x.0], .None)
+    }
+    o.make_room(.None)
+}
+
+/// Makes room in the plays folder for a new play of `id` that takes `bytes`, after every check but the one for room on the disk,
+/// so a full plays folder does not stop the play from starting, and a play refused for another reason sends no play away.
+fn Owner.make_room_for(mut o: Owner, id: core.TorrentId, bytes: u64) needs { host.FolderCalls, Owning } { o.make_room(.Some(Share { id, bytes, watched_at: wall_ms(), busy: true })) }
+
+fn Owner.leaving(o: Owner, id: core.TorrentId) -> bool { o.tending.leaving.contains(id) }
+
+/// `space` as a new download's check for room counts it: what the plays leaving the plays folder take up on that disk is as
+/// good as free. A play folder that could not be deleted is not. The download starts only once they are gone, and the disk has
+/// the room then.
+fn Owner.reclaimable(mut o: Owner, space: Space) -> Space needs { Disk, std.sys.Clock } {
+    if !o.reclaiming(space) { return space }
+    let free = space.free
+    for id in o.tending.leaving.keys_cloned() { if o.at(id) is .Some(i) { free += o.play_bytes(i) } }
+    Space { device: space.device, total: space.total, free }
+}
+
+/// Whether plays leaving the plays folder will free room on the disk `space` is on.
+fn Owner.reclaiming(mut o: Owner, space: Space) -> bool needs { std.sys.Clock } {
+    if o.tending.leaving.is_empty() { return false }
+    let root = o.config.plays.root.clone()
+    match o.space(root) { .Some(plays) => plays.device == space.device, .None => false }
+}
+
+/// Whether `job` is a play that may pause and leave by itself: not one the person got by hand, not one whose title they saved,
+/// and not one leaving already.
+fn Owner.tended(o: Owner, job: JobEntry) -> bool {
+    match job.record.home {
+        .Folder => false,
+        .Plays(play) => {
+            let in_library = match job.record.title { .Some(linked) => o.saved.contains(linked.link.title), .None => false }
+            !play.by_hand && !in_library && !o.leaving(job.record.id)
+        },
+    }
+}
+
+/// Someone streams `id`, or a title play is testing it.
+fn Owner.is_playing(o: Owner, id: core.TorrentId) -> bool { o.streamed_now(id) || o.holds.testing(id) }
+
+/// Starts taking the plays watched longest ago out of the plays folder until the rest, and `incoming`, fit in its limit.
+fn Owner.make_room(mut o: Owner, incoming: Option<Share>) needs { host.FolderCalls, Owning } {
+    // What is still to be deleted, or is leaving, takes up room too.
+    let going = o.deleter.play_bytes()
+    let shares: Vec<Share> = match incoming { .Some(s) => [s], .None => [] }
+    for i in 0..o.jobs.len() {
+        if o.jobs[i].record.home is .Plays(play) {
+            let id = o.jobs[i].record.id
+            if o.leaving(id) { going += o.play_bytes(i) }
+            else if o.tended(o.jobs[i]) { let bytes = o.play_bytes(i); shares.push(Share { id, bytes, watched_at: play.watched_at, busy: o.is_playing(id) }) }
+        }
+    }
+    let out = leaving(shares, less(o.config.plays.max, going))
+    if out.is_empty() { return }
+    if o.deleter.refusal() is .Some(why) {
+        if o.tending.refused != Option.Some(why.clone()) { daemon.log.say("no play leaves the plays folder, for $why") }
+        o.tending.refused = .Some(why.clone())
+        return
+    }
+    o.tending.refused = .None
+    for id in out { daemon.log.say("${o.named(id)} is leaving the plays folder to keep it under ${core.units.size(o.config.plays.max)}") }
+    o.evict(out)
+}
+
+/// Starts taking `ids` out of the plays folder. Each stays on the list until the engine lets go of it, so that saving its title,
+/// or streaming it, in the meantime keeps it.
+fn Owner.evict(mut o: Owner, ids: Vec<core.TorrentId>) needs { host.FolderCalls, Owning } {
+    for id in ids {
+        let i = match o.at(id) { .Some(i) => i, .None => continue }
+        if o.jobs[i].observed.in_engine() {
+            o.jobs[i].observed = .Absent
+            o.take_out(id)
+            o.forget_pauses(id)
+        }
+        o.tending.leaving.insert(id, std.sys.Clock.now() + o.config.deletion_pause)
+        o.publish(id)
+    }
+    o.finish_pauses()
+    o.leave()
+}
+
+/// Takes out of the plays folder each leaving play the engine has let go of. Every save goes through the owner, so a play whose
+/// title was saved at any point before now stays. So does one someone streams, or one the person got by hand, since it started
+/// leaving.
+fn Owner.leave(mut o: Owner) needs { host.FolderCalls, Owning } {
+    let now = std.sys.Clock.now()
+    let ready: Vec<core.TorrentId> = [kv.0 for kv in o.tending.leaving.entries_cloned() if !o.draining.contains(kv.0) && kv.1 <= now]
+    if ready.is_empty() { return }
+    for id in ready {
+        let _ = o.tending.leaving.remove(id)
+        let i = match o.at(id) { .Some(i) => i, .None => continue }
+        let why = if !o.tended(o.jobs[i]) { "it became yours" } else if o.is_playing(id) { "someone streams it" } else { "" }
+        if why != "" {
+            daemon.log.say("${o.named(id)} stays in the plays folder, for $why")
+            continue
+        }
+        daemon.log.say("${o.named(id)} left the plays folder")
+        match (try o.remove([.Download(id)], false)) { .Ok(_) => {}, .Err(e) => daemon.log.say("${o.named(id)} stays, for it cannot be removed: ${e.message}") }
+    }
+    o.finish_deletions()
+    o.schedule()
+}
+
+/// Saves a title in the library, or takes it out. A play of a title saved while it leaves the plays folder stays.
+fn Owner.library(mut o: Owner, shelving: Shelving) needs { Owning } fails { core.Error } {
+    match shelving {
+        .Unsave(title) => {
+            o.shelf.unsave_title(title)?
+            o.saved.retain({ t => t != title })
+        },
+        .Save(card) => {
+            o.shelf.save_title(card, daemon.log.now())?
+            if !o.saved.contains(card.id) { o.saved.push(card.id.clone()) }
+            for id in o.tending.leaving.keys_cloned() {
+                if o.at(id) is .Some(i) && o.jobs[i].record.title is .Some(linked) && linked.link.title == card.id {
+                    let _ = o.tending.leaving.remove(id)
+                    daemon.log.say("${o.named(id)} stays in the plays folder, for its title is saved")
+                }
+            }
+            // A download waiting for the room the play was to leave finds out now whether there is.
+            o.schedule()
+        },
+    }
+}
+
+/// What the play at `i` takes up on disk now, or what the engine verified of it while its folder does not answer.
+fn Owner.play_bytes(mut o: Owner, i: u64) -> u64 needs { std.sys.Clock } {
+    let m: Option<Measured> = try o.measured(i)
+    std.num.max<u64>(match m { .Some(m) => m.allocated, .None => 0 }, o.jobs[i].verified())
+}
+
+fn Owner.named(o: Owner, id: core.TorrentId) -> str {
+    if o.at(id) is .Some(i) && o.jobs[i].record.name is .Some(name) { return name.clone() }
+    short(id)
+}
+
+/// Whether `job` is taking pieces from peers.
+fn is_downloading(job: JobEntry) -> bool { job.record.intent is .Running && job.observed is .InEngine(.Metadata | .Checking | .Downloading) }
+
+/// Holds every download no one is watching to a trickle, from when a film being watched is less than `HOLD_UNDER` ahead of its
+/// player until every one is `FREE_OVER` ahead.
+fn Owner.prioritize(mut o: Owner, now: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    if o.decided_at is .Some(at) && less(now, at) < DECIDE_EVERY { return }
+    o.decided_at = .Some(now)
+    let running: Vec<core.TorrentId> = [job.record.id for job in o.jobs if is_downloading(job)]
+    let unwatched: Vec<core.TorrentId> = []
+    let leads: Vec<u64> = []
+    for id in running {
+        let lead: Option<u64> = o.hub.with { h => h.leases.lead(id, now) }
+        match lead { .Some(lead) => leads.push(lead), .None => unwatched.push(id) }
+    }
+    let before = o.others
+    o.others = decide(before, leads)
+    if before == Others.Free && o.others == Others.Held { daemon.log.say("a film is less than ${HOLD_UNDER / SECOND}s ahead of its player, so the other downloads trickle") }
+    if before == Others.Held && o.others == Others.Free { daemon.log.say("no film is less than ${FREE_OVER / SECOND}s ahead of its player, so the other downloads go") }
+    let slowed = no_ids()
+    if o.others == Others.Held { for id in unwatched { let _ = slowed.insert(id) } }
+    // Sent every time, for a download the engine adds again starts with no limit.
+    for id in slowed.to_vec_cloned() { o.order(.Limit { id, rate: .Some(TRICKLE) }) }
+    for id in o.slowed.to_vec_cloned() { if !slowed.contains(id) && o.at(id) is .Some(i) && o.jobs[i].observed.in_engine() { o.order(.Limit { id, rate: .None }) } }
+    o.slowed = slowed
+    o.hub.with { h => h.leases.forget(now) }
+}

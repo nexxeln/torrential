@@ -1,0 +1,8 @@
+/// The certificates servers are checked against.
+namespace fetch
+
+/// Those this machine trusts, and None when there are none, with which 0.8.1 builds no client.
+pub fn system_roots() -> Option<tls.TrustStore> needs { std.sys.TlsRoots } {
+    let roots: Option<tls.TrustStore> = try tls.TrustStore.system()
+    if roots is .Some(r) && r.len() > 0 { .Some(r.clone()) } else { .None }
+}

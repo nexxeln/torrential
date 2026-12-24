@@ -1,0 +1,166 @@
+/// When a request is asked again, on a clock that only moves when everything waits, and how packed bodies are read.
+namespace search
+
+/// What one request meets: its head after `head` milliseconds, and its body `rest` milliseconds after that.
+@derive(Eq, Show)
+struct Turn { head: u64, status: u16 = 200, rest: u64 = 0, error: Option<FetchError> = .None }
+
+/// Answers the first request as the first turn says, and so on, and the last for good. A body is the number of the
+/// request it answers, so a test sees how many there were and which one won.
+layer Scripted(turns: Vec<Turn>): Web needs { std.tasks.Tasks, std.sys.Clock } {
+    let asked: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn ask(ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply fails { FetchError } {
+        let n: u64 = std.sync.Shared.with_mutex(asked, |mut n: u64| { n += 1; n })
+        let turn = turns[std.num.min<u64>(n - 1, turns.len() - 1)].clone()
+        wait_for(turn.head, ask.until)?
+        if turn.error is .Some(e) { fail e.clone() }
+        let _ = events.send(.Head { at, status: turn.status })
+        if turn.status >= 300 { return Reply { status: turn.status, url: ask.url.clone() } }
+        wait_for(turn.rest, ask.until)?
+        Reply { status: turn.status, url: ask.url.clone(), body: std.bytes.of_str("$n") }
+    }
+}
+
+/// Sleeps `ms`, or fails at `until` or when the task is cancelled, as the network does.
+fn wait_for(ms: u64, until: u64) needs { std.tasks.Tasks, std.sys.Clock } fails { FetchError } {
+    let now = std.sys.Clock.now()
+    let end = now + ms * MILLISECOND
+    let slept: Option<()> = try std.tasks.sleep(std.time.Duration { ns: (std.num.min<u64>(end, until) - now).to_i64() })
+    if slept.is_none() || end > until { fail FetchError.Timeout(0) }
+}
+
+/// What a fetch with `budget` milliseconds comes to: the body or the error, and when.
+fn fetched(turns: Vec<Turn>, budget: u64, again: bool) -> (str, u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let ask = Ask { url: web("https://example.org/"), cap: 100, until: from + budget * MILLISECOND }
+    provide { Scripted(turns) } {
+        let got: Result<Reply, FetchError> = try { if again { Reply { status: 200, url: ask.url.clone(), body: fetch(ask)? } } else { fetch_once(ask)? } }
+        let told = match got { .Ok(r) => std.text.from_utf8_lossy(r.body), .Err(e) => "$e".replace("FetchError.", "") }
+        (told, (std.sys.Clock.now() - from) / MILLISECOND)
+    }
+}
+
+test "a request that has not answered after three fifths of its time is joined by a second" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // In time, so there is no second one.
+        assert fetched([Turn { head: 2900 }], 5000, true) == ("1", 2900)
+        assert fetched([Turn { head: 60_000 }, Turn { head: 100 }], 5000, true) == ("2", 3100)
+        // The first may still win.
+        assert fetched([Turn { head: 3200 }, Turn { head: 900 }], 5000, true) == ("1", 3200)
+        // With its head here a request has won, however long the body takes.
+        assert fetched([Turn { head: 3200, rest: 1500 }, Turn { head: 500 }], 5000, true) == ("1", 4700)
+        assert fetched([Turn { head: 2000, rest: 2500 }, Turn { head: 1 }], 5000, true) == ("1", 4500)
+        assert fetched([Turn { head: 60_000 }, Turn { head: 500, rest: 1400 }], 5000, true) == ("2", 4900)
+        // Both are given up at once.
+        assert fetched([Turn { head: 60_000 }], 5000, true) == ("Timeout { 0: 5000000000 }", 5000)
+    }
+}
+
+test "when one of two requests fails the other is waited for" {
+    let refused = Turn { head: 3100, error: .Some(FetchError.Connect("refused")) }
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert fetched([refused.clone(), Turn { head: 800 }], 5000, true) == ("2", 3800)
+        assert fetched([Turn { head: 3500 }, Turn { head: 10, status: 500 }], 5000, true) == ("1", 3500)
+        // The last to fail says why, and a second request takes the place of asking again.
+        assert fetched([refused.clone(), Turn { head: 300, status: 503 }], 5000, true) == ("Status { 0: 503 }", 3300)
+        assert fetched([Turn { head: 3400, status: 502 }, Turn { head: 100, status: 503 }], 5000, true) == ("Status { 0: 502 }", 3400)
+        // One that fails before there is a second is the answer.
+        assert fetched([Turn { head: 100, error: refused.error.clone() }], 5000, true) == ("Connect { 0: refused }", 100)
+    }
+}
+
+test "a server's own error is asked again once, if there is time" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert fetched([Turn { head: 100, status: 503 }, Turn { head: 50 }], 5000, true) == ("2", 350)
+        assert fetched([Turn { head: 100, status: 503 }, Turn { head: 50, status: 500 }, Turn { head: 1 }], 5000, true) == ("Status { 0: 500 }", 350)
+        assert fetched([Turn { head: 100, status: 404 }, Turn { head: 50 }], 5000, true) == ("Status { 0: 404 }", 100)
+        assert fetched([Turn { head: 100, status: 503 }, Turn { head: 50 }], 700, true) == ("Status { 0: 503 }", 100)
+        assert fetched([Turn { head: 99, status: 503 }, Turn { head: 50 }], 700, true) == ("2", 349)
+    }
+}
+
+test "a short budget has one request, and what may not be asked twice never is" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert fetched([Turn { head: 1400 }], 1500, true) == ("1", 1400)
+        assert fetched([Turn { head: 60_000 }, Turn { head: 1 }], 1500, true) == ("Timeout { 0: 1500000000 }", 1500)
+        assert fetched([Turn { head: 60_000 }, Turn { head: 1 }], 1501, true).0 == "2"
+        assert fetched([Turn { head: 100, status: 503 }, Turn { head: 1 }], 5000, false) == ("Status { 0: 503 }", 100)
+        assert fetched([Turn { head: 4900 }, Turn { head: 1 }], 5000, false) == ("1", 4900)
+    }
+}
+
+test "a failed fetch says why in words" {
+    assert FetchError.Timeout(1_200_000_000).reason() == "no response in 1 second"
+    assert FetchError.Timeout(1_500_000_000).reason() == "no response in 2 seconds"
+    assert FetchError.Timeout(400_000_000).reason() == "no response in 0 seconds"
+    assert FetchError.Status(404).reason() == "HTTP 404"
+    assert FetchError.TooLarge(16 << 20).reason() == "larger than 16 MiB"
+    assert FetchError.Connect("a\x1b[2Jb").reason() == "ab"
+}
+
+test "a fetch gives up at its deadline and counts from when it began" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert fetched([Turn { head: 60_000 }], 1200, false) == ("Timeout { 0: 1200000000 }", 1200)
+    }
+}
+
+test "a picture's redirects are followed only to where a picture may come from" {
+    let reach = Reach.Pictures(PictureFrom {})
+    let there = "https://image.tmdb.org/a.jpg"
+    assert step(reach, .Some(web(there)), 1) == .Go(web(there))
+    assert step(reach, .Some(web(there)), 4) == .Go(web(there))
+    assert step(reach, .Some(web(there)), 5) == .TooMany
+    assert step(reach, .Some(web("https://example.org/a.jpg")), 1) == .Final
+    assert step(reach, .None, 1) == .Final
+    assert step(.Anywhere, .Some(web(there)), 1) == .Final
+}
+
+/// `text` packed as gzip.
+fn gzipped(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = std.compress.gzip.compress_level_into(std.bytes.of_str(text), 6, mut out)
+    out
+}
+
+/// Ten letters `a`, packed by brotli 1.1.
+const BROTLI_A: [u8; 10] = [27, 9, 0, 248, 37, 194, 130, 132, 0, 0]
+
+fn read_as(packing: Packing, body: [u8], cap: u64) -> str {
+    let got: Result<Vec<u8>, FetchError> = try { unpacked(packing, body, cap)? }
+    match got { .Ok(b) => std.text.from_utf8_lossy(b), .Err(e) => e.reason() }
+}
+
+test "a packed body is unpacked up to its cap" {
+    let long = std.text.repeat("torrential ", 100_000)
+    assert read_as(.Gzip, gzipped(long), 1_100_000) == long
+    assert read_as(.Gzip, gzipped(long), 1_099_999) == "larger than 1 MiB"
+    assert read_as(.Gzip, gzipped(""), 10) == ""
+    assert read_as(.Gzip, [], 10) == ""
+    let two = gzipped("one ")
+    two.push_bytes(gzipped("two"))
+    assert read_as(.Gzip, two, 10) == "one two"
+    two.push_bytes(b"after")
+    assert read_as(.Gzip, two, 10) == "one two"
+    let cut = gzipped(long)
+    assert read_as(.Gzip, cut[0..cut.len() - 20], 2 << 20) == "error decoding response body: unexpected end of file"
+    assert read_as(.Gzip, b"<html>", 100) == "error decoding response body: Invalid gzip header"
+    assert read_as(.Brotli, BROTLI_A, 10) == "aaaaaaaaaa"
+    assert read_as(.Brotli, BROTLI_A, 9) == "larger than 0 MiB"
+    assert read_as(.Brotli, BROTLI_A[0..4], 10) == "error decoding response body: reached unexpected EOF"
+    assert read_as(.Plain, b"four", 4) == "four"
+    assert read_as(.Plain, b"four", 3) == "larger than 0 MiB"
+}
+
+test "fuzz: any packed body is read within its cap or refused" (seed: u64) {
+    let dice = Dice.of(seed)
+    for _ in 0..TRIALS {
+        let cap = dice.pick(3000)
+        let whole = if dice.pick(2) == 0 { gzipped(std.text.repeat("ab c", dice.pick(1000))) } else { std.slice.to_vec(BROTLI_A) }
+        let body = bent(mut dice, whole, ["aaa"])
+        for packing in [Packing.Gzip, Packing.Brotli] {
+            let got: Result<Vec<u8>, FetchError> = try { unpacked(packing, body, cap)? }
+            if got is .Ok(out) { assert out.len() <= cap }
+        }
+    }
+}

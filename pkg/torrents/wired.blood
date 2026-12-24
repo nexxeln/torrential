@@ -1,0 +1,13 @@
+/// The engine as the program runs it.
+namespace torrents
+
+pub layer Swarm.Real(file: Option<str>, folders: Option<str>): daemon.Swarm needs { Running } {
+    fn download(hub: daemon.Hub, up: std.sync.Channel<()>, state: str, peers: Option<Vec<std.sys.SocketAddr>>, interface: Option<str>, plain: bool) fails { core.Error } {
+        let network: Network = match peers { .Some(p) => .Loopback { peers: p.clone() }, .None => .Public }
+        provide { host.TrackerRoots(file, folders) } {
+            let e = start(state, network, interface, plain)?
+            let _ = up.try_send(())
+            e.run(hub)
+        }
+    }
+}

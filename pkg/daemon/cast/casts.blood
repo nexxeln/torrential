@@ -1,0 +1,423 @@
+/// Play on TV. The engine finds the TVs on the home network with SSDP, and plays a film, an episode, or a torrent's
+/// video on one over UPnP AV: it mints a cast grant for the file, tells the TV its URL, and asks the TV where it is
+/// every second while it plays, which goes to the watch history. The grant is dropped once the cast ends, and the TV
+/// can fetch nothing more.
+namespace daemon.cast
+
+/// A search this recent answers a request for the TVs without searching again.
+const FRESH: u64 = 30 * SECOND
+/// How long a device description may take to arrive.
+const DESCRIBE_WITHIN: u64 = 4 * SECOND
+/// How long an ended cast stays listed, so whoever started it can see how it ended.
+const ENDED_KEPT: u64 = 60 * SECOND
+/// Where the engine answers with its word, for anyone who asks.
+pub const HELLO: str = "/.well-known/torrential"
+/// The steps of a cast that finds its source which are kept for whoever follows it.
+const STEPS_KEPT: u64 = 64
+
+/// The TVs on the home network, and a cast for each TV that plays one. Many tasks may use one at once.
+pub struct Casts {
+    find: daemon.cast.ssdp.Find
+    /// The port the engine serves files on.
+    port: u16
+    /// A random word the engine answers at `HELLO`, so a cast can tell this engine from another program on the same
+    /// port.
+    hello: str
+    state: std.sync.Mutex<State>
+    /// Rings when anything in the state changes.
+    bell: daemon.Bell
+}
+
+struct State {
+    tvs: Vec<Known> = []
+    searched: Option<u64> = .None
+    /// Whether a search runs, so requests that arrive meanwhile take its answer.
+    searching: bool = false
+    /// The cast listed for each TV, by the TV's ID, with its number.
+    current: Vec<(str, u64)> = []
+    casts: Vec<Playing> = []
+    looks: Vec<Look> = []
+    /// How each file a cast grant serves goes to the TV, by the grant's path.
+    served: Vec<(str, Dlna)> = []
+    /// What was asked of a cast and not taken away by who asked, with the answer once there is one.
+    asked: Vec<(u64, Option<Result<core.Cast, core.Error>>)> = []
+    /// Casts and looks that wait for `Casts.run` to start them.
+    waiting: Vec<Job> = []
+    /// Casts and looks whose tasks are over.
+    over: Vec<u64> = []
+    /// The last number given to a cast, a look or a question.
+    last: u64 = 0
+}
+
+@derive(Copy)
+enum Job { Cast { number: u64 }, Look { number: u64 } }
+
+/// A cast, from its start until it leaves the list.
+struct Playing {
+    number: u64
+    view: core.Cast
+    tv: daemon.cast.upnp.Renderer
+    request: core.CastRequest
+    /// The cast this one took the TV from, which may still be sending it a video.
+    before: Option<u64>
+    /// What was asked of it, oldest first, with the number of each question.
+    messages: Vec<(u64, Message)> = []
+    /// Whether it takes no more messages.
+    deaf: bool = false
+    steps: Vec<core.AttemptEvent> = []
+    /// Steps that left `steps` to make room.
+    passed: u64 = 0
+    /// Whether no step comes any more.
+    found: bool = false
+    /// When it leaves the list, once it has ended.
+    leaves: Option<u64> = .None
+}
+
+enum Message {
+    Act { action: core.CastAction }
+    /// Find this source of the video, and play it from where the TV is once it starts. None stops looking and plays
+    /// on.
+    Switch { source: Option<core.ReleaseId> }
+    /// Another cast takes the TV: keep the position, and end without stopping the TV.
+    Leave
+}
+
+/// How a file a cast grant serves goes to the TV: its type in the TV's spelling, and the DLNA headers TVs look for.
+@derive(Eq, Show)
+pub struct Dlna {
+    pub mime: str
+    /// The subtitle's URL, which Samsung TVs read from a header of the video's answer.
+    caption: Option<str>
+    video: bool
+}
+
+pub fn Dlna.headers(d: Dlna) -> str {
+    let headers = if d.video {
+        "transferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: ${daemon.cast.didl.FEATURES}\r\n"
+    } else { "transferMode.dlna.org: Interactive\r\n" }
+    if d.caption is .Some(caption) { headers.push("CaptionInfo.sec: $caption\r\n") }
+    headers
+}
+
+/// No TVs and no casts. `run` must run for a cast to play.
+pub fn Casts.new(find: daemon.cast.ssdp.Find, port: u16) -> Casts needs { std.sys.Random } fails { core.Error } {
+    let word = match (try std.sys.Random.bytes(16)) {
+        .Ok(bytes) => std.enc.hex_str(bytes),
+        .Err(e) => fail core.Error.internal("cannot read random bytes: ${daemon.files.why(std.sys.io_of(e.code, ""))}"),
+    }
+    Casts { find: find.clone(), port, hello: word, state: std.sync.Mutex.new<State>(State {}), bell: daemon.Bell.new() }
+}
+
+pub fn Casts.close(move c: Casts) {
+    let Casts { state, bell, .. } = c
+    let _ = std.sync.Mutex.into_inner(move state)
+    bell.close()
+}
+
+pub fn Casts.hello(c: Casts) -> str { c.hello.clone() }
+
+fn State.next(mut s: State) -> u64 {
+    s.last += 1
+    s.last
+}
+
+fn State.cast(s: State, number: u64) -> Option<u64> { s.casts.find_index { p => p.number == number } }
+
+fn State.list(s: State) -> core.TvList {
+    let casts: Vec<core.Cast> = []
+    for c in s.current { if s.cast(c.1) is .Some(i) { casts.push(s.casts[i].view.clone()) } }
+    casts.sort_by { a, b => a.started_at.cmp(b.started_at) }
+    core.TvList { tvs: s.named(), casts }
+}
+
+/// The TVs and the casts as known now.
+pub fn Casts.list(c: Casts) -> core.TvList { c.state.with { mut s => s.list() } }
+
+/// The TV with this ID.
+pub fn Casts.tv(c: Casts, id: str) -> core.Tv fails { core.Error } { c.choose(.Some(id.clone()))?.tv.clone() }
+
+fn Casts.choose(c: Casts, wanted: Option<str>) -> daemon.cast.upnp.Renderer fails { core.Error } {
+    let found: Result<daemon.cast.upnp.Renderer, core.Error> = c.state.with { mut s => try s.choose(wanted) }
+    found?
+}
+
+/// How the file a cast grant serves at `path` goes to the TV.
+pub fn Casts.served(c: Casts, path: str) -> Option<Dlna> {
+    c.state.with { mut s =>
+        for one in s.served { if one.0 == path { return .Some(one.1.clone()) } }
+        .None
+    }
+}
+
+/// The TVs and the casts, after a search of the home network unless one ran in the last 30 seconds and `fresh` is
+/// false.
+pub fn Casts.search(c: Casts, fresh: bool) -> core.TvList needs { Lan, std.sys.Clock, std.tasks.Tasks } {
+    let before = c.state.with { mut s => s.searched }
+    loop {
+        let rung = c.bell.count()
+        let mine = c.state.with { mut s =>
+            let free = !s.searching
+            s.searching = true
+            free
+        }
+        if mine { break }
+        if !c.bell.wait(rung, .None) { return c.list() }
+    }
+    let searched = c.state.with { mut s => s.searched }
+    let recent = match searched { .Some(at) => std.sys.Clock.now().saturating_sub(at) < FRESH, .None => false }
+    if !(searched != before || recent && !fresh) {
+        let seen = c.look_around()
+        c.state.with { mut s => s.found(seen, std.sys.Clock.now()) }
+    }
+    let list = c.state.with { mut s =>
+        s.searching = false
+        s.list()
+    }
+    c.bell.ring()
+    list
+}
+
+/// The renderers that answer a search. It describes four devices at once.
+fn Casts.look_around(c: Casts) -> Vec<Known> needs { Lan, std.sys.Clock, std.tasks.Tasks } {
+    let heard = Lan.search(c.find)
+    let known = c.state.with { mut s => s.tvs.clone() }
+    let seen: Vec<Known> = []
+    scope(max_concurrency = 4) {
+        let asked: Vec<std.tasks.Task<Option<daemon.cast.upnp.Renderer>, std.tasks.NoError>> = []
+        for i in 0..heard.len() { asked.push(fork { known_or_asked(known, heard[i]) }) }
+        let i: u64 = 0
+        for task in move asked {
+            if std.tasks.Task.join_ok(move task) is .Some(renderer) { seen.push(Known { renderer, location: heard[i].location.text.clone() }) }
+            i += 1
+        }
+    }
+    seen
+}
+
+fn known_or_asked(known: Vec<Known>, heard: daemon.cast.ssdp.Heard) -> Option<daemon.cast.upnp.Renderer> needs { Lan, std.sys.Clock } {
+    let at = known.len()
+    while at > 0 {
+        at -= 1
+        if known[at].location == heard.location.text { return .Some(known[at].renderer.clone()) }
+    }
+    renderer(heard)
+}
+
+/// Starts a cast in place of any on the same TV, unless the engine is stopping for an update. Returns its number, for
+/// `view`, `steps` and `playing` to follow it by.
+pub fn Casts.start(c: Casts, request: core.CastRequest) -> u64
+    needs { Engine, Lan, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    if request.start_at is .Some(at) { if !std.f64.is_finite(at) || at < 0.0 { fail core.Error.new(.Usage, "start_at is not a time in a video") } }
+    Engine.open()?
+    let chosen: Result<daemon.cast.upnp.Renderer, core.Error> = try c.choose_or_search(request.tv)
+    let tv = match chosen {
+        .Ok(tv) => tv.clone(),
+        .Err(e) => {
+            Engine.done()
+            fail e
+        }
+    }
+    // A title's name comes once its lookup answers, and a torrent's once its file is chosen.
+    let (name, state): (str, core.CastState) = match request.target { .Title(video) => (video.text(), .Finding), _ => ("the video", .Loading) }
+    let view = core.Cast {
+        tv: tv.tv.id.clone(), tv_name: tv.tv.name.clone(), name, video: .None, download: .None, file: .None, subtitle: .None, state,
+        position: .None, duration: .None, volume: .None, started_at: daemon.log.now(),
+    }
+    let number = c.state.with { mut s =>
+        let number = s.next()
+        let before: Option<u64> = .None
+        let at: Option<u64> = s.current.find_index { p => p.0 == tv.tv.id }
+        if at is .Some(i) {
+            before = .Some(s.current[i].1)
+            s.current[i] = (tv.tv.id.clone(), number)
+        } else {
+            s.current.push((tv.tv.id.clone(), number))
+            s.current.sort_by { a, b => std.text.cmp(a.0, b.0) }
+        }
+        if before is .Some(old) { if s.cast(old) is .Some(i) { if !s.casts[i].deaf { s.casts[i].messages.push((0, Message.Leave)) } } }
+        s.casts.push(Playing { number, view: view.clone(), tv: tv.clone(), request: request.clone(), before })
+        s.waiting.push(Job.Cast { number })
+        number
+    }
+    c.bell.ring()
+    number
+}
+
+fn Casts.choose_or_search(c: Casts, wanted: Option<str>) -> daemon.cast.upnp.Renderer needs { Lan, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let chosen: Result<daemon.cast.upnp.Renderer, core.Error> = try c.choose(wanted)
+    match chosen {
+        .Ok(tv) => tv.clone(),
+        .Err(e) => {
+            if e.code != core.ErrorCode.NotFound { fail e }
+            let _ = c.search(true)
+            c.choose(wanted)?
+        }
+    }
+}
+
+/// The cast with this number as it is now, or None once it left the list.
+pub fn Casts.view(c: Casts, number: u64) -> Option<core.Cast> {
+    c.state.with { mut s => match s.cast(number) { .Some(i) => .Some(s.casts[i].view.clone()), .None => .None } }
+}
+
+/// The next step of finding the cast's source after the first `seen`, and how many have been seen with it. None once
+/// no more come, or the task is cancelled. Someone who falls 64 steps behind misses the oldest.
+pub fn Casts.step(c: Casts, number: u64, seen: u64) -> Option<(core.AttemptEvent, u64)> {
+    loop {
+        let rung = c.bell.count()
+        let (step, more) = c.state.with { mut s =>
+            let next: (Option<(core.AttemptEvent, u64)>, bool) = (.None, false)
+            if s.cast(number) is .Some(i) {
+                let at = std.num.max<u64>(seen, s.casts[i].passed)
+                let kept = at - s.casts[i].passed
+                next = if kept < s.casts[i].steps.len() { (.Some((s.casts[i].steps[kept].clone(), at + 1)), true) } else { (.None, !s.casts[i].found) }
+            }
+            next
+        }
+        if step.is_some() || !more || !c.bell.wait(rung, .None) { return step }
+    }
+}
+
+/// Waits until the TV plays the cast, and returns it then. A cast that fails first fails with why.
+pub fn Casts.playing(c: Casts, number: u64) -> core.Cast fails { core.Error } {
+    loop {
+        let rung = c.bell.count()
+        let cast = c.view(number) ?? fail core.Error.internal("the cast stopped without ending")
+        match cast.state {
+            .Ended { error } => match error { .Some(e) => fail e.clone(), .None => return cast },
+            .Playing | .Paused => return cast,
+            _ => {}
+        }
+        if !c.bell.wait(rung, .None) { fail core.Error.internal("the cast stopped without ending") }
+    }
+}
+
+/// Asks the cast on the TV `tv` names, or the only cast playing, to pause, resume, seek, stop, or set the volume, and
+/// returns it after.
+pub fn Casts.control(c: Casts, tv: Option<str>, action: core.CastAction) -> core.Cast fails { core.Error } { c.tell(tv, Message.Act { action })? }
+
+/// Switches the film or episode on the TV `tv` names, or the only cast playing, to `source`, from where it is. It
+/// plays on until the new source starts, and goes back on when the TV does not play the new one. None gives up a
+/// switch under way. `Cast.switching` and `Cast.switch_error` say how it goes.
+pub fn Casts.switch_to(c: Casts, tv: Option<str>, source: Option<core.ReleaseId>) -> core.Cast fails { core.Error } { c.tell(tv, Message.Switch { source })? }
+
+fn Casts.tell(c: Casts, tv: Option<str>, message: Message) -> core.Cast fails { core.Error } {
+    let sent: Result<(u64, u64), core.Error> = c.state.with { mut s =>
+        try {
+            let i = s.live(tv)?
+            if s.casts[i].deaf { fail nothing_plays() }
+            let question = s.next()
+            s.asked.push((question, .None))
+            s.casts[i].messages.push((question, message.clone()))
+            (s.casts[i].number, question)
+        }
+    }
+    let (number, question) = sent?
+    c.bell.ring()
+    loop {
+        let rung = c.bell.count()
+        let (answer, gone) = c.state.with { mut s => (s.answer(question), match s.cast(number) { .Some(i) => s.casts[i].deaf, .None => true }) }
+        if answer is .Some(answer) { return answer? }
+        if gone || !c.bell.wait(rung, .None) {
+            c.state.with { mut s => s.forget(question) }
+            fail nothing_plays()
+        }
+    }
+}
+
+fn State.forget(mut s: State, question: u64) { s.asked.retain { a => a.0 != question } }
+
+/// Takes the answer to a question, once there is one.
+fn State.answer(mut s: State, question: u64) -> Option<Result<core.Cast, core.Error>> {
+    let i = s.asked.find_index { a => a.0 == question }?
+    let answer = s.asked[i].1.clone()?
+    let _: Option<(u64, Option<Result<core.Cast, core.Error>>)> = try s.asked.remove(i)
+    .Some(answer)
+}
+
+/// Where the cast is that `tv` names, or the only one that has not ended.
+fn State.live(s: State, tv: Option<str>) -> u64 fails { core.Error } {
+    let live: Vec<u64> = []
+    for c in s.current { if s.cast(c.1) is .Some(i) { if !s.casts[i].view.ended() { live.push(i) } } }
+    if tv is .Some(wanted) {
+        let matching = [i for i in live if names_tv(wanted, s.casts[i].view.tv, s.casts[i].view.tv_name)]
+        if matching.len() == 1 { return matching[0] }
+        if matching.is_empty() { fail nothing_plays() }
+        fail core.Error.new(.AmbiguousRef, "$wanted names more than one TV")
+    }
+    if live.len() == 1 { return live[0] }
+    if live.is_empty() { fail nothing_plays() }
+    let names = [at_address(s.casts[i].view.tv_name, s.casts[i].view.tv) for i in live]
+    fail core.Error.new(.AmbiguousRef, "casts play on ${names.len()} TVs: ${core.text.join(names, ", ")}").hinted("name the TV with --tv")
+}
+
+fn nothing_plays() -> core.Error { core.Error.new(.NotFound, "no cast is playing").hinted("start one with torrential tv play") }
+
+/// One task of `Casts.run`.
+linear struct Running { number: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// Plays the casts that `start` adds, until the task is cancelled.
+pub fn Casts.run(c: Casts, d: daemon.devices.Devices)
+    needs { Engine, Lan, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    loop {
+        let rung = c.bell.count()
+        c.play_waiting(d)
+        if !c.bell.wait(rung, .None) { return }
+    }
+}
+
+/// Whether there is anything for `play_waiting` to do.
+pub fn Casts.wanted(c: Casts) -> bool { c.state.with { mut s => !s.waiting.is_empty() || !s.over.is_empty() || s.casts.any { p => p.leaves.is_some() } } }
+
+/// Plays the casts that wait, each in a task of its own, and those that `start` adds meanwhile. Returns once every one has ended
+/// and left the list. One task may do this at a time.
+pub fn Casts.play_waiting(c: Casts, d: daemon.devices.Devices)
+    needs { Engine, Lan, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let running: Vec<Running> = []
+        loop {
+            let rung = c.bell.count()
+            let now = std.sys.Clock.now()
+            let (jobs, over, soon) = c.state.with { mut s => (std.mem.replace<Vec<Job>>(mut s.waiting, []), std.mem.replace<Vec<u64>>(mut s.over, []), s.sweep(now)) }
+            for job in jobs {
+                match job {
+                    .Cast { number } => running.push(Running { number, task: fork { c.play_out(d, number) } })
+                    .Look { number } => running.push(Running { number, task: fork { c.look(number) } })
+                }
+            }
+            for number in over {
+                let at: Option<u64> = running.find_index { r => r.number == number }
+                if at is .Some(i) { join(try running.remove(i)) }
+            }
+            if running.is_empty() && soon.is_none() || std.tasks.scope_cancelled() { break }
+            let _ = c.bell.wait(rung, match soon { .Some(at) => .Some(at.saturating_sub(now)), .None => .None })
+        }
+        for one in move running { join(.Some(one)) }
+    }
+}
+
+fn join(move one: Option<Running>) needs { std.tasks.Tasks } {
+    match move one {
+        .Some(one) => {
+            let Running { task, .. } = one
+            std.tasks.Task.join_ok(move task)
+        }
+        .None => {}
+    }
+}
+
+/// Takes the casts that ended a minute ago off the list, and says when the next one leaves.
+fn State.sweep(mut s: State, now: u64) -> Option<u64> {
+    let gone: Vec<u64> = []
+    let soon: Option<u64> = .None
+    for p in s.casts {
+        if p.leaves is .Some(at) {
+            if at <= now { gone.push(p.number) } else { soon = match soon { .Some(t) => .Some(std.num.min<u64>(t, at)), .None => .Some(at) } }
+        }
+    }
+    if !gone.is_empty() {
+        s.casts.retain { p => !gone.contains(p.number) }
+        s.current.retain { p => !gone.contains(p.1) }
+    }
+    soon
+}

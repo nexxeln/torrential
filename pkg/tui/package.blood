@@ -1,0 +1,9 @@
+/// The terminal UI: films and shows, and the downloads with their torrent search. `tui.run` drives a
+/// terminal; everything the screen asks of the engine goes through `tui.Backend`.
+Package {
+    name: "tui"
+    caps: [.Clock, .Env, .Process, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [Dep { name: "core" }]
+    ffi: Ffi { symbols: ["blood_term_wake", "SetEvent", "GetStdHandle", "GetConsoleMode", "SetConsoleMode", "GetConsoleScreenBufferInfo", "PeekConsoleInputW", "ReadConsoleInputW", "WriteConsoleW", "CreateEventW", "WaitForMultipleObjects", "CloseHandle"] }
+}

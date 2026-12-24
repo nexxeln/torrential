@@ -1,0 +1,223 @@
+/// Finding what a cast plays: the first source of a title that starts, or a torrent's video.
+namespace daemon.cast
+
+/// What to play on the TV.
+struct Found {
+    id: core.TorrentId
+    file: u32
+    /// Relative to the torrent's folder, sanitized.
+    path: str
+    size: u64
+    name: str
+    video: Option<core.VideoRef>
+    release: Option<core.ReleaseId>
+    /// Seconds, or None for the top.
+    start_at: Option<f64>
+    subtitle: Option<(u32, str)>
+}
+
+/// A download and its file that plays, before its file list is read.
+struct Picked {
+    id: core.TorrentId
+    file: u32
+    name: str
+    video: Option<core.VideoRef>
+    release: Option<core.ReleaseId>
+    /// Where the person stopped it.
+    resume_at: Option<f64>
+}
+
+/// A search for what a cast plays, in a task of its own, so the cast can go on meanwhile and give it up.
+struct Look {
+    number: u64
+    /// The cast it is for.
+    cast: u64
+    what: What
+    given_up: bool = false
+    found: Option<Result<Found, core.Error>> = .None
+}
+
+enum What {
+    /// What the cast was started for.
+    Asked
+    /// Another source of a film or episode, while the TV plays on.
+    Source { video: core.VideoRef, source: core.ReleaseId }
+}
+
+fn Casts.look_for(c: Casts, cast: u64, what: What) -> u64 {
+    let number = c.state.with { mut s =>
+        let number = s.next()
+        s.looks.push(Look { number, cast, what: what.clone() })
+        s.waiting.push(Job.Look { number })
+        number
+    }
+    c.bell.ring()
+    number
+}
+
+fn State.look(s: State, number: u64) -> Option<u64> { s.looks.find_index { l => l.number == number } }
+
+fn State.wants(s: State, number: u64) -> bool { match s.look(number) { .Some(i) => !s.looks[i].given_up, .None => false } }
+
+/// What a look found, once it is over. It is taken away then.
+fn Casts.looked(c: Casts, number: u64) -> Option<Result<Found, core.Error>> {
+    c.state.with { mut s =>
+        let i = s.look(number)?
+        let found = s.looks[i].found.clone()?
+        let _: Option<Look> = try s.looks.remove(i)
+        .Some(found)
+    }
+}
+
+/// Stops a look, whose answer nobody waits for any more.
+fn Casts.give_up(c: Casts, number: u64) {
+    c.state.with { mut s => for i in 0..s.looks.len() { if s.looks[i].number == number { s.looks[i].given_up = true } } }
+    c.bell.ring()
+}
+
+/// Waits until a look given up is over, so nothing of it happens later.
+fn Casts.look_over(c: Casts, number: u64) {
+    loop {
+        let rung = c.bell.count()
+        let over = c.state.with { mut s => s.look(number).is_none() }
+        if over || !c.bell.wait(rung, .None) { return }
+    }
+}
+
+/// Whether a look is wanted no more, which this waits for.
+fn Casts.unwanted(c: Casts, number: u64) {
+    loop {
+        let rung = c.bell.count()
+        let wanted = c.state.with { mut s => s.wants(number) }
+        if !wanted || !c.bell.wait(rung, .None) { return }
+    }
+}
+
+/// The task of one look.
+fn Casts.look(c: Casts, number: u64) needs { Engine, std.sys.Clock, std.tasks.Tasks } {
+    let found: Option<Result<Found, core.Error>> = scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork {
+            c.unwanted(number)
+            token.cancel()
+        }
+        let look: Option<(u64, What)> = c.state.with { mut s =>
+            let at = s.look(number)
+            match at { .Some(i) => .Some((s.looks[i].cast, s.looks[i].what.clone())), .None => .None }
+        }
+        let found: Option<Result<Found, core.Error>> = .None
+        if look is .Some(l) { found = .Some(try c.find(l.0, l.1)) }
+        token.cancel()
+        std.tasks.Task.join_ok(move watcher)
+        found
+    }
+    c.state.with { mut s =>
+        let at = s.look(number)
+        if at is .Some(i) {
+            if s.looks[i].given_up || found.is_none() { let _: Option<Look> = try s.looks.remove(i) } else { s.looks[i].found = found.clone() }
+        }
+        s.over.push(number)
+    }
+    c.bell.ring()
+}
+
+fn Casts.find(c: Casts, cast: u64, what: What) -> Found needs { Engine, std.sys.Clock } fails { core.Error } {
+    let (request, tv) = c.of(cast)?
+    match what {
+        .Source { video, source } => describe(pick(tv, video, .Some(source), { _ => () })?, .None)?,
+        .Asked => {
+            let picked = match request.target {
+                .Title(video) => c.picked_source(cast, tv, video, request.source)?,
+                _ => picked_torrent(tv, request)?,
+            }
+            let start_at = request.start_at ?? (picked.resume_at ?? 0.0)
+            Found { start_at: if start_at > core.WORTH_SAVING { .Some(start_at) } else { .None }, ..describe(picked, request.subtitle)? }
+        }
+    }
+}
+
+/// The first source of a title that starts, or the one `prefix` names, with each step kept for who follows the cast.
+fn Casts.picked_source(c: Casts, cast: u64, tv: daemon.cast.upnp.Renderer, video: core.VideoRef, prefix: Option<str>) -> Picked needs { Engine } fails { core.Error } {
+    let pin: Option<core.ReleaseId> = .None
+    if prefix is .Some(prefix) {
+        let release = Engine.pinned(video, prefix)?
+        if !core.Plays.tv(tv.tv).takes_quality(core.Quality.parse(release.name)) {
+            fail core.Error.new(.Usage, "${tv.tv.name} cannot decode the video of this source").hinted("let torrential choose a source, or play it here")
+        }
+        pin = .Some(release.id)
+    }
+    pick(tv, video, pin, { step => c.stepped(cast, step) })?
+}
+
+fn Casts.stepped(c: Casts, cast: u64, step: core.AttemptEvent) {
+    c.state.with { mut s =>
+        if s.cast(cast) is .Some(i) {
+            if step is .Resolved { video, title, .. } { s.casts[i].view.name = core.title_name(title, video.episode) }
+            s.casts[i].steps.push(step.clone())
+            if s.casts[i].steps.len() > STEPS_KEPT {
+                let _: Option<core.AttemptEvent> = try s.casts[i].steps.remove(0)
+                s.casts[i].passed += 1
+            }
+        }
+    }
+    c.bell.ring()
+}
+
+/// A torrent's video, which downloads from now on.
+fn picked_torrent(tv: daemon.cast.upnp.Renderer, request: core.CastRequest) -> Picked needs { Engine, std.sys.Clock } fails { core.Error } {
+    let begun = Engine.begin(request.target, request.file, metadata_by(), { path => if tv.tv.plays.takes(path) { .None } else { .Some(refused(tv.tv, path)) } })?
+    let video = request.video.clone()
+    let release: Option<core.ReleaseId> = .None
+    if begun.title is .Some(link) {
+        if video.is_none() { video = video_of(link) }
+        release = link.release
+    }
+    let resume_at: Option<f64> = .None
+    let name = file_name(begun.path)
+    if video is .Some(v) {
+        resume_at = Engine.resume_at(v)?
+        let card: Option<core.TitleCard> = try Engine.card(v.title)
+        if card is .Some(card) { name = core.title_name(card, v.episode) }
+    }
+    Picked { id: begun.id, file: begun.file, name, video, release, resume_at }
+}
+
+/// The first source of `video` that starts and that `tv` plays, or the one `pin` names.
+fn pick(tv: daemon.cast.upnp.Renderer, video: core.VideoRef, pin: Option<core.ReleaseId>, report: |core.AttemptEvent| -> ()) -> Picked needs { Engine } fails { core.Error } {
+    let played = Engine.play(PlayTitle { video: video.clone(), pin, player: player(tv.tv), plays: core.Plays.tv(tv.tv) }, report)?
+    Picked { id: played.job, file: played.file, name: played.name.clone(), video: .Some(played.video.clone()), release: .Some(played.release), resume_at: played.resume_at }
+}
+
+fn metadata_by() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + core.METADATA_WAIT_MS * 1_000_000 }
+
+/// `picked` with what its file list says, to play from the top with the `subtitle` file, if any.
+fn describe(picked: Picked, subtitle: Option<u32>) -> Found needs { Engine, std.sys.Clock } fails { core.Error } {
+    let metainfo = Engine.metainfo(picked.id, metadata_by())?
+    if picked.file.to_u64() >= metainfo.files.len() { fail core.Error.internal("the download has no file ${picked.file}") }
+    let path = core.text.sanitize(metainfo.files[picked.file.to_u64()].path)
+    let chosen: Option<(u32, str)> = .None
+    if subtitle is .Some(index) {
+        let listing = metainfo.listing()
+        let playable = daemon.playback.around(listing, picked.file) ?? fail core.Error.internal("the download has no file ${picked.file}")
+        if !playable.subtitles.contains(index) {
+            fail core.Error.new(.Usage, "file $index is not a subtitle of ${file_name(path)}")
+                .hinted("run torrential files ${picked.id.hex()[0..core.SHORT_ID]} to list its files")
+        }
+        chosen = .Some((index, listing[index.to_u64()].path.clone()))
+    }
+    Found {
+        id: picked.id, file: picked.file, size: metainfo.files[picked.file.to_u64()].size, path, name: picked.name.clone(), video: picked.video.clone(),
+        release: picked.release, start_at: .None, subtitle: chosen,
+    }
+}
+
+/// The film or episode a download made by playing a title holds, if it holds just one.
+fn video_of(link: core.TitleLink) -> Option<core.VideoRef> {
+    match link.span {
+        .Film => .Some(core.VideoRef { title: link.title.clone(), episode: .None }),
+        .Episode(episode) => .Some(core.VideoRef { title: link.title.clone(), episode: .Some(episode) }),
+        _ => .None,
+    }
+}
+
+fn file_name(path: str) -> str { match core.text.rsplit_once(path, "/") { .Some(p) => p.1, .None => path.clone() } }

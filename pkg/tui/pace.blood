@@ -1,0 +1,28 @@
+/// When the screen is drawn, and when to wake with nothing new.
+namespace tui
+
+/// How often a download's numbers are drawn while nothing else about it changes.
+const NUMBERS_EVERY: u64 = 500 * MS
+
+/// How soon after the last frame `msg` is drawn, or None for one that changes nothing a person sees.
+pub fn State.urgency(s: State, msg: Msg) -> Option<u64> {
+    match msg {
+        .Watch(.Heartbeat { .. }) => .None,
+        .Watch(.Job { job }) => {
+            if s.job(job.id) is .Some(i) { if s.downloads[i].status == job.status { return .Some(NUMBERS_EVERY) } }
+            .Some(0)
+        }
+        _ => .Some(0),
+    }
+}
+
+/// When something on the screen changes by itself next.
+pub fn State.wake_at(s: State) -> Option<u64> {
+    let at = s.next_stall()
+    if s.spinning() { at = sooner(at, s.next_frame()) }
+    if s.toast is .Some(toast) { at = sooner(at, toast.until) }
+    if s.prefetch is .Some(prefetch) { at = sooner(at, prefetch.1) }
+    at
+}
+
+pub fn sooner(a: Option<u64>, b: u64) -> Option<u64> { match a { .Some(a) => .Some(std.num.min(a, b)), .None => .Some(b) } }

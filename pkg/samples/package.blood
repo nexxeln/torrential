@@ -1,0 +1,14 @@
+/// Programs for whoever works on search. They ask the live services: one prints what each source answers, one shows
+/// what a title's search keeps and drops, and two record answers as the fixtures the tests read. Run one from the root
+/// of the repository: `blood run samples.main -- live`.
+Package {
+    name: "samples"
+    entry: "samples.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "search", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "fetch", caps: [.Clock, .Env, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

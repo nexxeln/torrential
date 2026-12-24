@@ -1,0 +1,6 @@
+/// A title as the catalogues list it.
+namespace search
+
+/// One title of a search answer, with the poster address the search named.
+@derive(Eq, Show)
+pub struct Listed { pub card: core.TitleCard, pub poster: Option<std.url.Url> }

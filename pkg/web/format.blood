@@ -1,0 +1,108 @@
+/// How the app writes sizes, rates, times, and counts.
+namespace web.format
+
+const UNITS: [str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"]
+
+/// A size in at most three figures, in binary units: `512 B`, `1.5 GiB`, `100 MiB`.
+pub fn bytes(count: f64) -> str {
+    let value = count
+    let unit: u64 = 0
+    while web.text.round(value) >= 1000.0 && unit < 4 {
+        value = value / 1024.0
+        unit += 1
+    }
+    let digits: u64 = if unit == 0 || value >= 99.95 { 0 } else { 1 }
+    web.text.glue([web.text.fixed(value, digits), " ", UNITS[unit]])
+}
+
+pub fn rate(per_second: f64) -> str { web.text.glue([bytes(per_second), "/s"]) }
+
+/// A position in a video: `4:07` or `1:04:07`.
+pub fn clock(seconds: f64) -> str {
+    if std.f64.is_nan(seconds) { return "NaN:NaN" }
+    core.units.clock(seconds.to_u64())
+}
+
+/// A length of time in its two largest units: `1h 12m`, `5m 3s`, `40s`.
+pub fn span(seconds: f64) -> str {
+    let whole = web.text.round(seconds).to_u64()
+    if whole >= 86400 { return web.text.glue([web.text.whole(whole / 86400), "d ", web.text.whole(whole % 86400 / 3600), "h"]) }
+    if whole >= 3600 { return web.text.glue([web.text.whole(whole / 3600), "h ", web.text.whole(whole % 3600 / 60), "m"]) }
+    if whole >= 60 { return web.text.glue([web.text.whole(whole / 60), "m ", web.text.whole(whole % 60), "s"]) }
+    web.text.glue([web.text.whole(whole), "s"])
+}
+
+/// How long ago a Unix time was, in one unit: `now` under a minute, then `5h`, `40d`, `2y`.
+pub fn age(unix: f64, now: f64) -> str {
+    let elapsed = (now - unix).to_u64()
+    if elapsed < 60 { return "now" }
+    if elapsed < 3600 { return web.text.glue([web.text.whole(elapsed / 60), "m"]) }
+    if elapsed < 86400 { return web.text.glue([web.text.whole(elapsed / 3600), "h"]) }
+    if elapsed < 86400 * 365 { return web.text.glue([web.text.whole(elapsed / 86400), "d"]) }
+    web.text.glue([web.text.whole(elapsed / (86400 * 365)), "y"])
+}
+
+/// `age` as a phrase: `just now`, or `5m ago`.
+pub fn ago(unix: f64, now: f64) -> str {
+    let said = age(unix, now)
+    if said == "now" { "just now" } else { web.text.glue([said, " ago"]) }
+}
+
+pub fn percent(fraction: f64) -> str {
+    if std.f64.is_nan(fraction) { return "NaN%" }
+    web.text.glue([web.text.whole((std.f64.min(1.0, std.f64.max(0.0, fraction)) * 100.0).to_u64()), "%"])
+}
+
+/// `1,234`
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { std.text.push(mut out, ",") }
+        std.text.push(mut out, digits[i..i + 1])
+    }
+    out
+}
+
+/// `1 peer`, `1,234 peers`
+pub fn count(n: u64, noun: str) -> str { if n == 1 { web.text.glue(["1 ", noun]) } else { web.text.glue([grouped(n), " ", noun, "s"]) } }
+
+/// `a, b, and c`.
+pub fn list(names: Vec<str>) -> str {
+    let n = names.len()
+    if n == 0 { return "" }
+    if n == 1 { return names[0].clone() }
+    if n == 2 { return web.text.glue([names[0], " and ", names[1]]) }
+    web.text.glue([core.text.join(names.slice(0, n - 1), ", "), ", and ", names[n - 1]])
+}
+
+/// The engine writes messages for a terminal: lower case, no period. On a page they read as sentences.
+/// A message that starts with an ID, such as `tt0063350` or an infohash, keeps it as written.
+pub fn sentence(text: str) -> str needs { web.js.Js } {
+    let trimmed = web.text.trim(text)
+    if trimmed.is_empty() { return trimmed }
+    let word = web.text.skip(trimmed, 0, { c => !web.text.is_space(c) })
+    let named = std.text.skip_bytes(trimmed, 0, { b => !web.text.is_digit(b) }) < word
+    let s = if named { trimmed } else { web.text.capitalized(trimmed) }
+    for end in [".", "!", "?", "…"] { if s.ends_with(end) { return s } }
+    web.text.glue([s, "."])
+}
+
+/// What is left of a video stopped at `position` of `duration` seconds: `1h 12m left`.
+pub fn minutes_left(position: f64, duration: f64) -> str { web.text.glue([minutes((duration - position) / 60.0), " left"]) }
+
+/// A running time: `1h 36m`, `2h`, `14m`.
+pub fn minutes(count: f64) -> str {
+    let whole = web.text.round(count).to_u64()
+    let (h, m) = (whole / 60, whole % 60)
+    if h == 0 { return web.text.glue([web.text.whole(m), "m"]) }
+    if m == 0 { web.text.glue([web.text.whole(h), "h"]) } else { web.text.glue([web.text.whole(h), "h ", web.text.whole(m), "m"]) }
+}
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// A calendar date: `17 Oct 1991`.
+pub fn day(unix: f64) -> str needs { web.Browser } {
+    let (year, month, day) = web.Browser.day(unix)
+    web.text.glue([web.text.whole(day), " ", MONTHS[month - 1], " ", "${year}"])
+}

@@ -1,0 +1,425 @@
+/// Messages between a client (the command line or the terminal UI) and the engine process over the engine's HTTP
+/// port.
+///
+/// Each request is the JSON body of its own POST, and the engine answers it in frames. A frame is a 4-byte
+/// big-endian length followed by that many bytes of JSON. A `Watch` request's answer is a stream of `Event`
+/// frames until the client disconnects. A title play sends a `TitleStep` for each step before its reply.
+namespace core
+
+/// How long the engine waits for a torrent's file list before it gives up, in milliseconds.
+pub const METADATA_WAIT_MS: u64 = 60000
+/// How long the engine waits for the torrent library to stop writing a download it pauses.
+pub const WRITES_STOP_WITHIN_MS: u64 = 10000
+/// How long the engine may take to find a title's source and start it, between two steps.
+pub const STEP_WITHIN_MS: u64 = 240000
+const REPLY_WITHIN_MS: u64 = 30000
+
+pub const WIRE_VERSION: u32 = 12
+/// Version of every JSON document printed with `--json`.
+pub const SCHEMA_VERSION: u32 = 1
+pub const MAX_FRAME: u64 = 33554432
+
+@derive(Eq, Show, core.Wire) @core.Wire(tag: "op", rename_all: "snake_case")
+pub enum Request {
+    /// The engine's version, protocol, and process ID. Every engine answers it, whatever protocol the client speaks.
+    Hello,
+    /// With `stream`, the engine sends an `Event.SearchUpdate` frame each time a source answers, then the final
+    /// `Response.Search`.
+    Search { query: SearchQuery, @core.Wire(default: true) stream: bool },
+    /// Lists a torrent's files, fetching metadata if needed, within `timeout_ms`.
+    Files { target: Target, timeout_ms: u32 },
+    Get { @core.Wire(flatten: true) get: GetRequest },
+    /// Downloads these files first and in order, and serves them over local HTTP as they arrive.
+    Play { @core.Wire(flatten: true) play: PlayRequest },
+    /// No refs means every download.
+    Status { refs: Vec<str> },
+    Pause { refs: Vec<str> },
+    Resume { refs: Vec<str>, all: bool },
+    /// Takes downloads off the list. A play's files go with it. Files in a folder the person chose go only with
+    /// `delete`.
+    Remove { refs: Vec<str>, @core.Wire(default: true) delete: bool },
+    Verify { reference: str, repair: bool },
+    /// Streams `Event`s for these downloads, or for all downloads when empty.
+    Watch { refs: Vec<str> },
+    /// Asks the engine to save resume data and exit. `asked` says the person asked for it. Without it, a newer
+    /// client asks the engine to make way for its version, which the engine does only when nothing plays. Clients
+    /// before 0.5 leave it out, and also send it to an engine of any other version, so an engine newer than the
+    /// client stays up.
+    Shutdown { @core.Wire(default: true) asked: bool },
+    /// Films and series named like `words`.
+    Titles { words: str },
+    /// One film or series, with where the person stopped and what plays next.
+    Title { id: TitleId },
+    /// A film's or an episode's releases, in the order a play tries them.
+    Sources { video: VideoRef },
+    /// Plays a film or an episode from the first of its releases that starts. The engine sends a `TitleStep` for each
+    /// step, then `Response.PlayTitle`.
+    PlayTitle { @core.Wire(flatten: true) title: TitleRequest },
+    /// The same play, answered as `get` answers, for a download kept without a player. Once a source starts, it
+    /// downloads as `get` downloads, not in playing order.
+    GetTitle { @core.Wire(flatten: true) title: TitleRequest },
+    /// The phones and TVs this machine let in, and the pairing offer open now.
+    Devices,
+    /// Opens a pairing offer for one more device, in place of any open one.
+    AddDevice,
+    /// Locks a device out at once.
+    RemoveDevice { id: str },
+    /// The TVs on the home network and the casts playing. `fresh` searches the network again even when the last
+    /// search was moments ago.
+    Tvs { fresh: bool },
+    /// Plays a film, an episode, or a torrent's video on a TV. A title sends a `TitleStep` for each step of finding
+    /// its source. The reply comes once the TV plays, or the cast fails.
+    Cast { @core.Wire(flatten: true) cast: CastRequest },
+    /// Pauses, resumes, seeks, stops, or sets the volume of the cast on a TV: its ID or a part of its name, or None
+    /// for the only cast playing.
+    CastControl { tv: Option<str>, action: CastAction },
+    /// The films and episodes to go on with, and the saved titles.
+    Home,
+    /// Follows the player `torrential play` opened for `video` through the player's socket, and keeps where it is in
+    /// the watch history as a browser tab or a TV keeps theirs.
+    Follow { video: VideoRef, release: Option<ReleaseId>, socket: str },
+    /// The Torznab indexers in config.yaml, each asked now whether it answers.
+    Indexers,
+    /// Asks `url` whether it answers as a Torznab indexer, then writes it to config.yaml, where the engine searches it
+    /// from now on. A Prowlarr or Jackett server's own address adds each indexer it has. An entry already there with
+    /// the same URL takes the new key.
+    AddIndexer { url: str, name: Option<str>, key: Option<ApiKey> },
+    /// Takes an indexer out of config.yaml.
+    RemoveIndexer { name: str },
+}
+
+fn local_only(message: str, hint: str) -> Option<Error> { .Some(Error.new(.LocalOnly, message).hinted(hint)) }
+
+fn names_a_path(target: Target) -> Option<Error> {
+    match target {
+        .TorrentFile(_) => local_only(
+            "the engine reads a .torrent file on its own machine, so another machine cannot name one",
+            "pass the torrent's magnet link or URL instead",
+        ),
+        _ => .None,
+    }
+}
+
+fn names_a_folder(target: Target, dir: Option<str>) -> Option<Error> {
+    if dir.is_none() { return names_a_path(target) }
+    local_only(
+        "only the machine that runs the engine can choose the folder a download goes to",
+        "leave out --dir, and the download goes to the engine's download folder",
+    )
+}
+
+/// Why a paired device may not send this request, or None when it may. A device reaches the engine from another
+/// machine, so it may not stop the engine, list, add or remove devices, or name a path on the engine's machine: a
+/// folder, a `.torrent` file, or a player's socket. It may manage the indexers, since the server's engine is the one
+/// that searches them.
+pub fn Request.refused_to_device(r: Request) -> Option<Error> {
+    match r {
+        .Hello | .Search { .. } | .Status { .. } | .Pause { .. } | .Resume { .. } | .Remove { .. } | .Verify { .. } | .Watch { .. }
+            | .Titles { .. } | .Title { .. } | .Sources { .. } | .PlayTitle { .. } | .GetTitle { .. } | .Tvs { .. } | .CastControl { .. }
+            | .Home | .Indexers | .AddIndexer { .. } | .RemoveIndexer { .. } => .None,
+        .Files { target, .. } => names_a_path(target),
+        .Cast { cast } => names_a_path(cast.target),
+        .Get { get } => names_a_folder(get.target, get.dir),
+        .Play { play } => names_a_folder(play.target, play.dir),
+        .Shutdown { .. } => local_only("only the machine that runs the engine can stop it", "run torrential engine stop on that machine"),
+        .Devices | .AddDevice | .RemoveDevice { .. } => local_only(
+            "only the machine that runs the engine can list, add, or remove devices",
+            "run torrential devices on that machine",
+        ),
+        .Follow { .. } => local_only("only a player on the machine that runs the engine can be followed", "play on that machine, or in the web app"),
+    }
+}
+
+/// How long a client waits for the engine to answer this request, in milliseconds. For a streamed reply, the limit
+/// holds for each frame. A watch's events come with no limit.
+pub fn Request.within_ms(r: Request) -> u64 {
+    match r {
+        .Hello => 5000,
+        .Search { query, .. } => query.timeout_ms.to_u64() + 10000,
+        .Files { timeout_ms, .. } => timeout_ms.to_u64() + 15000,
+        .Get { get } => if get.dry_run { METADATA_WAIT_MS + 15000 } else { REPLY_WITHIN_MS },
+        .Pause { .. } | .Shutdown { .. } => 2 * WRITES_STOP_WITHIN_MS,
+        .PlayTitle { .. } | .GetTitle { .. } | .Cast { .. } => STEP_WITHIN_MS,
+        .AddIndexer { .. } => 2 * REPLY_WITHIN_MS,
+        _ => REPLY_WITHIN_MS,
+    }
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct TitleRequest {
+    /// `tt0063350`, `tt0903747:3:5`, or a series for its next episode.
+    pub video: VideoRef
+    /// An ID prefix of one of the title's releases, to try only that one.
+    pub source: Option<str> = .None
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct GetRequest {
+    pub target: Target
+    /// None means the configured download folder.
+    pub dir: Option<str>
+    /// Globs or exact paths. Empty means every file.
+    pub files: Vec<str>
+    /// `--max-size`, which wins over the max size in config.yaml. On an existing download it replaces the cap.
+    pub max_size: Option<u64>
+    pub dry_run: bool
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct PlayRequest {
+    pub target: Target
+    /// None means the configured download folder. An existing download keeps its own.
+    pub dir: Option<str>
+    /// `TorrentFile.index` of each file to play: the video first, then its subtitles. They join any files the download
+    /// already has selected.
+    pub files: Vec<u32>
+}
+
+@derive(Eq, Show, core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
+pub enum Response {
+    Hello { engine_version: str, wire: u32, pid: u32 },
+    Search { result: SearchResult },
+    Files { files: FilesReply },
+    Get { reply: GetReply },
+    Play { reply: PlayReply },
+    Jobs { jobs: Vec<Job> },
+    Changed { changes: Vec<Change> },
+    Titles { titles: Vec<TitleCard> },
+    Title { title: TitlePage },
+    Sources { sources: TitleSources },
+    PlayTitle { reply: PlayReply, title: TitlePlayed },
+    GetTitle { reply: GetReply, title: TitlePlayed },
+    Devices { @core.Wire(flatten: true) list: DeviceList },
+    Tvs { @core.Wire(flatten: true) list: TvList },
+    Cast { cast: Cast },
+    Home { home: Home },
+    Indexers { @core.Wire(flatten: true) list: IndexerList },
+    Ok,
+    Error { error: Error },
+}
+
+/// One title as the catalog describes it, with what this engine knows of it.
+@derive(Eq, Show, core.Wire)
+pub struct TitlePage {
+    @core.Wire(flatten: true) pub details: TitleDetails
+    pub saved: bool
+    /// Every film or episode of the title with a position, the most recently watched last.
+    pub watched: Vec<Watched>
+    /// None when the film is finished or the series is caught up.
+    pub next: Option<Next>
+    /// What Play plays: `next`, or else the film or the first aired episode from the start. None while no episode of a
+    /// series has aired.
+    pub play_target: Option<Next>
+    /// The downloads made by playing this title.
+    pub downloads: Vec<Job>
+}
+
+/// What the home screens list: for each title watched lately, its video to go on with, and the saved titles. The
+/// command line's `home` and `GET /api/home` both answer with it.
+@derive(Eq, Show, core.Wire)
+pub struct Home {
+    /// The most recently watched first.
+    @core.Wire(rename: "continue") pub going_on: Vec<Continue>
+    pub saved: Vec<TitleCard>
+}
+
+/// A film or episode to go on with.
+@derive(Eq, Show, core.Wire)
+pub struct Continue {
+    pub title: TitleCard
+    pub video: VideoRef
+    pub episode: Option<EpisodeInfo>
+    /// None when the video has not been started, as the episode after a finished one.
+    pub resume_at: Option<f64>
+    pub duration: Option<f64>
+}
+
+/// A film's or an episode's releases, in the order a play tries them.
+@derive(Eq, Show, core.Wire)
+pub struct TitleSources {
+    /// The film or episode, which for a series alone is its next episode.
+    pub video: VideoRef
+    pub title: TitleCard
+    pub episode: Option<EpisodeInfo>
+    pub result: SearchResult
+}
+
+/// The film or episode a title play started, and the releases it moved past.
+@derive(Eq, Show, core.Wire)
+pub struct TitlePlayed {
+    pub video: VideoRef
+    /// The film's name and year, or the series' name and the episode.
+    pub name: str
+    /// The release that started.
+    pub release: Release
+    /// The releases tried before it, and why each did not start.
+    pub tried: Vec<Tried>
+    /// Seconds into the video where the person stopped, unless they finished it.
+    pub resume_at: Option<f64>
+    /// The languages its audio should be in, best first.
+    @core.Wire(omit_empty: true) pub hears: Vec<Language> = []
+}
+
+/// A step of a title play or a cast, in a frame of its own before the reply that ends it.
+@derive(Eq, Show, core.Wire)
+pub struct TitleStep { pub step: AttemptEvent }
+
+@derive(Eq, Show, core.Wire)
+pub struct FilesReply {
+    pub id: str
+    pub name: Option<str>
+    pub total_size: u64
+    pub files: Vec<TorrentFile>
+    pub metadata_source: MetadataSource
+    pub elapsed_ms: u32
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct GetReply {
+    pub outcome: GetOutcome
+    pub job: Job
+    /// Present for `--dry-run`, and when files are already known.
+    pub plan: Option<DownloadPlan>
+    /// For `updated`, and for a `--dry-run` that would change the selection: the selection before this request.
+    @core.Wire(omit_empty: true) pub previous_selection: Option<Selection> = .None
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct PlayReply {
+    pub job: Job
+    /// One per requested file, in the request's order.
+    pub streams: Vec<Stream>
+}
+
+/// A file served over local HTTP while it downloads. Range requests fetch the bytes they ask for first.
+@derive(Eq, Show, core.Wire)
+pub struct Stream {
+    pub index: u32
+    /// Relative to the torrent's folder, sanitized, as in `TorrentFile`.
+    pub path: str
+    pub size: u64
+    pub url: str
+}
+
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
+pub enum GetOutcome {
+    Started,
+    Queued,
+    /// The download already existed with the same selection. Any `--max-size` became its cap.
+    Existing,
+    /// The download already existed, and its file selection changed.
+    Updated,
+    /// `--dry-run`: nothing was started.
+    Planned,
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct DownloadPlan {
+    pub selected_files: u32
+    pub total_files: u32
+    pub selected_size: u64
+    pub destination: str
+    pub free_space: u64
+    /// Paths that already exist and would block the download.
+    pub conflicts: Vec<str>
+    /// The size cap that applies, which for an existing download is its own.
+    pub max_size: Option<u64> = .None
+}
+
+/// Where a torrent's file list came from.
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
+pub enum MetadataSource { Download, Cache, TorrentFile, TorrentUrl, Peers }
+
+pub fn MetadataSource.word(m: MetadataSource) -> str { core.codec.word(m) }
+
+/// What a pause, resume, remove, or verify did to one download.
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
+pub enum ChangeResult {
+    Paused,
+    AlreadyPaused,
+    AlreadyDone,
+    AlreadyStopped,
+    Resumed,
+    AlreadyRunning,
+    Removed,
+    AlreadyRemoved,
+    Checking,
+}
+
+pub fn ChangeResult.word(c: ChangeResult) -> str { core.codec.word(c) }
+
+/// The result of a pause, resume, remove, or verify for one download.
+@derive(Eq, Show, core.Wire)
+pub struct Change {
+    pub id: str
+    pub name: Option<str>
+    pub result: ChangeResult
+    @core.Wire(omit_empty: true) pub path: Option<str> = .None
+    /// What `rm` deleted from disk: a play's folder.
+    @core.Wire(omit_empty: true) pub deleted: Vec<str> = []
+    /// What `rm --delete` moved to the Trash: the files of a download in a folder the person chose.
+    @core.Wire(omit_empty: true) pub trashed: Vec<str> = []
+    /// What `rm` was to delete and left.
+    @core.Wire(omit_empty: true) pub kept: Vec<Kept> = []
+}
+
+/// What a person does to downloads, as the requests `Pause`, `Resume`, `Remove` and `Verify`, which each answer with
+/// `Changed`.
+@derive(Copy, Eq, Show)
+pub enum JobAction { Pause, Resume, Remove, Verify }
+
+/// A file or folder `rm` was to delete or move to the Trash and left, and why.
+@derive(Eq, Show, core.Wire)
+pub struct Kept { pub path: str, pub reason: str }
+
+@derive(Eq, Show, core.Wire) @core.Wire(tag: "event", rename_all: "snake_case")
+pub enum Event {
+    /// The first event of every watch: the current state of each watched download.
+    Snapshot { jobs: Vec<Job> },
+    Job { job: Job },
+    Removed { id: str },
+    /// Sent when nothing changed for a while, so watchers know the engine is alive.
+    Heartbeat { at: i64 },
+    /// A streaming search's results so far. `pending` names the sources that have not answered.
+    SearchUpdate { result: SearchResult, @core.Wire(default: true) pending: Vec<str> },
+}
+
+/// Encodes one frame: a 4-byte big-endian length, then the JSON body.
+pub fn encode_frame<T: core.Wire>(message: T) -> Vec<u8> {
+    let body = core.json.encode(message)
+    let n = body.len()
+    let out: Vec<u8> = [(n >> 24 & 0xff).to_u8(), (n >> 16 & 0xff).to_u8(), (n >> 8 & 0xff).to_u8(), (n & 0xff).to_u8()]
+    let bytes: [u8] = body
+    out.push_bytes(bytes)
+    out
+}
+
+/// Why a stream of frames cannot be read on.
+@derive(Eq, Show)
+pub enum BadFrame {
+    TooLong(u64),
+    Json(std.json.Bad),
+}
+
+pub fn BadFrame.text(b: BadFrame) -> str {
+    match b { .TooLong(n) => "a $n-byte frame is over the $MAX_FRAME-byte limit", .Json(bad) => "$bad" }
+}
+
+/// The length of the body that follows a frame's 4-byte `header`, refused over `MAX_FRAME`.
+pub fn frame_len(header: [u8]) -> u64 fails { BadFrame } {
+    let n = header[0].to_u64() << 24 | header[1].to_u64() << 16 | header[2].to_u64() << 8 | header[3].to_u64()
+    if n > MAX_FRAME { fail BadFrame.TooLong(n) }
+    n
+}
+
+/// The body of the first whole frame in `buf` from `at` on, and where the next one starts. None until it has all
+/// arrived.
+pub fn next_frame(buf: [u8], at: u64) -> Option<(u64, u64)> fails { BadFrame } {
+    if buf.len - at < 4 { return .None }
+    let n = frame_len(buf[at..at + 4])?
+    if buf.len - at - 4 < n { .None } else { .Some((at + 4, at + 4 + n)) }
+}
+
+pub fn decode_frame<T: core.Wire>(body: [u8]) -> T fails { BadFrame } {
+    match (try core.json.decode_bytes<T>(body)) { .Ok(v) => v, .Err(e) => fail BadFrame.Json(e) }
+}

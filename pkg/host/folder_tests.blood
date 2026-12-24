@@ -1,0 +1,67 @@
+namespace host
+
+fn has(names: Vec<Vec<u8>>, name: [u8]) -> bool {
+    for n in names { if n[..] == name { return true } }
+    false
+}
+
+test "what is done in a held folder never goes through a link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Calls, FolderCalls, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("folder")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        std.sys.Fs.create_dir_mode("$root/a", 0o700)?
+        let five: [u8] = "12345"
+        std.sys.Fs.write("$root/a/file", five.to_vec())?
+        std.sys.Fs.symlink("$root/a", "$root/link")?
+        let here = Folder.open(root)?
+        defer Folder.close(move here)
+        let names = here.names()?
+        assert names.len() == 2
+        assert has(names, "a") && has(names, "link")
+        assert here.entry("a")?.kind == Kind.Folder
+        assert here.entry("link")?.kind == Kind.Other
+        let refused = try { let f = here.open_in("link")?; Folder.close(move f); false } catch { std.sys.IoError { kind, path } => is_link(std.sys.IoError { kind, path }) }
+        assert refused
+        assert !here.mount_root("a")
+
+        let a = here.open_in("a")?
+        defer Folder.close(move a)
+        let file = a.entry("file")?
+        assert file.kind == Kind.File && file.len == 5
+        assert identity("$root/link/file")? == file.identity
+        here.make("b", 0o700)?
+        let b = here.open_in("b")?
+        defer Folder.close(move b)
+        a.rename_new("file", b, "moved")?
+        assert b.entry("moved")?.identity == file.identity
+        let fd = a.create_new("moved")?
+        std.sys.Fs.close(move fd)?
+        let taken = try { a.rename_new("moved", b, "moved")?; false } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Exists }
+        assert taken
+        b.remove_file("moved")?
+        here.remove_folder("b")?
+        assert !has(here.names()?, "b")
+    }
+}
+
+test "a folder's lineage is every folder above it, and skips parts not made yet" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FolderCalls, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("lineage")?
+        defer dir.close()?
+        let root = dir.path().clone()
+        std.sys.Fs.create_dir_mode("$root/a", 0o700)?
+        std.sys.Fs.symlink("$root/a", "$root/link")?
+        let a = lineage("$root/a")?
+        assert a[0] == identity("$root/a")?
+        assert a[1] == identity(root)?
+        assert a[a.len() - 1] == identity("/")?
+        assert lineage("$root/link/x/y")? == a
+        assert lineage("$root/link/x/../..")?[0] == identity(root)?
+        // A `..` past what is not made yet climbs.
+        assert lineage("$root/a/new/../../a/new")? == a
+        assert lineage("$root/a/new/..")? == a
+        assert lineage("$root/a/new/../..")? == lineage(root)?
+        assert lineage("/")?.len() == 1
+    }
+}

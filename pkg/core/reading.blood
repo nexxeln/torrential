@@ -1,0 +1,339 @@
+/// What one name says of a film or an episode: a file's, a folder's, or the torrent's.
+namespace core.title
+
+/// Tags that end the title in a release name. Words that are also common in titles, such as `web` and
+/// `extended`, are left out: a resolution or a year almost always comes before them.
+fn ends_title(tag: str) -> bool {
+    match tag {
+        "480p" | "576p" | "720p" | "1080p" | "1080i" | "2160p" | "4k" | "uhd" | "bluray" | "blu-ray" | "brrip" | "bdrip" | "bdremux" | "remux"
+            | "webrip" | "web-dl" | "webdl" | "hdtv" | "pdtv" | "dvdrip" | "dvdscr" | "hdrip" | "hdcam" | "hdts" | "telesync" | "x264" | "x265"
+            | "h264" | "h265" | "hevc" | "avc" | "xvid" | "divx" | "av1" | "10bit" | "hdr" | "hdr10" | "dv" | "aac" | "ac3" | "dts" | "truehd"
+            | "atmos" | "repack" => true,
+        _ => false,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Reading {
+    /// The title: the words before the year, the episode, or the first tag.
+    pub words: Vec<str> = []
+    pub year: Option<u16> = .None
+    pub season: Option<(u32, u32)> = .None
+    pub episode: Option<(u32, u32)> = .None
+    /// The name says it holds the whole series, or the whole of its season.
+    pub complete: bool = false
+    /// A number that is an episode if the names around it say this is a series: `02 - Pilot`, or the `05`
+    /// of `Title - 05`.
+    pub counted: Option<u32> = .None
+    /// The title up to `counted`, when the number follows it.
+    pub counted_words: Vec<str> = []
+    /// The first and last episode of a batch numbered without a season: `01-28` or `01~28`.
+    pub batch: Option<(u32, u32)> = .None
+    /// The name starts with a `[Group]`, as fansubs do.
+    pub grouped: bool = false
+    /// The title with the year as its last word, when nothing but tags follow the year.
+    pub with_year: Option<Vec<str>> = .None
+}
+
+pub fn Reading.of(name: str) -> Reading {
+    let grouped = core.text.trimmed(name).starts_with("[")
+    let kept = unbracketed(name)
+    let tokens = core.text.spaced(kept)
+    let small = core.text.lower(kept)
+    let lower = core.text.spaced(small)
+    let n = lower.len()
+    let r = Reading { grouped }
+    // Where the title ends: at the first tag or the first word about seasons and episodes.
+    let end = n
+    let tags = n
+    for i in 0..n {
+        let token: view str = lower[i]
+        let found = true
+        if season_and_episode(token) is .Some(e) {
+            if r.season.is_none() { r.season = .Some((e.0, e.0)) }
+            if r.episode.is_none() { r.episode = .Some((e.1, e.2)) }
+        } else if seasons(lower, i) is .Some(s) {
+            match r.season {
+                // The second half of `S01 - S05`.
+                .Some(held) => if lower[i - 1] == "-" && s.0 > held.1 { r.season = .Some((held.0, s.1)) },
+                .None => r.season = .Some(s),
+            }
+        } else if numbered_episode(lower, i) is .Some(e) {
+            if r.episode.is_none() { r.episode = .Some((e, e)) }
+        } else if batch(token) is .Some(b) {
+            if r.batch.is_none() { r.batch = .Some(b) }
+        } else if token == "complete" && i > 0 && completes(lower, i + 1) {
+            r.complete = true
+            end = std.num.min<u64>(end, if lower[i - 1] == "the" { i - 1 } else { i })
+        } else if is_tag(token) {
+            tags = std.num.min<u64>(tags, i)
+        } else {
+            found = false
+        }
+        if found { end = std.num.min<u64>(end, i) }
+    }
+    if r.episode.is_none() {
+        let dash: Option<u64> = .None
+        for i in 1..tags {
+            if lower[i] == "-" && counting(lower, i + 1).is_some() && (grouped || i + 2 == tags) {
+                dash = .Some(i)
+                break
+            }
+        }
+        if dash is .Some(at) {
+            r.counted = counting(lower, at + 1)
+            end = std.num.min<u64>(end, at)
+            r.counted_words = words(tokens, end)
+        } else if end > 0 && counting(lower, 0).is_some() && (end == 1 || lower[1] == "-") {
+            r.counted = counting(lower, 0)
+        }
+    }
+    let at = end
+    while at > 1 {
+        at -= 1
+        if core.name.year(lower[at]) is .Some(y) {
+            r.year = .Some(y)
+            r.words = words(tokens, at)
+            if at + 1 == end && r.episode.is_none() && r.season.is_none() && !r.complete { r.with_year = .Some(words(tokens, end)) }
+            return r
+        }
+    }
+    // A year can follow the tags, as in `Night Of The Living Dead 720p 1968`.
+    r.words = words(tokens, end)
+    for i in end..n {
+        if core.name.year(lower[i]) is .Some(y) {
+            r.year = .Some(y)
+            break
+        }
+    }
+    r
+}
+
+/// The series a `Title - 05` name gives when no name around it does.
+pub fn Reading.counted_name(r: Reading) -> Option<Reading> {
+    if r.counted_words.is_empty() { .None } else { .Some(Reading { words: r.counted_words.clone() }) }
+}
+
+/// A number of up to four digits, as a long-running series counts its episodes, but never a year.
+fn counting(lower: Vec<view str>, i: u64) -> Option<u32> {
+    if i >= lower.len() || core.name.year(lower[i]).is_some() { .None } else { digits(lower[i], 1, 4) }
+}
+
+/// The name with a space between its words. Dots, underscores, and bars separate them, `[...]` is dropped, and
+/// `(...)` is dropped but for the first year in it, as in `(Howard Hawks, 1940)`. A batch's episodes in either,
+/// as in `(01-28)`, stay.
+fn unbracketed(name: str) -> str {
+    let out = std.text.with_capacity(name.len() + 8)
+    let held = ""
+    let depth: u64 = 0
+    let b: [u8] = name
+    let at: u64 = 0
+    while at < b.len {
+        let from = at
+        while at < b.len && !(if depth > 0 { is_bracket(b[at]) } else { is_bracket(b[at]) || is_separator(b[at]) }) { at += 1 }
+        if at > from { if depth > 0 { std.text.push(mut held, name[from..at]) } else { std.text.push(mut out, name[from..at]) } }
+        if at == b.len { break }
+        let c = b[at]
+        at += 1
+        if is_separator(c) {
+            std.text.push(mut out, " ")
+        } else if c == '[' || c == '(' || c == '{' {
+            depth += 1
+        } else {
+            if depth > 0 { depth -= 1 }
+            if depth == 0 {
+                keep(mut out, held, c == ')')
+                held = ""
+            }
+        }
+    }
+    out
+}
+
+/// Adds what stays of the text `held` in brackets.
+fn keep(mut out: str, held: str, round: bool) {
+    for w in core.text.spaced(held) {
+        if batch(w).is_some() {
+            std.text.push(mut out, " ")
+            std.text.push(mut out, w)
+            std.text.push(mut out, " ")
+            return
+        }
+    }
+    if round {
+        for w in core.name.word_views(held) {
+            if core.name.year(w).is_some() {
+                std.text.push(mut out, w)
+                break
+            }
+        }
+    }
+    std.text.push(mut out, " ")
+}
+
+@inline
+fn is_bracket(b: u8) -> bool { b == '[' || b == ']' || b == '(' || b == ')' || b == '{' || b == '}' }
+
+@inline
+fn is_separator(b: u8) -> bool { b == '.' || b == '_' || b == ',' || b == ':' || b == '|' }
+
+/// The first `end` tokens without the dashes around them.
+fn words(tokens: Vec<view str>, end: u64) -> Vec<str> {
+    let from: u64 = 0
+    let until = end
+    while from < until && tokens[from] == "-" { from += 1 }
+    while until > from && tokens[until - 1] == "-" { until -= 1 }
+    let out: Vec<str> = []
+    for i in from..until { out.push(tokens[i].to_owned()) }
+    out
+}
+
+/// A number of `min` to `max` digits, with nothing else, or a fansub's second version of an episode: `05v2`.
+fn digits(token: str, min: u64, max: u64) -> Option<u32> {
+    let v = core.text.place(token, 'v')
+    let end = if v > 0 && v + 2 == token.len() { v } else { token.len() }
+    if end < min || end > max || !core.text.is_digits(token[0..end]) { return .None }
+    core.text.parse_u32(token[0..end])
+}
+
+/// `01-28` and `01~28` as the first and last episode of a batch: two numbers of two to four digits, the
+/// second larger, neither a year.
+fn batch(token: str) -> Option<(u32, u32)> {
+    // At most four digits stand before the dash.
+    let at: u64 = 0
+    while at < 5 && at < token.len() && std.text.byte(token, at) >= '0' && std.text.byte(token, at) <= '9' { at += 1 }
+    if !at_byte(token, at, '-') && !at_byte(token, at, '~') { return .None }
+    match (batch_number(token[0..at]), batch_number(token[at + 1..token.len()])) {
+        (.Some(first), .Some(last)) => if first < last { .Some((first, last)) } else { .None },
+        _ => .None,
+    }
+}
+
+fn batch_number(text: str) -> Option<u32> {
+    if text.len() < 2 || text.len() > 4 || !core.text.is_digits(text) || core.name.year(text).is_some() { return .None }
+    core.text.parse_u32(text)
+}
+
+/// The number of up to `most` digits at `at` in `text`, and where it ends.
+fn number(text: str, at: u64, most: u64) -> Option<(u32, u64)> {
+    let bytes: [u8] = text
+    let end = at
+    while end < bytes.len && bytes[end] >= '0' && bytes[end] <= '9' { end += 1 }
+    if end == at || end - at > most { return .None }
+    match core.text.parse_u32(text[at..end]) { .Some(n) => .Some((n, end)), .None => .None }
+}
+
+fn at_byte(text: str, at: u64, b: u8) -> bool { at < text.len() && std.text.byte(text, at) == b }
+
+/// `s01e02` and `1x02` as season, first, and last episode. The last differs in `s01e02e03`, `s01e02-e03`,
+/// and `s01e02-03`.
+fn season_and_episode(token: str) -> Option<(u32, u32, u32)> {
+    if at_byte(token, 0, 's') {
+        let (season, e) = match number(token, 1, 2) { .Some(x) => x, .None => return .None }
+        if !at_byte(token, e, 'e') { return .None }
+        let (episode, rest) = match number(token, e + 1, 4) { .Some(x) => x, .None => return .None }
+        if rest < token.len() && !at_byte(token, rest, 'e') && !at_byte(token, rest, '-') { return .None }
+        let last = episode
+        let at = rest
+        loop {
+            if at_byte(token, at, '-') { at += if at_byte(token, at + 1, 'e') { 2 } else { 1 } }
+            else if at_byte(token, at, 'e') { at += 1 }
+            else { break }
+            match number(token, at, 4) {
+                .Some(next) => {
+                    if next.0 <= last || next.0 - episode >= 30 { break }
+                    last = next.0
+                    at = next.1
+                }
+                .None => break,
+            }
+        }
+        return .Some((season, episode, last))
+    }
+    let (season, x) = match number(token, 0, 2) { .Some(x) => x, .None => return .None }
+    if !at_byte(token, x, 'x') { return .None }
+    let (episode, end) = match number(token, x + 1, 3) { .Some(x) => x, .None => return .None }
+    if end == token.len() && token.len() >= 4 { .Some((season, episode, episode)) } else { .None }
+}
+
+const NUMBERS: [str; 12] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
+
+/// `s02`, `s01-s05`, `s01-05`, `season 2`, `season two`, and `seasons 1-5` at `i`, as the first and last
+/// season.
+fn seasons(tokens: Vec<view str>, i: u64) -> Option<(u32, u32)> {
+    let token: view str = tokens[i]
+    if token == "season" || token == "seasons" {
+        if i + 1 >= tokens.len() { return .None }
+        let range = season_range(tokens[i + 1], 3)
+        if range.is_some() { return range }
+        for n in 0..NUMBERS.len { if NUMBERS[n] == tokens[i + 1] { return .Some(((n + 1).to_u32(), (n + 1).to_u32())) } }
+        return .None
+    }
+    if core.text.place(token, '+') < token.len() {
+        // `s01+s02+specials`: the seasons joined from the start, as far as each follows the last, so
+        // `s01+s03` is its first season alone and never claims the second.
+        let held: Option<(u32, u32)> = .None
+        for part in core.text.split(token, "+") {
+            let season: Option<u32> = match core.text.after(part, "s") { .Some(rest) => digits(rest, 1, 2), .None => .None }
+            match (season, held) {
+                (.Some(n), .None) => held = .Some((n, n)),
+                (.Some(n), .Some(h)) => {
+                    if n != h.1 + 1 { break }
+                    held = .Some((h.0, n))
+                }
+                _ => break,
+            }
+        }
+        return held
+    }
+    if at_byte(token, 0, 's') { season_range(token[1..token.len()], 2) } else { .None }
+}
+
+fn season_range(text: str, most: u64) -> Option<(u32, u32)> {
+    let dash = core.text.place(text, '-')
+    if dash == text.len() { return match digits(text, 1, most) { .Some(n) => .Some((n, n)), .None => .None } }
+    let from = dash + if at_byte(text, dash + 1, 's') { 2 } else { 1 }
+    match (digits(text[0..dash], 1, most), digits(text[from..text.len()], 1, most)) {
+        (.Some(first), .Some(last)) => if first < last { .Some((first, last)) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether `complete` before the word at `next` marks a pack, as in `Complete Series` or `Complete 1080p`,
+/// rather than a title such as A Complete Unknown.
+fn completes(tokens: Vec<view str>, next: u64) -> bool {
+    if next >= tokens.len() { return true }
+    let word: view str = tokens[next]
+    core.text.has(["series", "season", "seasons", "collection", "pack"], word)
+        || is_tag(word) || core.name.year(word).is_some() || seasons(tokens, next).is_some()
+}
+
+pub fn is_tag(token: str) -> bool {
+    let end = core.text.place(token, '-')
+    ends_title(token[0..end]) || end < token.len() && ends_title(token)
+}
+
+/// The episode of `e07`, `ep07`, or `Episode 7` at `i`.
+fn numbered_episode(tokens: Vec<view str>, i: u64) -> Option<u32> {
+    let token: view str = tokens[i]
+    if token == "episode" { return if i + 1 < tokens.len() { digits(tokens[i + 1], 1, 3) } else { .None } }
+    if !at_byte(token, 0, 'e') { return .None }
+    if at_byte(token, 1, 'p') {
+        let n = digits(token[2..token.len()], 1, 3)
+        if n.is_some() { return n }
+    }
+    digits(token[1..token.len()], 1, 3)
+}
+
+/// `name` without a video's extension.
+pub fn stem(name: str) -> view str {
+    let b: [u8] = name
+    let dot = b.len
+    while dot > 0 && b[dot - 1] != '.' { dot -= 1 }
+    if dot > 0 {
+        if core.FileType.of_extension(name[dot..name.len()]) is .Some(t) {
+            if t.kind == Option.Some(core.FileKind.Video) { return name[0..dot - 1] }
+        }
+    }
+    name[0..name.len()]
+}

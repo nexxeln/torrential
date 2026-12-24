@@ -1,0 +1,59 @@
+namespace daemon
+
+test "a bell wakes everyone who waits, once it has rung since they looked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Bell.new()
+        defer b.close()
+        assert !b.wait(b.count(), .Some(1_000_000))
+        b.ring()
+        // It rang before the wait began.
+        assert b.wait(0, .None) && b.count() == 1
+        scope {
+            let one = fork { b.wait(1, .None) }
+            let two = fork { b.wait(1, .Some(5_000_000_000)) }
+            std.tasks.sleep(std.time.millis(20)) ?? ()
+            b.ring()
+            let rang = [std.tasks.Task.join_ok(move one), std.tasks.Task.join_ok(move two)]
+            assert rang[0] && rang[1]
+        }
+        assert b.state.with { mut s => s.waiting.len() } == 0
+    }
+}
+
+test "a task that is cancelled stops waiting and is forgotten" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Bell.new()
+        defer b.close()
+        let rang = scope {
+            let token = std.tasks.scope_token()
+            let stopper = fork {
+                std.tasks.sleep(std.time.millis(20)) ?? ()
+                token.cancel()
+            }
+            let rang = b.wait(0, .None)
+            std.tasks.Task.join_ok(move stopper)
+            rang
+        }
+        assert !rang && b.state.with { mut s => s.waiting.len() } == 0
+    }
+}
+
+test "a bell wakes the poller that hangs on it until it is taken down" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Bell.new()
+        defer b.close()
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let waker = poll.waker(std.sys.WAKE_TOKEN)?
+        defer waker.release()
+        let events: Vec<std.sys.PollEvent> = []
+        let id = b.hang(waker)
+        b.ring()
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(1_000_000_000))? == 1
+        b.take_down(id)
+        b.ring()
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(5_000_000))? == 0
+        // One that still hangs goes with the bell.
+        let _ = b.hang(waker)
+    }
+}

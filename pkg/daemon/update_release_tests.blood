@@ -1,0 +1,342 @@
+namespace daemon.update.release
+
+fn version(text: str) -> daemon.update.Version fails { std.NotFound } { daemon.update.Version.parse(text).get()? }
+
+fn base(pairs: [(str, str)]) -> str needs { std.sys.Env } { match Releases.from_env(daemon.Env.of(pairs)) { .Some(r) => r.base.clone(), .None => "-" } }
+
+test "a test engine looks for releases only where the test points it" {
+    provide { std.sys.Host } {
+        let local = (daemon.hooks.RELEASES, "http://127.0.0.1:8080/")
+        assert base([]) == "https://github.com/nexxeln/torrential/releases"
+        // Only a test process reads it.
+        assert base([local.clone()]) == "https://github.com/nexxeln/torrential/releases"
+        assert base([(daemon.hooks.NETWORK, "loopback")]) == "-"
+        assert base([(daemon.hooks.ENGINE, "fake")]) == "-"
+        assert base([(daemon.hooks.NETWORK, "loopback"), local]) == "http://127.0.0.1:8080"
+    }
+}
+
+test "torrential in the container image leaves updates to the image" {
+    provide { std.sys.Host } {
+        let env = daemon.Env.of([(IMAGE, "ghcr.io/nexxeln/torrential")])
+        // The engine never looks for releases.
+        assert Releases.from_env(env).is_none()
+        let refused: Result<Releases, core.Error> = try { Releases.required(env)? }
+        assert refused is .Err(e) && e == core.Error.new(.Usage, "torrential runs from the container image ghcr.io/nexxeln/torrential")
+            .hinted("pull the newer image and recreate the container: docker pull ghcr.io/nexxeln/torrential")
+    }
+}
+
+/// Writes a program that says and does what `text` tells the shell.
+fn script(path: str, text: str) needs { std.sys.Fs, host.Calls } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    host.set_mode(path, 0o755)?
+}
+
+fn why(r: Result<(), core.Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => e.message.clone() } }
+
+test "a binary counts only when it says it is the release" {
+    provide { std.sys.Host, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("confirm")?
+        defer dir.close()?
+        let binary = "${dir.path()}/torrential"
+        let release = version("0.1.1")?
+        script(binary, "#!/bin/sh\necho torrential 0.1.1\n")?
+        assert why(try confirm(binary, release)) == "ok" && version_of(binary) == .Some(release)
+        script(binary, "#!/bin/sh\necho torrential 0.1.0\n")?
+        assert why(try confirm(binary, release)) == "the binary of torrential 0.1.1 says it is torrential 0.1.0, so the installed torrential is unchanged"
+        script(binary, "\u{7f}ELF garbage")?
+        assert why(try confirm(binary, release)).starts_with("the binary of torrential 0.1.1 does not run here (")
+        script(binary, "#!/bin/sh\nexit 1\n")?
+        assert why(try confirm(binary, release)) == "the binary of torrential 0.1.1 does not run here (exit status: 1), so the installed torrential is unchanged"
+        assert version_of(binary).is_none()
+    }
+}
+
+/// A gzipped tarball of `files`, each a path and what it holds.
+fn tarball(files: [(str, str)]) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let writer = tar.Writer.new()
+    for f in files { writer.write_entry(tar.Header.file(f.0, f.1.len()), std.bytes.of_str(f.1), mut out)? }
+    writer.finish(mut out)?
+    std.compress.gzip.compress(out)
+}
+
+fn unpacked(archive: daemon.update.Archive, packed: [u8]) -> str {
+    match (try unpack(archive, "asset", packed)) { .Ok(binary) => std.text.from_utf8_lossy(binary), .Err(e) => "error: ${e.message}" }
+}
+
+test "the binary comes out of a tarball or a zip" {
+    let packed = tarball([("LICENSE", "MIT"), ("torrential", "unix binary")])?
+    let zipped = zip.Archive.new()
+    zipped.put("LICENSE", std.bytes.of_str("MIT"), .Deflated)?
+    zipped.put("torrential.exe", std.bytes.of_str("windows binary"), .Deflated)?
+    assert unpacked(.TarGz, packed) == "unix binary"
+    assert unpacked(.Zip, zipped.to_bytes()) == "windows binary"
+    assert unpacked(.Zip, packed).starts_with("error: cannot unpack asset: ")
+    assert unpacked(.TarGz, tarball([("bin/torrential", "x"), ("torrential.old", "y")])?) == "error: asset contains no torrential binary"
+    let half = packed[0..packed.len() / 2].to_vec()
+    assert unpacked(.TarGz, half) == "error: cannot unpack asset: unexpected end of file"
+}
+
+fn checked(sums: str) -> str { why(try verify("a.tar.gz", std.bytes.of_str("asset"), std.bytes.of_str(sums))) }
+
+test "only the published checksum lets an asset through" {
+    let sum = daemon.files.sha256(std.bytes.of_str("asset"))
+    for right in ["$sum  a.tar.gz\n", "\n $sum", sum.upper()] { assert checked(right) == "ok" }
+    for wrong in ["", " ", "a.tar.gz $sum", sum[1..64].clone(), "0$sum", std.text.repeat("0", 64)] {
+        assert checked(wrong) == "a.tar.gz does not match its published checksum, so the installed torrential is unchanged"
+    }
+}
+
+/// What the test's one server says: as the release server, whose latest release is 0.1.1 with the tarball `packed` and
+/// the checksum `sum`, and as the engine of that release, which answers `status`. It makes the file `stop` when the engine
+/// is asked to stop.
+struct World { packed: Vec<u8>, sum: str, status: core.Response, stop: str }
+
+fn World.answer(w: World, request: str) -> Vec<u8> needs { std.sys.Fs } {
+    let words = core.text.split(request, " ")
+    let path = if words.len() > 1 { words[1].clone() } else { "" }
+    if path == "/latest" { return http("302 Found\r\nLocation: /tag/v0.1.1", []) }
+    if path.ends_with(".tar.gz") { return http("200 OK", w.packed) }
+    if path.ends_with(".sha256") { return http("200 OK", std.bytes.of_str("${w.sum}  x\n")) }
+    if !path.starts_with("/engine?") { return http("404 Not Found", []) }
+    if request.contains("\"op\":\"shutdown\"") { std.sys.Fs.write(w.stop, []) ?? () }
+    let reply = if request.contains("\"op\":\"hello\"") { core.Response.Hello { engine_version: "0.1.1", wire: 12, pid: 1 } }
+        else if request.contains("\"op\":\"status\"") { w.status.clone() }
+        else { core.Response.Ok }
+    http("200 OK", core.encode_frame(reply))
+}
+
+fn http(head: str, body: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.of_str("HTTP/1.1 $head\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// Answers one request after another until one for `/stop` comes, and answers the first line of each.
+fn serve(listener: std.os.Fd, world: World) -> Vec<str> needs { std.sys.Net, std.sys.Fs } {
+    let asked: Vec<str> = []
+    loop {
+        let fd = std.sys.Net.accept(listener) ?? return asked
+        let request = heard(fd)
+        let line = core.text.split(request, " HTTP/")[0].clone()
+        say(fd, world.answer(request))
+        std.sys.Net.close(move fd) ?? ()
+        if line == "GET /stop" { return asked }
+        asked.push(line)
+    }
+}
+
+/// One request, up to the end of its head and its body.
+fn heard(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if text.contains("\r\n\r\n") && (text.starts_with("GET") || text.ends_with("}")) { return text }
+        if (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) == 0 { return text }
+    }
+}
+
+fn say(fd: std.os.Fd, bytes: Vec<u8>) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes)
+    let sent: u64 = 0
+    while sent < out.len() {
+        let n = std.sys.Net.send_from(fd, out, sent) ?? 0
+        if n == 0 { return }
+        sent += n
+    }
+}
+
+/// The files in `home/bin`, in order.
+fn in_bin(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list("$home/bin")?]
+    names.sort()
+    names
+}
+
+/// A release that says it is 0.1.1. Asked to run an engine, it says the test's own at `port` is it, and ends with `code`
+/// once that one is asked to stop.
+fn release(port: u16, stop: str, code: u32) -> str {
+    let access = core.json.encode(daemon.wire.Access { port, token: "abc" })
+    core.text.join([
+        "#!/bin/sh",
+        "case \"$$1\" in",
+        "  --version) echo torrential 0.1.1 ;;",
+        "  skill) echo \"$$*\" > '$stop.skill' ;;",
+        "  *) cat \"$$TORRENTIAL_HOME/config/config.yaml\" > '$stop.config'",
+        "     echo \"$$*\" > '$stop.args'",
+        "     mkdir \"$$TORRENTIAL_HOME/state\"",
+        "     echo '$access' > \"$$TORRENTIAL_HOME/state/engine-token\"",
+        "     while ! [ -e '$stop' ]; do sleep 0.05; done",
+        "     exit $code ;;",
+        "esac",
+        "",
+    ], "\n")
+}
+
+/// How a test's release is, where it is not as it should be.
+struct Wrong { binary: Option<str> = .None, sum: Option<str> = .None, status: core.Response = core.Response.Jobs { jobs: [] }, code: u32 = 0 }
+
+/// What an update of the torrential 0.1.0 in `home` says, and what it asked the server for.
+fn updated(home: str, wrong: Wrong) -> (str, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, core.Error } {
+    daemon.files.make_folders("$home/bin", 0o755)?
+    script("$home/bin/torrential", "#!/bin/sh\necho torrential 0.1.0\n")?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
+    let done: Result<(str, Vec<str>), core.Error> = try { update_from(listener, home, wrong)? }
+    std.sys.Net.close(move listener)?
+    done?
+}
+
+fn update_from(listener: std.os.Fd, home: str, wrong: Wrong) -> (str, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let stop = "$home/stop"
+    let packed = tarball([("LICENSE", "MIT"), ("torrential", wrong.binary.clone() ?? release(port, stop, wrong.code))]) ?? []
+    let world = World { sum: wrong.sum.clone() ?? daemon.files.sha256(packed), packed, status: wrong.status.clone(), stop }
+    let env = daemon.Env.of([
+        ("HOME", home.clone()), ("TORRENTIAL_HOME", home.clone()), (daemon.hooks.NETWORK, "loopback"), (daemon.hooks.VERSION, "0.1.0"),
+        (daemon.hooks.RELEASES, "http://127.0.0.1:$port"),
+    ]).with_executable("$home/bin/torrential")
+    let paths = daemon.Paths.from_process(env)?
+    let releases = Releases.required(env)?
+    let said = ""
+    let asked: Vec<str> = []
+    scope {
+        let server = fork { serve(listener, world) }
+        let outcome: Result<Outcome, core.Error> = try { install(releases, paths, env, 1_790_000_000)? }
+        said = match outcome { .Ok(.Latest(v)) => "latest ${v.text()}", .Ok(.Updated(v)) => "updated ${v.text()}", .Err(e) => "${e.code.word()}: ${e.message}" }
+        let _: Result<Result<fetch.Reply, fetch.Error>, core.Error> = try { releases.get("${releases.base}/stop", .Stop, fetch.Limits { cap: 9 })? }
+        asked = std.tasks.Task.join_ok(move server)
+    }
+    (said, asked)
+}
+
+test "an update tries the release as an engine and puts it in place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("update")?
+        defer dir.close()?
+        let home = std.sys.Fs.resolve(dir.path())?
+        let (said, asked) = updated(home, Wrong {})?
+        assert said == "updated 0.1.1"
+        assert asked[0] == "GET /latest" && asked[1].starts_with("GET /download/v0.1.1/torrential-") && asked[2] == "${asked[1]}.sha256"
+        assert [core.text.split(line, "?")[0].clone() for line in asked[3..asked.len()]] == ["POST /engine", "POST /engine", "POST /engine"]
+        assert version_of("$home/bin/torrential") == .Some(version("0.1.1")?)
+        assert std.sys.Fs.stat("$home/bin/torrential")?.mode.to_u32() & 0o777 == 0o755
+        assert in_bin(home)? == ["torrential"]
+        assert std.sys.Fs.read_text("$home/stop.args")? == "daemon run --http-port 0\n"
+        assert std.sys.Fs.read_text("$home/stop.config")? == "updates: off\n"
+        assert std.sys.Fs.read_text("$home/stop.skill")? == "skill refresh\n"
+        assert std.sys.Fs.read_text("$home/state/update.json")?.starts_with("{\"latest\":\"0.1.1\",\"checked_at\":1790000000,")
+        assert !std.sys.Fs.exists("/tmp/torrential-trial.${std.sys.Process.pid()}")?
+    }
+}
+
+test "a release with another protocol still counts as one that runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("protocol")?
+        defer dir.close()?
+        assert updated(dir.path(), Wrong { status: core.Response.Error { error: core.Error.new(.DaemonVersion, "no") } })?.0 == "updated 0.1.1"
+    }
+}
+
+test "a release that is not right leaves the installed torrential as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
+        let unchanged = "so the installed torrential is unchanged"
+        let cases = [
+            (Wrong { sum: .Some(std.text.repeat("0", 64)) }, "does not match its published checksum, $unchanged"),
+            (Wrong { binary: .Some("#!/bin/sh\necho torrential 0.1.2\n") }, "the binary of torrential 0.1.1 says it is torrential 0.1.2, $unchanged"),
+            (Wrong { binary: .Some("#!/bin/sh\ncase $$1 in --version) echo torrential 0.1.1 ;; *) exit 3 ;; esac\n") }, "the binary of torrential 0.1.1 does not start an engine (exit status: 3), $unchanged"),
+            (Wrong { code: 4 }, "the binary of torrential 0.1.1 does not stop its engine cleanly (exit status: 4), $unchanged"),
+            (Wrong { status: core.Response.Ok }, "the binary of torrential 0.1.1 starts an engine that does not answer, $unchanged"),
+        ]
+        for i in 0..cases.len {
+            let dir = std.r#test.TempDir.with_prefix("wrong")?
+            defer dir.close()?
+            let (said, _) = updated(dir.path(), cases[i].0)?
+            assert said.starts_with("verification_failed: ") && said.ends_with(cases[i].1)
+            assert in_bin(dir.path())? == ["torrential"]
+            assert version_of("${dir.path()}/bin/torrential") == .Some(version("0.1.0")?)
+        }
+    }
+}
+
+test "a folder no one may write is refused before the download" {
+    provide { std.sys.Host, host.Calls } {
+        if host.uid() == 0 { return }
+        let dir = std.r#test.TempDir.with_prefix("closed")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        std.sys.Fs.create_dir_mode("$home/bin", 0o555)?
+        let env = daemon.Env.of([(daemon.hooks.NETWORK, "loopback")])
+        let release = version("0.1.1")?
+        let put: Result<daemon.switch.Put, core.Error> = try { put_release(Releases { base: "http://127.0.0.1:1", proxies: fetch.Proxies.none() }, env, release, "$home/bin/torrential", "x86_64-unknown-linux-musl", || true)? }
+        assert put is .Err(e) && e == core.Error.new(.StorageError, "cannot write $home/bin: Permission denied (os error 13)")
+            .hinted("reinstall torrential in a folder you can write, such as ~/.local/bin, or run torrential update as a user who can write $home/bin")
+        host.set_mode("$home/bin", 0o755)?
+    }
+}
+
+/// What `put_release` says of release 0.1.1 where the installed torrential says it is `installed`, asked by `engines` at
+/// once, when each is told `yes` times that the release is wanted; and what the server was asked for.
+fn put(home: str, installed: str, yes: u64, engines: u64) -> (Vec<str>, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, host.Calls, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    daemon.files.make_folders("$home/bin", 0o755)?
+    script("$home/bin/torrential", "#!/bin/sh\necho torrential $installed\n")?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let packed = tarball([("torrential", release(port, "$home/stop", 0))]) ?? []
+    let world = World { sum: daemon.files.sha256(packed), packed, status: core.Response.Jobs { jobs: [] }, stop: "$home/stop" }
+    let releases = Releases { base: "http://127.0.0.1:$port", proxies: fetch.Proxies.none() }
+    let answer = scope {
+        let server = fork { serve(listener, world) }
+        let said = std.tasks.for_n_bounded<str>(engines, engines, |_| put_once(releases, home, yes))
+        let _: Result<Result<fetch.Reply, fetch.Error>, core.Error> = try { releases.get("${releases.base}/stop", .Stop, fetch.Limits { cap: 9 })? }
+        (said, std.tasks.Task.join_ok(move server))
+    }
+    std.sys.Net.close(move listener)?
+    answer
+}
+
+fn put_once(releases: Releases, home: str, yes: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, host.Calls } {
+    let env = daemon.Env.of([("HOME", home.clone()), (daemon.hooks.NETWORK, "loopback")])
+    let asked: u64 = 0
+    let version = daemon.update.Version.parse("0.1.1") ?? return "no version"
+    match (try put_release(releases, env, version, "$home/bin/torrential", "x86_64-unknown-linux-musl", || { asked += 1; asked <= yes })) {
+        .Ok(.Installed) => "installed",
+        .Ok(.Current { version }) => "current ${version.text()}",
+        .Ok(.NotWanted) => "not wanted",
+        .Ok(.Refused { error }) | .Err(error) => error.message.clone(),
+    }
+}
+
+test "a release is installed once, over no newer one, and only while it is wanted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
+        let download = "GET /download/v0.1.1/torrential-x86_64-unknown-linux-musl.tar.gz"
+        let engine = "POST /engine"
+        let all: Vec<str> = [download.clone(), "$download.sha256", engine.clone(), engine.clone(), engine.clone()]
+        let cases: Vec<(str, u64, u64, Vec<str>, Vec<str>, str)> = [
+            ("0.1.0", 2, 1, ["installed"], all.clone(), "0.1.1"),
+            // The installed one is as new, or newer.
+            ("0.1.1", 2, 1, ["current 0.1.1"], [], "0.1.1"),
+            ("0.2.0", 2, 1, ["current 0.2.0"], [], "0.2.0"),
+            // The person changed their mind before the download, or while it came.
+            ("0.1.0", 0, 1, ["not wanted"], [], "0.1.0"),
+            ("0.1.0", 1, 1, ["not wanted"], all.clone(), "0.1.0"),
+            // Two engines share the executable: one waits for the other, and finds the release installed.
+            ("0.1.0", 2, 2, ["current 0.1.1", "installed"], all, "0.1.1"),
+        ]
+        for case in cases {
+            let dir = std.r#test.TempDir.with_prefix("put")?
+            defer dir.close()?
+            let (said, asked) = put(dir.path(), case.0, case.1, case.2)?
+            said.sort()
+            assert said == case.3
+            assert [core.text.split(line, "?")[0].clone() for line in asked] == case.4
+            assert version_of("${dir.path()}/bin/torrential") == .Some(version(case.5)?) && in_bin(dir.path())? == ["torrential"]
+        }
+    }
+}

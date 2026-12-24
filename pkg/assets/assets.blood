@@ -1,0 +1,24 @@
+/// The files the program carries.
+namespace assets
+
+pub shareable extern service Carried {
+    fn count() -> u32 = "torrential_file_count";
+    fn packed(at: u32) -> u32 = "torrential_file_packed";
+    fn len(at: u32, of_path: u32) -> u64 = "torrential_file_len";
+    fn copy(at: u32, of_path: u32, mut out: [u8]) = "torrential_file_copy";
+}
+
+fn part(at: u32, of_path: u32) -> Vec<u8> needs { Carried } {
+    let out: Vec<u8> = Vec.filled(Carried.len(at, of_path), 0)
+    if !out.is_empty() { Carried.copy(at, of_path, mut out) }
+    out
+}
+
+/// The path of every file in the built web app, such as `/index.html`, in order. `read` takes a file's place in this list.
+pub fn paths() -> Vec<str> needs { Carried } { [std.text.from_utf8_lossy(part(at, 1)) for at in 0u32..Carried.count()] }
+
+/// Whether the program holds the file at `at` packed with gzip.
+pub fn packed(at: u32) -> bool needs { Carried } { Carried.packed(at) != 0 }
+
+/// A copy of the file at `at`, as the program holds it. The program's own copy costs no memory until it is read.
+pub fn read(at: u32) -> Vec<u8> needs { Carried } { part(at, 0) }

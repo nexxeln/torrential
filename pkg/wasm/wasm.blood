@@ -1,0 +1,8 @@
+namespace wasm
+
+@export("web_start") pub fn web_start() -> u64 { provide { web.js.Js.Live, web.js.Bridge } { web.start() } }
+
+@export("web_call") pub fn web_call(app: u64, id: u32, given: u32) -> u32 {
+    provide { web.js.Js.Live, web.js.Bridge } { web.call(app, id, given) }
+    0
+}

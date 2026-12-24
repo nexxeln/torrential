@@ -1,0 +1,49 @@
+/// The made-up torrents of the test engine, which a test setting starts in place of the real one.
+namespace daemon.fake
+
+/// A `.torrent` file as the test engine writes it: JSON with its hash, name and files.
+@derive(Eq, Show, core.Wire)
+pub struct TorrentFile { pub info_hash: core.InfoHash, pub name: str, pub files: Vec<File> }
+
+/// A file of a made-up torrent, which is `["path", size]` in JSON.
+@derive(Eq, Show)
+pub struct File { pub path: str, pub size: u64 }
+
+impl core.Wire for File {
+    fn blank() -> File { File { path: "", size: 0 } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        if !skip(src, mut r, '[') { return }
+        x.path = r.text(src)
+        if r.failed() || !skip(src, mut r, ',') { return }
+        x.size.read_json(src, mut r)
+        if !r.failed() { let _ = skip(src, mut r, ']') }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
+        core.json.put(mut out, "[")
+        x.path.write_json(mut out)
+        core.json.put(mut out, ",${x.size}]")
+    }
+}
+
+fn skip(src: [u8], mut r: core.json.Reader, mark: u8) -> bool {
+    r.at = std.json.skip_ws(src, r.at)
+    if r.at >= src.len || src[r.at] != mark {
+        r.refuse(src, r.at, "a path and a size", .Other)
+        return false
+    }
+    r.at = std.json.skip_ws(src, r.at + 1)
+    true
+}
+
+pub fn TorrentFile.bytes(t: TorrentFile) -> Vec<u8> { let text = core.json.encode(t); let bytes: [u8] = text; bytes.to_vec() }
+
+pub fn TorrentFile.metainfo(t: TorrentFile) -> daemon.Metainfo fails { core.Error } {
+    let files = [daemon.MetaFile { path: f.path.clone(), size: f.size } for f in t.files]
+    let single = t.files.len() == 1 && t.files[0].path == t.name
+    daemon.Metainfo.new(t.info_hash, t.name.clone(), move files, single, t.bytes())?
+}
+
+pub fn parse(bytes: [u8]) -> daemon.Metainfo fails { core.Error } {
+    let read: Result<TorrentFile, std.json.Bad> = try { core.json.decode<TorrentFile>(std.text.from_utf8_lossy(bytes))? }
+    match read { .Ok(t) => t.metainfo()?, .Err(_) => fail core.Error.new(.InvalidTorrent, "not a torrent file: it is not JSON") }
+}

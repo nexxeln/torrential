@@ -1,0 +1,130 @@
+/// Reaching the engine, starting it, and what is said when that fails.
+namespace cli.client
+
+test "a mismatch says what runs and how to run this torrential" {
+    let old: Option<str> = .Some("/opt/old/torrential")
+    assert why_other(.Some("0.7.0"), .None, "0.7.0") is .None
+    assert why_other(.None, .None, "0.7.0") is .None
+    assert why_other(.Some("0.6.1"), old, "0.7.0")
+        == .Some("the engine runs torrential 0.6.1 from /opt/old/torrential, which the login service starts, not this torrential 0.7.0; run torrential engine install to have it start this one")
+    let service = "the login service starts /opt/old/torrential, not this torrential 0.7.0; run torrential engine install to have it start this one"
+    assert why_other(.Some("0.7.0"), old, "0.7.0") == .Some(service.clone())
+    assert why_other(.None, old, "0.7.0") == .Some(service)
+    assert why_other(.Some("0.7.1"), .None, "0.7.0")
+        == .Some("the engine runs the newer torrential 0.7.1, not this torrential 0.7.0; run torrential update to bring this one up to date")
+    assert why_other(.Some("0.6.1"), .None, "0.7.0")
+        == .Some("the engine still runs torrential 0.6.1, not this torrential 0.7.0; it switches once no film plays, or run torrential engine stop")
+}
+
+test "the wait for the engine ends when it answers, fails or runs out" {
+    provide { std.sys.Clock.Live } {
+        let asked: u32 = 0
+        let answered = poll<str>(10 * SECOND, { =>
+            asked += 1
+            if asked == 3 { .Some("conn") } else { .None }
+        })
+        assert answered == .Some("conn") && asked == 3
+        let failed: Result<Option<u32>, core.Error> = try { poll<u32>(10 * SECOND, { => fail core.Error.internal("startup failed") })? }
+        assert failed == .Err(core.Error.internal("startup failed"))
+        let started = std.sys.Clock.now()
+        let idle: u32 = 0
+        let ran_out = poll<u32>(300 * MS, { =>
+            idle += 1
+            .None
+        })
+        assert ran_out is .None
+        assert std.sys.Clock.now() - started >= 300 * MS
+        assert idle < 60
+    }
+}
+
+test "Codex's network flag counts without probing" {
+    let probed = false
+    let signal = sandbox_signal(daemon.Env.of([("CODEX_SANDBOX_NETWORK_DISABLED", "1")]), { =>
+        probed = true
+        .None
+    })
+    assert signal == .Some("CODEX_SANDBOX_NETWORK_DISABLED=1") && !probed
+}
+
+test "only a denied send counts as a sandbox" {
+    let none = daemon.Env.of([])
+    let denied = sandbox_signal(none, { => .Some(std.sys.io(.Denied, "")) }) ?? ""
+    assert denied.starts_with("sending a UDP datagram failed")
+    assert sandbox_signal(none, { => .Some(std.sys.io_of(101, "")) }) is .None
+    assert sandbox_signal(none, { => .None }) is .None
+}
+
+test "the engine starts from the binary this process started from" {
+    provide { host.Calls, std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer dir.close()?
+        let installed = "${dir.path()}/torrential"
+        let script = "#!/bin/sh\necho \"asked to $$*\"\nexit 1\n"
+        write_script(installed, script)?
+        let env = daemon.Env.of([("TORRENTIAL_HOME", "${dir.path()}/th")]).with_executable(installed)
+        let started: Result<Conn, core.Error> = try { start_engine(daemon.Paths.resolve(env, 501, .None)?, env)? }
+        match started {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message == "the engine launcher failed: asked to daemon launch",
+        }
+    }
+}
+
+test "hints name the agent whose sandbox it is" {
+    let blocked = Blocked.Network { signal: "x" }
+    assert (sandbox_error(blocked, daemon.Env.of([("CLAUDECODE", "1")])).hint ?? "").contains("\"torrential *\" to sandbox.excludedCommands")
+    let codex = sandbox_error(blocked, daemon.Env.of([("CODEX_THREAD_ID", "t")])).hint ?? ""
+    assert codex.contains("prefix_rule [\"torrential\"]") && codex.contains("cannot work there")
+    let loopback = sandbox_error(.Loopback { port: 47919 }, daemon.Env.of([]))
+    assert loopback.message == "this sandbox blocks the connection to the engine at 127.0.0.1:47919"
+    assert loopback.code == .SandboxNetworkBlocked
+}
+
+test "each audience hears once a day, and off silences both" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("notices")?
+        defer dir.close()?
+        let env = daemon.Env.of([("HOME", dir.path()), ("TORRENTIAL_HOME", dir.path())])
+        let paths = daemon.Paths.resolve(env, 501, .None)?
+        let t: i64 = 1_790_000_000
+        let (day, hour) = (daemon.update.DAY, daemon.update.HOUR)
+        daemon.update.Checked { latest: .Some("9.0.0"), checked_at: .Some(t) }.write(paths)
+        assert update_notice(paths, env, .Person, t).is_some()
+        assert update_notice(paths, env, .Person, t + hour).is_none()
+        assert update_notice(paths, env, .Agent, t + hour).is_some()
+        assert update_notice(paths, env, .Person, t + day).is_some()
+        std.sys.Fs.make_dir_all(paths.config)?
+        write_script("${paths.config}/config.yaml", "updates: off\n")?
+        assert update_notice(paths, env, .Person, t + 3 * day).is_none()
+    }
+}
+
+test "JSON has no notices, and agents get theirs without a terminal" {
+    let agent = daemon.Env.of([("CLAUDECODE", "1")])
+    let none = daemon.Env.of([])
+    assert audience(.Json, agent, true) is .None
+    assert audience(.Plain, agent, false) == .Some(.Agent)
+    assert audience(.Human, none, true) == .Some(.Person)
+    assert audience(.Plain, none, false) is .None
+}
+
+/// Writes `text` to a file that can run.
+fn write_script(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o755)?
+    let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    written?
+}
+
+test "a title play steps then replies in frames a reader tells apart" {
+    let step = "{\"step\":{\"type\":\"check\",\"check\":\"file_list\"}}"
+    match core.json.decode<Frame<core.TitleStep>>(step)? {
+        .Update(s) => assert core.json.encode(s) == step,
+        .Reply(_) => assert false,
+    }
+    match core.json.decode<Frame<core.TitleStep>>("{\"type\":\"ok\"}")? {
+        .Update(_) => assert false,
+        .Reply(reply) => assert reply == core.Response.Ok,
+    }
+}

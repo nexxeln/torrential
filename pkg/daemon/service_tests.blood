@@ -1,0 +1,185 @@
+namespace daemon.service
+
+/// Paths and an environment in `home`, whose login service programs are the stand-ins in `home/bin`.
+fn env_of(home: str, more: [(str, str)]) -> daemon.Env {
+    let pairs: Vec<(str, str)> = [("HOME", home.clone()), ("XDG_RUNTIME_DIR", "/run/user/1"), (daemon.hooks.ENGINE, "fake"), (daemon.hooks.SERVICE_BIN, "$home/bin")]
+    for i in 0..more.len { pairs.push((more[i].0.clone(), more[i].1.clone())) }
+    daemon.Env.of(pairs).with_executable("$home/torrential")
+}
+
+/// Puts a program in `home/bin` that writes down what it was asked and then does what `then` says.
+fn stand_in(home: str, name: str, then: str) needs { std.sys.Fs, host.Calls } fails { std.sys.IoError } {
+    daemon.files.make_folders("$home/bin", 0o755)?
+    let text: [u8] = "#!/bin/sh\necho \"$name $$*\" >> '$home/asked'\n$then\n"
+    std.sys.Fs.write("$home/bin/$name", text.to_vec())?
+    host.set_mode("$home/bin/$name", 0o755)?
+}
+
+/// What the stand-ins were asked since the last look.
+fn asked(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = daemon.files.text("$home/asked") ?? ""
+    let _: Option<()> = try std.sys.Fs.remove("$home/asked")
+    [line.clone() for line in core.text.split(text, "\n") if line != ""]
+}
+
+test "the line about an added service comes once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("service")?
+        defer dir.close()?
+        let paths = daemon.Paths.resolve(daemon.Env.of([("HOME", dir.path()), ("TORRENTIAL_HOME", dir.path())]), 501, .None)?
+        daemon.files.make_folders(paths.state, 0o700)?
+        assert notice(paths, .Person).is_none()
+        std.sys.Fs.write(paths.login_service_added(), [])?
+        assert notice(paths, .Person) == Option.Some("The engine now starts when you log in. To turn that off, run torrential engine uninstall.")
+        assert notice(paths, .Person).is_none()
+        std.sys.Fs.write(paths.login_service_added(), [])?
+        assert notice(paths, .Agent) == Option.Some("# the engine now starts at login; torrential engine uninstall turns that off")
+    }
+}
+
+/// The first line of `text` that has `tag`, without the spaces around it.
+fn line(text: str, tag: str) -> str {
+    for line in core.text.split(text, "\n") { if line.contains(tag) { return core.text.trim(line) } }
+    ""
+}
+
+test "the logon task runs the engine for this person with no window and logs what it prints" {
+    let exe = r"C:\Users\Ada & Bo\AppData\Local\Programs\torrential\torrential.exe"
+    let log = r"C:\Users\Ada & Bo\AppData\Local\torrential\state\engine.log"
+    let task = unit(.TaskScheduler, exe, log, .None, r"STUDIO\ada")
+    assert line(task, "<UserId>") == r"<UserId>STUDIO\ada</UserId>"
+    assert line(task, "<Command>") == "<Command>conhost.exe</Command>"
+    assert line(task, "<Arguments>") == r#"<Arguments>--headless cmd.exe /d /s /c ""C:\Users\Ada &amp; Bo\AppData\Local\Programs\torrential\torrential.exe" daemon run --service &gt;&gt; "C:\Users\Ada &amp; Bo\AppData\Local\torrential\state\engine.log" 2&gt;&amp;1"</Arguments>"#
+    // cmd runs no verbatim path.
+    assert unit(.TaskScheduler, r"\\?\C:\Users\Ada & Bo\AppData\Local\Programs\torrential\torrential.exe", log, .None, r"STUDIO\ada") == task
+    assert unit(.TaskScheduler, exe, log, .Some(r"D:\th"), r"STUDIO\ada").contains(r#"/c "set "TORRENTIAL_HOME=D:\th"&amp;&amp; "C:\"#)
+    assert encoded(.TaskScheduler, "<a/>")[0..4].to_vec() == [0xff, 0xfe, '<', 0]
+}
+
+test "every unit reads back the binary and the home it starts" {
+    let exe = r"C:\Ada & Bo\<bin>\torrential"
+    for manager in [Manager.Launchd, Manager.Systemd, Manager.TaskScheduler] {
+        let homes: Vec<Option<str>> = [.None, .Some(r"D:\th & co")]
+        for home in homes {
+            let written = unit(manager, exe, "/state/engine.log", home, "ada")
+            assert starts(manager, written) == Option.Some(Starts { exe: exe.clone(), home: home.clone() })
+            assert decoded(manager, encoded(manager, written)) == Option.Some(written)
+        }
+    }
+    assert starts(.Systemd, "[Service]\nExecStart=/usr/bin/other\n").is_none()
+}
+
+test "installing writes the unit once and starts it each time, and uninstalling takes it away" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        if !std.os.linux() { return }
+        let dir = std.r#test.TempDir.with_prefix("install")?
+        defer dir.close()?
+        let home = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.write("$home/torrential", [])?
+        stand_in(home, "systemctl", "")?
+        let env = env_of(home, [])
+        let paths = daemon.Paths.resolve(env, 501, .None)?
+        let unit_file = "$home/.config/systemd/user/torrential.service"
+        let link = "$home/.config/systemd/user/default.target.wants/torrential.service"
+
+        let report = install(env, paths)?
+        assert report == Report { result: .Installed, manager: .Systemd, unit: unit_file.clone() }
+        assert std.sys.Fs.read_text(unit_file)? == "[Unit]\nDescription=torrential engine\n\n[Service]\nExecStart=\"$home/torrential\" daemon run --service\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
+        assert std.sys.Fs.read_link(link)? == unit_file
+        let start = ["systemctl --user daemon-reload", "systemctl --user enable --now torrential.service"]
+        assert asked(home) == start
+        assert install(env, paths)?.result == Change.AlreadyInstalled
+        assert asked(home) == start
+
+        assert starts_another(env, paths).is_none()
+        std.sys.Fs.write("$home/elsewhere", [])?
+        assert starts_another(env_of(home, []).with_executable("$home/elsewhere"), paths) == Option.Some("$home/torrential")
+
+        assert uninstall(env, paths)?.result == Change.Uninstalled
+        assert asked(home) == ["systemctl --user disable --now torrential.service", "systemctl --user daemon-reload"]
+        assert !exists(unit_file) && exists(paths.login_service_declined())
+        assert uninstall(env, paths)?.result == Change.NotInstalled
+        assert asked(home) == []
+    }
+}
+
+test "a manager that fails says what it said, and finds this person's systemd" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("fails")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        stand_in(home, "systemctl", "echo; echo \"no bus at $$XDG_RUNTIME_DIR\" >&2; exit 1")?
+        let env = daemon.Env.of([("HOME", home.clone()), (daemon.hooks.ENGINE, "fake"), (daemon.hooks.SERVICE_BIN, "$home/bin")])
+        let failed: Result<str, core.Error> = try { output(env, "systemctl", ["--user", "daemon-reload"])? }
+        // Only Linux has systemd, so only there is the folder filled in.
+        let bus = if std.os.linux() { " /run/user/${host.uid()}" } else { "" }
+        assert failed is .Err(e) && e.message == "systemctl --user daemon-reload failed: no bus at$bus"
+        let missing: Result<str, core.Error> = try { output(env, "launchctl", [])? }
+        assert missing is .Err(e) && e.message == "cannot run launchctl: No such file or directory (os error 2)"
+    }
+}
+
+test "lingering is asked of logind, and else of sudo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("linger")?
+        defer dir.close()?
+        let home = dir.path().clone()
+        let env = env_of(home, [])
+        stand_in(home, "loginctl", "echo yes")?
+        assert lingering(env, 501)
+        linger(env, 501, true, false)?
+        assert asked(home) == ["loginctl show-user 501 --property=Linger --value", "loginctl enable-linger 501"]
+        stand_in(home, "loginctl", "exit 1")?
+        stand_in(home, "sudo", "exit 0")?
+        assert !lingering(env, 501)
+        linger(env, 501, false, false)?
+        assert asked(home) == ["loginctl show-user 501 --property=Linger --value", "loginctl disable-linger 501", "sudo -n loginctl disable-linger 501"]
+        linger(env, 501, true, true)?
+        assert asked(home) == ["loginctl enable-linger 501", "sudo loginctl enable-linger 501"]
+        stand_in(home, "sudo", "exit 1")?
+        let refused: Result<(), core.Error> = try { linger(env, 501, true, false)? }
+        assert refused is .Err(e) && e.hint == Option.Some("run sudo loginctl enable-linger 501, then torrential server install again")
+    }
+}
+
+test "the engine adds the service at its first start, and never over someone else's unit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        if !std.os.linux() { return }
+        let dir = std.r#test.TempDir.with_prefix("start")?
+        defer dir.close()?
+        let home = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.write("$home/torrential", [])?
+        let env = env_of(home, [])
+        let paths = daemon.Paths.resolve(env, 501, .None)?
+        daemon.files.make_folders(paths.state, 0o700)?
+        let unit_file = "$home/.config/systemd/user/torrential.service"
+        assert add_at_start(env_of(home, [("TORRENTIAL_HOME", home.clone())]), paths)?.is_none()
+        assert add_at_start(daemon.Env.of([("HOME", home.clone()), (daemon.hooks.ENGINE, "fake")]), paths)?.is_none()
+
+        assert add_at_start(env, paths)? == Option.Some(unit_file.clone())
+        assert exists(paths.login_service_added())
+        assert add_at_start(env, paths)?.is_none()
+        // The start of the unit is what a failed write left.
+        std.sys.Fs.write(unit_file, ['[', 'U'])?
+        assert add_at_start(env, paths)? == Option.Some(unit_file.clone())
+        std.sys.Fs.write(unit_file, ['[', 'X'])?
+        assert add_at_start(env, paths)?.is_none()
+        assert std.sys.Fs.read_text(unit_file)? == "[X"
+        std.sys.Fs.remove(unit_file)?
+        std.sys.Fs.write(paths.login_service_declined(), [])?
+        assert add_at_start(env, paths)?.is_none()
+    }
+}
+
+test "a stop waits a minute for the next engine" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("switch")?
+        defer dir.close()?
+        let paths = daemon.Paths.resolve(daemon.Env.of([("HOME", dir.path()), ("TORRENTIAL_HOME", dir.path())]), 501, .None)?
+        daemon.files.make_folders(paths.state, 0o700)?
+        assert !switching(paths, 1000)
+        leave_switching(paths, 1000)
+        assert std.sys.Fs.read_text(paths.switching())? == "{\"pid\":${std.sys.Process.pid()},\"at\":1000}"
+        assert switching(paths, 1000) && switching(paths, 1059) && !switching(paths, 1060)
+    }
+}

@@ -1,0 +1,110 @@
+/// What the engine does to torrents, and what it tells the rest of torrential.
+namespace daemon
+
+@derive(Eq, Show)
+pub enum AddSource { Magnet(str), Torrent(Vec<u8>) }
+
+@derive(Eq, Show)
+pub struct AddTorrent {
+    pub id: core.TorrentId
+    pub source: AddSource
+    pub save_path: str
+    /// Which files to download, or None for all of them.
+    pub wanted: Option<Vec<bool>>
+    pub resume_data: Option<Vec<u8>>
+    pub paused: bool
+    /// Where the files are when 0.8.1 put some of them outside `save_path`.
+    pub places: Option<daemon.old_places.Places> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Activity { Metadata, Checking, Downloading }
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub verified: u64 = 0
+    pub piece_map: Option<core.PieceMap> = .None
+    pub missing: Option<Missing> = .None
+    pub down_rate: u64 = 0
+    pub up_rate: u64 = 0
+    pub peers: u32 = 0
+    pub seeds: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Missing { pub pieces: u32, pub unavailable: u32 }
+
+@derive(Eq, Show)
+pub enum EngineEvent {
+    Metadata { id: core.TorrentId, metainfo: Metainfo },
+    Activity { id: core.TorrentId, activity: Activity },
+    Stats { id: core.TorrentId, stats: Stats },
+    Finished { id: core.TorrentId },
+    Paused { id: core.TorrentId },
+    ResumeData { id: core.TorrentId, data: Vec<u8>, verified: Option<u64>, piece_map: Option<core.PieceMap>, files: Option<Vec<u64>> },
+    Checked { id: core.TorrentId, damaged_pieces: u32, verified: u64, piece_map: Option<core.PieceMap>, files: Vec<u64> },
+    Failed { id: core.TorrentId, error: core.Error },
+    Removed { id: core.TorrentId },
+    /// Torrents reach peers only through this network interface, which went down or came back.
+    Interface { name: str, up: bool },
+}
+
+/// What the engine is asked to do to downloads. A failure of the first group stops the download with the error.
+@derive(Eq, Show)
+pub enum Order {
+    Add(AddTorrent),
+    Select { id: core.TorrentId, wanted: Vec<bool> },
+    Pause(core.TorrentId),
+    Resume(core.TorrentId),
+    Recheck(core.TorrentId),
+    SaveResume(core.TorrentId),
+    SaveIfProgressed(core.TorrentId),
+    Remove(core.TorrentId),
+    /// Downloads pieces in file order, for a download someone watches as it arrives.
+    Stream(core.TorrentId),
+    /// Caps how fast a download goes, in bytes a second. None lifts the cap. One the engine cannot set leaves the
+    /// download running as it was, not failed.
+    Limit { id: core.TorrentId, rate: Option<u32> },
+    /// Adds web seeds that serve every file of a download the engine has. One it no longer has gets none.
+    AddWebSeeds { id: core.TorrentId, seeds: Vec<str> },
+    FileProgress(core.TorrentId),
+    /// Fetches the pieces under this byte range of a file first. Answers how many bytes from `offset` on are verified
+    /// and on disk: `length` once all of them are. `reader` is the answer that reads there, or 0.
+    WantRange { id: core.TorrentId, file: u32, offset: u64, length: u64, reader: u64 = 0 },
+    /// `reader` has ended, and what only it wanted comes no longer first. The download may be gone.
+    ReaderGone { id: core.TorrentId, reader: u64 },
+    /// How much of each of `runs` equal runs of this byte range of a file is verified and on disk, in order. Unlike
+    /// `WantRange`, this asks peers for nothing.
+    Written { id: core.TorrentId, file: u32, offset: u64, length: u64, runs: u32 },
+}
+
+/// The download a failure of the order stops.
+pub fn Order.stops(o: Order) -> Option<core.TorrentId> {
+    match o {
+        .Add(t) => .Some(t.id),
+        .Select { id, .. } => .Some(id),
+        .Pause(id) | .Resume(id) | .Recheck(id) | .SaveResume(id) | .SaveIfProgressed(id) | .Remove(id) | .Stream(id) => .Some(id),
+        _ => .None,
+    }
+}
+
+/// What the engine answers to an order.
+@derive(Eq, Show)
+pub enum Said { Done, Progress(Vec<u64>), Have(u64), Runs(Vec<core.Slice>) }
+
+/// An order on its way to the engine, with where its answer goes when someone waits for it.
+pub linear struct EngineLetter { pub order: Order, pub reply: Option<Reply<Said>> }
+
+pub fn EngineLetter.drop(move l: EngineLetter) {
+    let EngineLetter { reply, .. } = move l
+    match move reply { .Some(r) => r.drop(), .None => {} }
+}
+
+/// Answers `l` with what the engine made of it. When no one waits for that, an order that failed stops its download.
+pub fn EngineLetter.done(move l: EngineLetter, said: Result<Said, core.Error>, hub: Hub) {
+    let EngineLetter { order, reply } = move l
+    match move reply {
+        .Some(r) => { let _ = r.send(said.clone()) },
+        .None => if said is .Err(e) && order.stops() is .Some(id) { hub.happened(.Failed { id, error: e.clone() }) },
+    }
+}

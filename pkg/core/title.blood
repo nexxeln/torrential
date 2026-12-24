@@ -1,0 +1,329 @@
+/// Reads which film or episode a video is from the names in its torrent, and tells a wanted title's
+/// releases from others.
+namespace core
+
+/// A film, or with `episode` one episode of a series.
+@derive(Eq, Show)
+pub struct Title {
+    /// The film's or the series' name as its words, without the dots and tags of a release name.
+    pub name: str
+    /// The year in the name. For a series, the year it began.
+    pub year: Option<u16>
+    pub episode: Option<Episode>
+}
+
+/// A film's name and year, or a series' name and the episode, as `Harbor Lights S01E02`.
+pub fn title_name(card: TitleCard, episode: Option<Episode>) -> str {
+    if episode is .Some(e) { return "${card.name} ${e.text()}" }
+    match card.year { .Some(y) => "${card.name} ($y)", .None => card.name.clone() }
+}
+
+/// What a file in a torrent is, most likely reading first. `path` is the file's path inside the torrent,
+/// and `torrent` the torrent's name. The file's own name wins when it says enough, as in a season where
+/// each file names its episode. A year that may be part of the title, as in `Blade.Runner.2049.1080p`,
+/// gives a second reading.
+pub fn read_titles(path: str, torrent: str) -> Vec<Title> {
+    let folders = core.text.split(path, "/")
+    let readings: Vec<core.title.Reading> = [core.title.Reading.of(core.title.stem(folders[folders.len() - 1]))]
+    let i = folders.len() - 1
+    while i > 0 {
+        i -= 1
+        readings.push(core.title.Reading.of(folders[i]))
+    }
+    readings.push(core.title.Reading.of(core.title.stem(torrent)))
+
+    let season: Option<u32> = .None
+    for r in readings {
+        if r.season is .Some(s) {
+            season = .Some(s.0)
+            break
+        }
+    }
+    // A bare number names an episode only next to a season, or in a fansub's `[Group] Title - 05`.
+    let own: Option<u32> = match readings[0].episode { .Some(e) => .Some(e.0), .None => .None }
+    let counted: Option<u32> = if season.is_some() || readings[0].grouped { readings[0].counted } else { .None }
+    let number = if own.is_some() { own } else { counted }
+    if number is .Some(episode) {
+        let titles: Vec<Title> = []
+        let from: u64 = if own.is_some() { 0 } else { 1 }
+        for i in from..readings.len() {
+            if !readings[i].words.is_empty() {
+                titles.push(Title { name: core.text.join(readings[i].words, " "), year: readings[i].year, episode: .Some(Episode { season: season ?? 1, episode }) })
+                return titles
+            }
+        }
+        if readings[0].counted_name() is .Some(r) {
+            titles.push(Title { name: core.text.join(r.words, " "), year: .None, episode: .Some(Episode { season: season ?? 1, episode }) })
+        }
+        return titles
+    }
+    let titles: Vec<Title> = []
+    // The first name that carries a year or an episode says more than a bare `movie.mkv`.
+    for r in readings {
+        if !r.words.is_empty() && (r.year.is_some() || r.episode.is_some()) {
+            add_title(mut titles, Title { name: core.text.join(r.words, " "), year: r.year, episode: held_episode(r) })
+            if r.with_year is .Some(with_year) { add_title(mut titles, Title { name: core.text.join(with_year, " "), year: .None, episode: .None }) }
+            break
+        }
+    }
+    for r in readings { add_title(mut titles, Title { name: core.text.join(r.words, " "), year: r.year, episode: held_episode(r) }) }
+    titles
+}
+
+fn held_episode(r: core.title.Reading) -> Option<Episode> {
+    match r.episode {
+        .Some(e) => .Some(Episode { season: match r.season { .Some(s) => s.0, .None => 1 }, episode: e.0 }),
+        .None => .None,
+    }
+}
+
+fn add_title(mut titles: Vec<Title>, move title: Title) {
+    if title.name.is_empty() { return }
+    for t in titles { if t == title { return } }
+    titles.push(move title)
+}
+
+/// How many years a release's or a listing's year may be off the title's: 1 for a film, since a release
+/// can name the year after the premiere, and none for a series, whose year is the year it began.
+pub fn year_slack(episode: bool) -> u16 { if episode { 0 } else { 1 } }
+
+/// A title as it compares: lowercase, without accents or punctuation, `&` as `and`.
+pub fn normalized(title: str) -> str {
+    let lower = core.text.lower_each(title)
+    let out = std.text.with_capacity(lower.len() + 8)
+    let space = false
+    let at: u64 = 0
+    while at < lower.len() {
+        let end = plain_end(lower, at)
+        if end == at {
+            let c = std.text.scalar_at(lower, at)
+            end = at + std.text.scalar_len(std.text.byte(lower, at))
+            if c == '\'' || c == 0x2019 || c == '`' {
+                at = end
+                continue
+            }
+            if c == '&' {
+                std.text.push(mut out, if out.is_empty() { "and" } else { " and" })
+                space = true
+                at = end
+                continue
+            }
+            if !core.text.is_alphanumeric(c) {
+                space = true
+                at = end
+                continue
+            }
+        }
+        if space && !out.is_empty() { std.text.push(mut out, " ") }
+        space = false
+        let part: view str = lower[at..end]
+        std.text.push(mut out, if std.text.byte(part, 0) < 0x80 { part } else { unaccented(part) })
+        at = end
+    }
+    out
+}
+
+/// Where the run of ASCII letters and digits from `at` on ends.
+fn plain_end(lower: str, at: u64) -> u64 {
+    let b: [u8] = lower
+    let i = at
+    while i < b.len && (b[i] >= 'a' && b[i] <= 'z' || b[i] >= '0' && b[i] <= '9') { i += 1 }
+    i
+}
+
+fn unaccented(letter: str) -> view str {
+    match letter {
+        "à" | "á" | "â" | "ã" | "ä" | "å" | "ā" => "a",
+        "ç" | "ć" | "č" => "c",
+        "è" | "é" | "ê" | "ë" | "ē" | "ę" => "e",
+        "ì" | "í" | "î" | "ï" | "ī" => "i",
+        "ñ" | "ń" => "n",
+        "ò" | "ó" | "ô" | "õ" | "ö" | "ø" | "ō" => "o",
+        "ù" | "ú" | "û" | "ü" | "ū" => "u",
+        "ý" | "ÿ" => "y",
+        "š" | "ś" => "s",
+        "ž" | "ź" | "ż" => "z",
+        "ł" => "l",
+        "ß" => "ss",
+        "æ" => "ae",
+        "œ" => "oe",
+        _ => letter[0..letter.len()],
+    }
+}
+
+/// What a release holds of a title. Ordered from smallest to largest, which is also the order to play
+/// from. The text form is `film`, `s3e5`, `s3`, `s1-5`, or `complete`.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Span {
+    Film,
+    Episode(Episode),
+    Season(u32),
+    Seasons { first: u32, last: u32 },
+    /// Every season.
+    Complete,
+}
+
+/// Whether this holds the film, for None, or the episode.
+pub fn Span.covers(s: Span, episode: Option<Episode>) -> bool {
+    match episode {
+        .None => s is .Film,
+        .Some(e) => match s {
+            .Film => false,
+            .Episode(held) => held == e,
+            .Season(season) => season == e.season,
+            .Seasons { first, last } => first <= e.season && e.season <= last,
+            .Complete => true,
+        },
+    }
+}
+
+pub fn Span.text(s: Span) -> str {
+    match s {
+        .Film => "film",
+        .Episode(e) => "s${e.season}e${e.episode}",
+        .Season(season) => "s$season",
+        .Seasons { first, last } => "s$first-$last",
+        .Complete => "complete",
+    }
+}
+
+pub fn Span.of_text(text: str) -> Option<Span> {
+    if text == "film" { return .Some(.Film) }
+    if text == "complete" { return .Some(.Complete) }
+    let season = match core.text.after(text, "s") { .Some(rest) => rest, .None => return .None }
+    match (core.text.split_once(season, "e"), core.text.split_once(season, "-")) {
+        (.Some(p), .None) => match (plain_number(p.0), plain_number(p.1)) {
+            (.Some(season), .Some(episode)) => .Some(.Episode(Episode { season, episode })),
+            _ => .None,
+        },
+        (.None, .Some(p)) => match (plain_number(p.0), plain_number(p.1)) {
+            (.Some(first), .Some(last)) => .Some(.Seasons { first, last }),
+            _ => .None,
+        },
+        _ => match plain_number(season) { .Some(n) => .Some(.Season(n)), .None => .None },
+    }
+}
+
+pub fn Span.parse(text: str) -> Span fails { Error } {
+    match Span.of_text(text) {
+        .Some(s) => s,
+        .None => fail Error.new(.Usage, "${core.text.quoted(text)} is not a span").hinted("a span is film, s3e5, s3, s1-5, or complete"),
+    }
+}
+
+fn plain_number(text: str) -> Option<u32> { if core.text.is_digits(text) { core.text.parse_u32(text) } else { .None } }
+
+impl std.Show for Span { fn show(x: Self, mut s: str) { std.text.push(mut s, x.text()) } }
+
+impl core.Wire for Span {
+    fn blank() -> Span { .Film }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        match Span.of_text(r.text(src)) { .Some(v) => x = v, .None => r.refuse_text(src, start, "a span") }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_str(mut out, x.text()) }
+}
+
+/// A release's name read as a title.
+@derive(Eq, Show)
+pub struct Named {
+    /// The title's words, as `read_titles` gives them.
+    pub name: str
+    pub year: Option<u16>
+    pub span: Span
+    /// The country whose code ends the name, as `US` ends `The.Office.US` or `The Office (US)`. `name`
+    /// then leaves the code out.
+    pub country: Option<Country>
+    /// The first and last episode the name counts without a season, or in season 1, where it may count
+    /// from the series' first episode on: the `29` of a fansub's `[Group] Title - 29`, the `1122` of
+    /// `S01E1122`, or the `01-28` of a batch.
+    pub counted: Option<(u32, u32)>
+    /// The name starts with a `[Group]` or calls itself a batch, as a fansub's pack of a whole series does
+    /// without naming a season: `[Group] Mushishi [BD 1080p]`.
+    pub pack: bool
+}
+
+/// Reads a release's name as a title, keeping the season of a pack, which `read_titles` drops. `S02`,
+/// `Season 2`, `S01-S05`, and `Complete` are packs. Several readings when a year may be part of the title,
+/// when a country code may be part of it, as in This Is Us, or when one file holds several episodes, as
+/// `S01E01E02` does. A batch of episodes numbered without a season, as `(01-28)`, reads as a film that
+/// counts them.
+pub fn named(release: str) -> Vec<Named> {
+    let r = core.title.Reading.of(core.title.stem(release))
+    let episodes: Option<(u32, u32)> = if r.episode.is_some() { r.episode } else if r.season.is_some() || r.grouped {
+        match r.counted { .Some(n) => .Some((n, n)), .None => .None }
+    } else { .None }
+    let across: Option<(u32, u32)> = match (episodes, r.season) {
+        (.Some(e), .None) => .Some(e),
+        (.Some(e), .Some(s)) => if s.0 == 1 && s.1 == 1 { .Some(e) } else { .None },
+        (.None, .None) => r.batch,
+        _ => .None,
+    }
+    let spans: Vec<Span> = []
+    match (episodes, r.season) {
+        (.Some(e), _) => {
+            let season: u32 = match r.season { .Some(s) => s.0, .None => 1 }
+            for episode in e.0..=e.1 { spans.push(.Episode(Episode { season, episode })) }
+        }
+        (.None, .Some(s)) => spans.push(if s.0 == s.1 { Span.Season(s.0) } else { Span.Seasons { first: s.0, last: s.1 } }),
+        (.None, .None) => spans.push(if r.complete { Span.Complete } else { Span.Film }),
+    }
+    let pack = r.grouped
+    if !pack { for w in core.name.word_views(release) { if core.text.eq_ascii_case(w, "batch") { pack = true } } }
+    let words = r.words.clone()
+    if !words.is_empty() { if bracketed_country(release) is .Some(c) { words.push(c.code()) } }
+    let out: Vec<Named> = []
+    if !words.is_empty() {
+        if Country.of_code(words[words.len() - 1]) is .Some(c) {
+            let title: Vec<str> = []
+            for i in 0..words.len() - 1 { title.push(words[i].clone()) }
+            let name = core.text.join(title, " ")
+            if !name.is_empty() { for span in spans { out.push(Named { name: name.clone(), year: r.year, span, country: .Some(c), counted: across, pack }) } }
+        }
+        let name = core.text.join(words, " ")
+        for span in spans { out.push(Named { name: name.clone(), year: r.year, span, country: .None, counted: across, pack }) }
+    }
+    if r.with_year is .Some(w) {
+        let name = core.text.join(w, " ")
+        if !name.is_empty() { out.push(Named { name, year: .None, span: .Film, country: .None, counted: .None, pack }) }
+    }
+    out
+}
+
+/// The country a release names in brackets, as `The Office (US)` does. A reading drops what is in
+/// brackets, so `named` puts it back.
+fn bracketed_country(release: str) -> Option<Country> {
+    let from: u64 = 0
+    loop {
+        let open = std.text.skip_bytes(release, from, { b => b != '(' && b != '[' })
+        if open >= release.len() { return .None }
+        from = open + 1
+        let close = std.text.skip_bytes(release, from, { b => b != ')' && b != ']' && b != '(' && b != '[' })
+        if close >= release.len() { return .None }
+        if std.text.byte(release, close) == ')' || std.text.byte(release, close) == ']' {
+            let country = Country.of_code(core.text.trimmed(release[from..close]))
+            if country.is_some() { return country }
+        }
+        from = close
+    }
+}
+
+/// The episode number `name` gives without a season, as a file in a pack that counts episodes from the
+/// series' first does: the `29` of `[Group] Title - 29.mkv`, `29.mkv`, and `Title.E29.mkv`. None for a
+/// name that gives a season, as `Title.S02E29.mkv` and `S02E29.mkv` do.
+pub fn counted_in(name: str) -> Option<u32> {
+    let r = core.title.Reading.of(core.title.stem(name))
+    if r.season.is_some() { return .None }
+    match r.episode { .Some(e) => .Some(e.0), .None => r.counted }
+}
+
+/// The first and last season `name` gives, as a folder or a torrent's name does: `S02`, `Season 2`, or
+/// `S01-S05`.
+pub fn seasons_in(name: str) -> Option<(u32, u32)> { core.title.Reading.of(core.title.stem(name)).season }
+
+/// The episode a file in a torrent plays from its start, as `read_titles` reads it: none for a film, and
+/// the first for a file of several such as `S01E01E02`.
+pub fn episode_in(path: str, torrent: str) -> Option<Episode> {
+    for t in read_titles(path, torrent) { if t.episode.is_some() { return t.episode } }
+    .None
+}

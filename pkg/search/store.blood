@@ -1,0 +1,137 @@
+/// Where search keeps what it fetched between processes: files in a folder, or a map in memory. Each item has a
+/// name such as `titles/tt0063350.json` or `academictorrents.xml`, and the time it was last written or used.
+namespace search
+
+/// The folder of each title's details, kept as Cinemeta answered them.
+const TITLES: str = "titles"
+/// The folder of each anime's other names, as a JSON list.
+const ALIASES: str = "aliases"
+/// The folder of the languages each title was made in, as a JSON list of codes.
+const LANGUAGES: str = "languages"
+/// The folder of pictures, and of the misses remembered for a day.
+const PICTURES: str = "pictures"
+/// The folder of the official listing pages.
+const PAGES: str = "pages"
+
+/// How long a listing page or a catalog is used as kept, before it is fetched again.
+const FRESH_FOR: u64 = DAY
+
+/// The most a file may be to be read back. Nothing kept comes near it.
+const LARGEST_KEPT: u64 = 64 << 20
+
+pub struct Store {
+    /// None keeps items in memory.
+    dir: Option<str>
+    items: std.sync.Mutex<std.BTreeMap<str, Kept>>
+}
+
+@derive(Eq, Show)
+pub struct Kept {
+    pub bytes: Vec<u8>
+    /// When it was written, or for a picture when it was last served, in nanoseconds since 1970.
+    pub at: i64
+}
+
+/// How long ago it was written, in nanoseconds. A time in the future reads as long ago, so a skewed clock never
+/// keeps an item fresh.
+pub fn Kept.age(k: Kept) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    if now >= k.at { (now - k.at).to_u64() } else { std.u64.MAX }
+}
+
+pub fn Store.new(dir: Option<str>) -> Store { Store { dir: dir.clone(), items: std.sync.Mutex.new<std.BTreeMap<str, Kept>>(std.BTreeMap.new()) } }
+
+pub fn Store.close(move s: Store) {
+    let Store { items, .. } = s
+    let _ = std.sync.Mutex.into_inner(move items)
+}
+
+pub fn Store.get(s: Store, name: str) -> Option<Kept> needs { std.sys.Fs } {
+    match s.dir {
+        .Some(dir) => try kept_at("$dir/$name"),
+        .None => s.items.with { mut items => items.get_cloned(name) },
+    }
+}
+
+fn kept_at(path: str) -> Kept needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.modified.ns
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(std.sys.Fs.read_regular_bounded(path, LARGEST_KEPT)?.view_of())
+    Kept { bytes, at }
+}
+
+/// Writes all of `bytes` or nothing, so a reader never sees half an item. False when nothing was written.
+pub fn Store.put(s: Store, name: str, bytes: [u8]) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let dir: str = match s.dir {
+        .Some(dir) => dir.clone(),
+        .None => {
+            let kept = Kept { bytes: std.slice.to_vec(bytes), at: std.sys.Clock.wall().ns }
+            s.items.with { mut items => items.insert(name.clone(), kept.clone()) }
+            return true
+        }
+    }
+    let wrote: Option<()> = try write_whole("$dir/$name", bytes)
+    wrote.is_some()
+}
+
+fn write_whole(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = match core.text.rsplit_once(path, "/") { .Some(p) => p.0, .None => "" }
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// Marks `name` used now, so trimming keeps it longer.
+pub fn Store.touch(s: Store, name: str) needs { std.sys.Fs, std.sys.Clock } {
+    match s.dir {
+        .Some(dir) => { let _: Option<()> = try std.sys.Fs.set_times("$dir/$name", .Omit, .Now) }
+        .None => {
+            let now = std.sys.Clock.wall().ns
+            s.items.with { mut items =>
+                if items.get_cloned(name) is .Some(kept) { items.insert(name.clone(), Kept { at: now, ..kept }) }
+            }
+        }
+    }
+}
+
+/// An item that may go, with its size.
+struct Used { name: str, at: i64, size: u64 }
+
+/// Removes the least recently used items in `folder` until the rest take at most `budget` bytes.
+pub fn Store.trim(s: Store, folder: str, budget: u64) needs { std.sys.Fs } {
+    match s.dir {
+        .Some(dir) => {
+            let items: Vec<Used> = []
+            for entry in std.sys.Fs.list("$dir/$folder") ?? [] {
+                let path = "$dir/$folder/${entry.name}"
+                let stat = std.sys.Fs.stat(path) ?? return
+                if stat.kind == std.sys.FileKind.File && !is_partial(entry.name) { items.push(Used { name: path, at: stat.modified.ns, size: stat.len }) }
+            }
+            for path in oldest_over(items, budget) { let _: Option<()> = try std.sys.Fs.remove(path) }
+        }
+        .None => s.items.with { mut items => for name in oldest_over(used_in(items, folder), budget) { let _ = items.remove(name) } },
+    }
+}
+
+fn used_in(items: std.BTreeMap<str, Kept>, folder: str) -> Vec<Used> {
+    let used: Vec<Used> = []
+    items.for_each { name, kept => if name.starts_with("$folder/") { used.push(Used { name: name.clone(), at: kept.at, size: kept.bytes.len() }) } }
+    used
+}
+
+/// Whether `name` is a file still being written, by this version or by 0.8.1.
+fn is_partial(name: str) -> bool { name.contains(".blood-tmp-") || name.ends_with(".tmp") }
+
+/// The items to remove, oldest first, so the rest take at most `budget` bytes.
+fn oldest_over(items: Vec<Used>, budget: u64) -> Vec<str> {
+    let items = items.clone()
+    let total: u64 = 0
+    for i in items { total += i.size }
+    items.sort_by({ a, b => a.at.cmp(b.at) })
+    let removed: Vec<str> = []
+    for i in items {
+        if total <= budget { break }
+        total -= i.size
+        removed.push(i.name.clone())
+    }
+    removed
+}

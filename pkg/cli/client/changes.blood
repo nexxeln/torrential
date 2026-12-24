@@ -1,0 +1,62 @@
+/// `torrential pause`, `resume`, `rm` and `verify`: what each did to the downloads it named.
+namespace cli.client
+
+pub fn changes_doc(action: core.JobAction, changes: Vec<core.Change>) -> cli.output.Doc {
+    let full: Vec<core.TorrentId> = []
+    for c in changes { if core.TorrentId.of_hex(c.id) is .Some(id) { full.push(id) } }
+    let short = short_ids(full)
+    let ids: Vec<str> = []
+    let at: u64 = 0
+    for c in changes { if core.TorrentId.of_hex(c.id).is_some() { ids.push(short[at].clone()); at += 1 } else { ids.push(short_ref(c.id)) } }
+    let removing = action == .Remove
+    let rows: Vec<Vec<cli.output.Cell>> = []
+    let follow: Vec<str> = []
+    for i in 0..changes.len() {
+        let c = changes[i].clone()
+        rows.push([cli.output.styled(ids[i], .Accent), cli.output.styled(c.result.word(), .Mint), cli.output.cell_or_unknown(if removing { c.path.clone() } else { c.name.clone() })])
+        let follows = match action {
+            .Pause => c.result is .Paused | .AlreadyPaused,
+            .Resume => c.result is .Resumed | .AlreadyRunning,
+            .Verify => c.result is .Checking,
+            .Remove => false,
+        }
+        if follows { follow.push(ids[i].clone()) }
+    }
+    let verb = if action == .Pause { "resume" } else { "wait" }
+    cli.output.Doc {
+        body: .Table { header: ["ID", "RESULT", if removing { "PATH" } else { "NAME" }], rows },
+        summary: if removing { removed_files(changes, ids) } else { [] },
+        next: if follow.is_empty() { .None } else { .Some("torrential $verb ${core.text.join(follow, " ")}") },
+    }
+}
+
+/// What `rm` did with the files of the downloads it removed, and what it left and why.
+fn removed_files(changes: Vec<core.Change>, ids: Vec<str>) -> Vec<str> {
+    // Each fate, and the downloads it was, in the order they come.
+    let fates: Vec<str> = []
+    let theirs: Vec<Vec<str>> = []
+    for i in 0..changes.len() {
+        if changes[i].result != .Removed { continue }
+        let fate = if !changes[i].deleted.is_empty() { "deleted" } else if !changes[i].trashed.is_empty() { "moved to the Trash" } else { "kept" }
+        match fates.find_index({ f => f == fate }) {
+            .Some(at) => theirs[at].push(ids[i].clone()),
+            .None => { fates.push(fate); theirs.push([ids[i].clone()]) }
+        }
+    }
+    let said = ["files of ${core.text.join(theirs[i], ", ")} were ${fates[i]}" for i in 0..fates.len()]
+    let done = match fates.len() {
+        0 => "files were kept",
+        1 => "files were ${fates[0]}",
+        n => "${core.text.join([said[i].clone() for i in 0..n - 1], ", ")}, and ${said[n - 1]}",
+    }
+    let out = [done].to_vec()
+    for c in changes { for k in c.kept { out.push("kept ${k.path}: ${k.reason}") } }
+    out
+}
+
+pub fn changes_run(conn: Conn, request: core.Request, action: core.JobAction, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    match conn.ask(request)? {
+        .Changed { changes } => cli.output.emit(mode, changes_doc(action, changes), core.json.encode(core.Response.Changed { changes })),
+        other => fail unexpected(other),
+    }
+}

@@ -1,0 +1,73 @@
+/// How a connection comes about: one hello, and a kept connection that comes free meanwhile.
+namespace fetch
+
+test "a server that was never met gets one hello, on one connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = listen_at("127.0.0.1")?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = test_client(trusted()?)
+        defer client.close()
+        scope {
+            let asking = fork {
+                let got: Result<Reply, Error> = try { client.fetch(Request { url: "https://localhost:$port/" }, Limits { until: std.sys.Clock.now() + 1_000_000_000, cap: 100 })? }
+                got
+            }
+            let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+            let streams: Vec<Stream> = []
+            let hellos: Vec<u64> = []
+            for i in 0..2u64 {
+                let came: Option<std.os.Fd> = accept_soon(listener, if i == 0 { until } else { std.sys.Clock.now() + 200_000_000 })
+                match move came {
+                    .Some(fd) => {
+                        let opened: Result<Stream, Error> = try { stream_of(move fd)? }
+                        match move opened { .Ok(stream) => streams.push(stream), .Err(_) => () }
+                    }
+                    .None => ()
+                }
+            }
+            for i in 0..streams.len() {
+                let hello = std.bytes.Bytes.new()
+                hellos.push(if streams[i].read(mut hello, until) ?? false { hello.len() } else { 0 })
+            }
+            for one in move streams { one.close() }
+            let got: Result<Reply, Error> = std.tasks.Task.join_ok(move asking)
+            assert hellos.len() == 1 && hellos[0] > 100
+            assert told(got) == "connect error sending request: client error (Connect): tls handshake eof"
+        }
+    }
+}
+
+test "a request that waits for a connection takes one that comes free" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = listen_at("127.0.0.1")?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = test_client(trusted()?)
+        defer client.close()
+        let leaf: Vec<u8> = leaf_for("localhost")?
+        // Whoever opens a second connection is never answered on it.
+        let plays: Vec<Play> = [Play { replies: [OK, OK] }]
+        let answers: Vec<str> = []
+        let heard: Vec<str> = []
+        scope {
+            let server = fork { serve(listener, port, plays, leaf) }
+            let first: Result<Reply, Error> = try { client.fetch(Request { url: "https://localhost:$port/1" }, soon())? }
+            answers.push(told(first))
+            // Another request has the connection for now.
+            let busy: Option<Stream> = reuse(client, "https://localhost:$port")
+            let asking = fork {
+                let got: Result<Reply, Error> = try { client.fetch(Request { url: "https://localhost:$port/2" }, soon())? }
+                told(got)
+            }
+            let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+            while (client.waiting.with { mut waiting => waiting.is_empty() }) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+            // Long enough for the other request to say hello and wait for an answer.
+            std.sys.Clock.sleep(std.time.millis(50))
+            match move busy { .Some(stream) => keep(client, "https://localhost:$port", move stream, std.sys.Clock.now()), .None => answers.push("nothing was kept") }
+            answers.push(std.tasks.Task.join_ok(move asking))
+            heard = std.tasks.Task.join_ok(move server)
+        }
+        assert answers == ["200 ok", "200 ok"]
+        assert heard.len() == 2 && heard[1].starts_with("GET /2 ")
+        assert (client.waiting.with { mut waiting => waiting.is_empty() })
+    }
+}

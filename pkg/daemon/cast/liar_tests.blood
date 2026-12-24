@@ -1,0 +1,232 @@
+/// Devices that lie to the engine, over real sockets on this machine.
+namespace daemon.cast
+
+/// Bytes in a description or an answer that never ends, as far as the engine is concerned.
+const HUGE: u64 = 52_428_800
+const PROTOCOLS: str = "http-get:*:video/mp4:*,http-get:*:video/x-mkv:*"
+
+/// What a device was asked.
+struct Tally { counted: std.sync.Mutex<Counted> }
+
+struct Counted {
+    /// Each request's method and path.
+    requests: Vec<str> = []
+    open: u64 = 0
+    most_open: u64 = 0
+    /// The most bytes one answer got out before the engine hung up.
+    most_sent: u64 = 0
+}
+
+fn Tally.new() -> Tally { Tally { counted: std.sync.Mutex.new<Counted>(Counted {}) } }
+
+fn Tally.close(move t: Tally) { let _ = std.sync.Mutex.into_inner(move t.counted) }
+
+fn Tally.requests(t: Tally) -> Vec<str> { t.counted.with { mut c => c.requests.clone() } }
+
+/// What a device does: `elsewhere` is where it sends the engine, when it lies.
+@derive(Copy)
+enum Kind { Honest, Liar { elsewhere: std.sys.SocketAddr } }
+
+/// Serves until the scope is cancelled, up to eight connections at once.
+fn device(listener: std.os.Fd, kind: Kind, t: Tally) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..8u64 { tasks.push(fork { serve(listener, kind, t) }) }
+        for task in move tasks { std.tasks.Task.join_ok(move task) }
+    }
+}
+
+fn serve(listener: std.os.Fd, kind: Kind, t: Tally) needs { std.sys.Net, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let came: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
+        match move came {
+            .Some(fd) => serve_one(move fd, kind, t)
+            .None => std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+}
+
+fn serve_one(move fd: std.os.Fd, kind: Kind, t: Tally) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, false)) is .Err(_) { return }
+    t.counted.with { mut c =>
+        c.open += 1
+        c.most_open = std.num.max<u64>(c.most_open, c.open)
+    }
+    if request_on(fd) is .Some(asked) {
+        t.counted.with { mut c => c.requests.push(asked.clone()) }
+        let sent = answer_on(fd, kind, asked)
+        t.counted.with { mut c => c.most_sent = std.num.max<u64>(c.most_sent, sent) }
+    }
+    t.counted.with { mut c => c.open -= 1 }
+}
+
+/// The method and path of one request, once all of it came.
+fn request_on(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv(fd, mut rx) ?? 0
+        if got == 0 { return .None }
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        let (head, body) = core.text.split_once(text, "\r\n\r\n") ?? continue
+        let length: u64 = 0
+        for line in core.text.split(head, "\r\n") { if line.starts_with("content-length: ") { length = core.text.parse_u64(line["content-length: ".len()..line.len()]) ?? 0 } }
+        if body.len() < length { continue }
+        let words = core.text.split(head, " ")
+        return .Some("${words[0]} ${words[1]}")
+    }
+}
+
+/// How many bytes of the answer's body got out.
+fn answer_on(fd: std.os.Fd, kind: Kind, asked: str) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let sink = match kind { .Honest => PROTOCOLS, .Liar { .. } => "http-get:*:video/avi:*" }
+    let (status, headers, body, padding): (str, str, str, u64) = if asked.starts_with("POST ") {
+        ("200 OK", "", "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:GetProtocolInfoResponse xmlns:u=\"urn:schemas-upnp-org:service:ConnectionManager:1\"><Source></Source><Sink>$sink</Sink></u:GetProtocolInfoResponse></s:Body></s:Envelope>", if kind is .Honest { 0 } else { HUGE })
+    } else {
+        match kind {
+            .Honest => ("200 OK", "", description("Fake TV", "uuid:fake-tv", ""), 0)
+            .Liar { elsewhere } => {
+                let other = "http://${elsewhere.text()}"
+                match asked {
+                    "GET /redirect.xml" => ("302 Found", "Location: $other/description.xml\r\n", "", 0)
+                    "GET /elsewhere.xml" => ("200 OK", "", description("Elsewhere", "uuid:elsewhere", other), 0)
+                    "GET /based.xml" => ("200 OK", "", description("Based", "uuid:based", "").replace("<device>", "<URLBase>$other</URLBase><device>"), 0)
+                    "GET /huge.xml" => ("200 OK", "", description("Huge", "uuid:huge", ""), HUGE)
+                    _ => if asked.starts_with("GET /d/") {
+                        let n = asked.replace("GET /d/", "").replace(".xml", "")
+                        std.sys.Clock.sleep(std.time.millis(300))
+                        ("200 OK", "", description("Flood $n", "uuid:flood-$n", ""), 0)
+                    } else { ("404 Not Found", "", "", 0) }
+                }
+            }
+        }
+    }
+    let size = body.len() + padding
+    let head = "HTTP/1.1 $status\r\nContent-Type: text/xml\r\nContent-Length: $size\r\n${headers}Connection: close\r\n\r\n"
+    if (try std.sys.Net.send(fd, std.bytes.of_str("$head$body"))) is .Err(_) { return 0 }
+    let sent = body.len()
+    let spaces = [32u8; 65_536]
+    while sent < size {
+        let part = std.num.min<u64>(65_536, size - sent)
+        if (try std.sys.Net.send(fd, spaces[0..part])) is .Err(_) { break }
+        sent += part
+    }
+    sent
+}
+
+/// Answers every search with all of `answers`, each a LOCATION and a UDN, until the scope is cancelled.
+fn answering(udp: std.os.Fd, answers: Vec<(str, str)>) needs { std.sys.Net, std.sys.Clock } {
+    let kind = daemon.cast.ssdp.RENDERER
+    while !std.tasks.scope_cancelled() {
+        let buf = std.bytes.Bytes.new()
+        let came: Option<std.sys.DatagramInfo> = try std.sys.Net.recv_from(udp, mut buf, 2_048)
+        match came {
+            .Some(info) => for a in answers {
+                let _ = std.sys.Net.send_to(udp, info.addr, std.bytes.of_str("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: ${a.0}\r\nST: $kind\r\nUSN: ${a.1}::$kind\r\n\r\n")) ?? 0
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+}
+
+/// A listener that does not wait, and its port.
+fn listening(ip: str) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.parse_ip(ip, 0)?, std.sys.ListenOptions {})?
+    let port: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    match port {
+        .Ok(port) => (fd, port)
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+/// What one search lists, and what the bystander and the liar were asked.
+struct Told { tvs: core.TvList, bystander: Vec<str>, liar: Vec<str>, most_open: u64, most_sent: u64 }
+
+/// Searches a network at `ip` with an honest TV, which listens on `tv_ip`, and a liar. `answers` gives what
+/// a search hears, from the ports of the two.
+fn searched(client: fetch.Client, ip: std.sys.Ipv4Addr, tv_ip: str, answers: |u16, u16| -> Vec<(str, str)>) -> Told
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, host.NetworkCalls, std.tasks.Tasks } fails { core.Error, std.sys.IoError, std.Malformed } {
+    let (tv, tv_port) = listening(tv_ip)?
+    defer std.sys.Net.close_quiet(move tv)
+    let (lies, liar_port) = listening(ip.text())?
+    defer std.sys.Net.close_quiet(move lies)
+    let udp = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.bind(udp, std.sys.SocketAddr.v4(ip, 0))?
+    std.sys.Net.set_nonblocking(udp, true)?
+    let c = Casts.new(.At { to: std.sys.SocketAddr.v4(ip, std.sys.Net.local_port(udp)?) }, PORT)?
+    defer c.close()
+    let honest = Tally.new()
+    defer honest.close()
+    let liar = Tally.new()
+    defer liar.close()
+    let said = answers(tv_port, liar_port)
+    let elsewhere = std.sys.SocketAddr.parse_ip(tv_ip, tv_port)?
+    provide { Lan.Live(client) } {
+        let tvs = scope {
+            let token = std.tasks.scope_token()
+            let a = fork { device(tv, .Honest, honest) }
+            let b = fork { device(lies, .Liar { elsewhere }, liar) }
+            let s = fork { answering(udp, said) }
+            let tvs = c.search(true)
+            token.cancel()
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move s)
+            tvs
+        }
+        let (most_open, most_sent) = liar.counted.with { mut n => (n.most_open, n.most_sent) }
+        Told { tvs, bystander: honest.requests(), liar: liar.requests(), most_open, most_sent }
+    }
+}
+
+@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
+@tag("home")
+test "a device that sends the engine to loopback or another host is never followed there" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, host.NetworkCalls } {
+        let lan = daemon.names.Names.read().lan
+        assert !lan.is_empty()
+        let here = lan[0].text()
+        let client = lan_client()
+        defer client.close()
+        // A renderer on 127.0.0.1 stands for the engine's own loopback and for another host.
+        let told = searched(client, lan[0], "127.0.0.1", { (tv: u16, liar: u16) -> Vec<(str, str)> => [
+            ("http://127.0.0.1:$tv/description.xml", "uuid:loopback"),
+            ("http://$here:$liar/redirect.xml", "uuid:redirect"),
+            ("http://$here:$liar/elsewhere.xml", "uuid:elsewhere"),
+            ("http://$here:$liar/based.xml", "uuid:based"),
+        ] })?
+        // No renderer whose actions go to another address, and nothing reached that address.
+        assert told.tvs.tvs.is_empty() && told.bystander.is_empty()
+        told.liar.sort_by { a, b => a.cmp(b) }
+        assert told.liar == ["GET /based.xml", "GET /elsewhere.xml", "GET /redirect.xml"]
+    }
+}
+
+@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
+@tag("home")
+test "a flood of answers and huge descriptions cannot crowd out a TV or fill the engine" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, host.NetworkCalls } {
+        let lan = daemon.names.Names.read().lan
+        assert !lan.is_empty()
+        let here = lan[0].text()
+        let client = lan_client()
+        defer client.close()
+        let told = searched(client, lan[0], here, { (tv: u16, liar: u16) -> Vec<(str, str)> =>
+            let answers: Vec<(str, str)> = [("http://$here:$tv/description.xml", "uuid:fake-tv"), ("http://$here:$liar/huge.xml", "uuid:huge")]
+            for n in 0..300u64 { answers.push(("http://$here:$liar/d/$n.xml", "uuid:flood-$n")) }
+            answers
+        })?
+        let listed = ["${tv.name} ${core.json.encode(tv.plays)}" for tv in told.tvs.tvs]
+        // Four answers from one address at most, a huge description refused, and a huge answer to GetProtocolInfo unread.
+        assert listed == ["Fake TV [\"mkv\",\"mp4\"]", "Flood 0 [\"mkv\",\"mp4\"]", "Flood 1 [\"mkv\",\"mp4\"]"]
+        assert [a.clone() for a in told.liar if a.starts_with("GET ")].len() == 3
+        assert told.most_open <= 4 && told.most_sent < 16_777_216
+    }
+}

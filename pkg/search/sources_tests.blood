@@ -1,0 +1,325 @@
+/// The original tests of what each source, catalogue and indexer answers, on the answers 0.8.1 recorded.
+namespace search
+
+fn fixture(name: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded("crates/search/tests/fixtures/$name", 1 << 20)?
+}
+
+fn fixture_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(fixture(name)?) }
+
+@derive(Show)
+struct Missing {}
+
+/// What must be there.
+fn the<T>(move x: Option<T>) -> T fails { Missing } { match move x { .Some(v) => v, .None => fail Missing {} } }
+
+fn one_where(all: Vec<Observation>, wanted: (Observation) -> bool) -> Observation fails { Missing } {
+    for o in all { if wanted(o) { return o.clone() } }
+    fail Missing {}
+}
+
+fn web(raw: str) -> std.url.Url { parse_url(raw) ?? web("https://example.org/") }
+
+fn hashed(hex: str, torrent_url: Option<str>) -> Identity { .Hash { hash: infohash(hex) ?? core.InfoHash.V1([0; 20]), torrent_url: torrent_url.clone() } }
+
+test "apibay reads string-typed rows" {
+    provide { std.sys.SystemFs } {
+        let all = apibay.parse(fixture("apibay/q.php-ubuntu.json")?)?
+        assert all.len() == 100
+        let lts = one_where(all) { o => o.name == "Ubuntu 22.04 LTS" }?
+        assert lts.identity == hashed("2c6b6858d61da9543d4231a71db4b1c9264b0685", .None)
+        assert lts.size == .Some(3_654_957_056)
+        assert lts.published == .Some(1_652_877_231)
+        assert lts.category == .Some(core.Category.Software)
+        assert lts.flags == [core.Flag.Trusted]
+        assert lts.info_url == .Some("https://thepiratebay.org/description.php?id=59191690")
+        assert lts.trackers.len() == 13
+        let escaped = one_where(all) { o => o.name.starts_with("Linux Command Line (Hands-On)") }?
+        assert escaped.name == "Linux Command Line (Hands-On) Ubuntu Linux & Linux Scripting"
+    }
+}
+
+test "apibay's no-results row is an empty answer" {
+    provide { std.sys.SystemFs } {
+        assert apibay.parse(fixture("apibay/q.php-zzqqxxnotarealthing987.json")?)?.is_empty()
+    }
+}
+
+test "knaben reads hits with one peer count pair" {
+    provide { std.sys.SystemFs } {
+        let all = knaben.parse(fixture("knaben/v2-search-ubuntu.json")?)?
+        assert all.len() == 100
+        let desktop = all[0].clone()
+        assert desktop.name == "ubuntu-26.04-desktop-amd64.iso"
+        assert desktop.identity == hashed("dafc8c076ca2f3ed376eeae7c76a0d6be2415c45", .None)
+        assert desktop.size == .Some(6_517_612_871)
+        assert desktop.peers == .Some(Peers { seeders: 143, leechers: .Some(32) })
+        assert desktop.category == .Some(core.Category.Software)
+        assert desktop.trackers.len() == 18
+        assert desktop.trackers[0] == "http://p4p.arenabg.com:1337/announce"
+        assert desktop.flags.is_empty()
+        let pack = one_where(all) { o => o.name == "[amd64] Ubuntu*Pack 24.04.1 GNOME (июль 2026)" }?
+        match pack.identity {
+            .Locator { torrent_url } => assert torrent_url.starts_with("https://knaben.org/live/dl/rutracker/"),
+            .Hash { .. } => assert false,
+        }
+    }
+}
+
+test "knaben maps categories and marks adult ones" {
+    assert knaben.category([4_000_000, 4_004_000]) == (.Some(core.Category.Software), false)
+    assert knaben.category([9_001_000, 9_000_000]) == (.Some(core.Category.Book), false)
+    assert knaben.category([5_001_000]) == (.Some(core.Category.Video), true)
+    assert knaben.category([]) == (.None, false)
+}
+
+test "nyaa reads its own namespace" {
+    provide { std.sys.SystemFs } {
+        let all = nyaa.parse(fixture("nyaa/index-linux.xml")?)?
+        let epub = one_where(all) { o => o.name.starts_with("EPUBShelf") }?
+        assert epub.name == "EPUBShelf v2.0.0 [A light novel manager][Linux, Windows, macOS]"
+        assert epub.identity == hashed("0e6072b0b0f27d2f18da10ebad2cb18d6c8d4219", .Some("https://nyaa.si/download/2174277.torrent"))
+        assert epub.peers == .Some(Peers { seeders: 4, leechers: .Some(5) })
+        assert epub.size == .Some(433_376_461)
+        assert epub.published == .Some(1_792_072_832)
+        assert epub.category == .Some(core.Category.Software)
+        assert epub.info_url == .Some("https://nyaa.si/view/2174277")
+        assert epub.flags.is_empty()
+        assert epub.trackers.len() == 5
+    }
+}
+
+test "an empty body from nyaa is not zero results" {
+    let read: Result<Vec<Observation>, Unread> = try { nyaa.parse([])? }
+    assert read == .Err(Unread { why: "empty body" })
+}
+
+test "archlinux lists the releases still on the mirrors" {
+    provide { std.sys.SystemFs } {
+        let all = archlinux.parse(fixture("archlinux/releng-releases-json.json")?, web("https://archlinux.org/"))?
+        assert [o.name.clone() for o in all] == ["archlinux-2026.10.01-x86_64.iso", "archlinux-2026.09.01-x86_64.iso", "archlinux-2026.08.01-x86_64.iso"]
+        let newest = all[0].clone()
+        assert newest.identity == hashed("9b521219bc48550140a666f74a29048ed78e933b", .Some("https://archlinux.org/releng/releases/2026.10.01/torrent/"))
+        assert newest.size == .Some(1_640_497_152)
+        assert newest.peers == .None
+        assert newest.published == .Some(1_790_812_800)
+        assert newest.flags == [core.Flag.Official]
+        assert newest.info_url == .Some("https://archlinux.org/releng/releases/2026.10.01/")
+    }
+}
+
+test "debian lists current torrents and hashes them" {
+    provide { std.sys.SystemFs } {
+        let entries = listing.torrents(fixture_text("debian/debian-cd-current-arm64-bt-cd.html")?)
+        assert entries == [listing.Entry { file: "debian-13.7.0-arm64-netinst.iso.torrent", modified: .Some(1_789_219_560) }]
+        let meta = Metainfo.parse(fixture("debian/debian-cd-current-arm64-bt-cd-debian-13.7.0-arm64-netinst.iso.torrent")?)?
+        assert meta.hash.id().hex() == "bf7ed99351f7b08f0916b7b3e49cfa574d206879"
+        assert meta.size == .Some(735_358_976)
+        assert meta.trackers == ["http://bttracker.debian.org:6969/announce"]
+    }
+}
+
+test "ubuntu keeps the five newest series" {
+    provide { std.sys.SystemFs } {
+        assert ubuntu.current_series(fixture_text("ubuntu/index.html")?) == ["26.10", "26.04", "25.10", "24.04", "22.04"]
+    }
+}
+
+test "ubuntu keeps the newest point release of each image" {
+    provide { std.sys.SystemFs } {
+        let kept = ubuntu.newest_point_releases(listing.torrents(fixture_text("ubuntu/24.04.html")?))
+        assert kept == [
+            listing.Entry { file: "ubuntu-24.04.5.1-desktop-amd64.iso.torrent", modified: .Some(1_789_499_460) },
+            listing.Entry { file: "ubuntu-24.04.5-live-server-amd64.iso.torrent", modified: .Some(1_789_059_420) },
+        ]
+    }
+}
+
+test "ubuntu drops betas once the final build is out" {
+    provide { std.sys.SystemFs } {
+        let all = listing.torrents(fixture_text("ubuntu/26.10.html")?)
+        let kept = ubuntu.newest_point_releases(all)
+        assert [e.file.clone() for e in kept] == ["ubuntu-26.10-desktop-amd64.iso.torrent", "ubuntu-26.10-live-server-amd64.iso.torrent"]
+        let beta_only: Vec<listing.Entry> = [e.clone() for e in all if e.file.contains("-beta-")]
+        let kept = ubuntu.newest_point_releases(beta_only)
+        assert [e.file.clone() for e in kept] == ["ubuntu-26.10-beta-desktop-amd64.iso.torrent", "ubuntu-26.10-beta-live-server-amd64.iso.torrent"]
+    }
+}
+
+const NETINST: str = "debian-13.7.0-arm64-netinst.iso.torrent"
+
+test "nginx and lighttpd mirrors read" {
+    let nginx = "<html>\n<head><title>Index of /debian-cd/current/arm64/bt-cd/</title></head>\n<body>\n<h1>Index of /debian-cd/current/arm64/bt-cd/</h1><hr><pre><a href=\"../\">../</a>\n<a href=\"$NETINST\">$NETINST</a>    12-Sep-2026 13:26    56588\n</pre><hr></body>\n</html>\n"
+    let lighttpd = "<html><head><title>Index of /bt-cd/</title></head><body><h2>Index of /bt-cd/</h2><table summary=\"Directory Listing\"><thead><tr><th class=\"n\">Name</th></tr></thead><tbody><tr class=\"d\"><td class=\"n\"><a href=\"../\">Parent Directory</a>/</td></tr><tr><td class=\"n\"><a href=\"$NETINST\">$NETINST</a></td><td class=\"m\">2026-Sep-12 13:26:00</td></tr></tbody></table></body></html>"
+    for page in [nginx, lighttpd] { assert [e.file.clone() for e in listing.read(std.bytes.of_str(page))?] == [NETINST] }
+}
+
+test "a page that is no listing fails" {
+    let block = "<html><body>Access denied. <a href=\"$NETINST\">retry</a></body></html>"
+    let read: Result<Vec<listing.Entry>, Unread> = try { listing.read(std.bytes.of_str(block))? }
+    assert read == .Err(Unread { why: "not a directory listing" })
+}
+
+test "academic torrents' catalog entries read" {
+    provide { std.sys.SystemFs } {
+        let all = academic.parse(fixture("academictorrents/database.xml")?, web("https://academictorrents.com/"))?
+        assert all.len() == 40
+        let first = all[0].clone()
+        assert first.name == "Stack Exchange Data Dump (2026-09-30)"
+        assert first.identity == hashed("c32cdd0306ee7717cd63f98f8df6486af55f79c8", .Some("https://academictorrents.com/download/c32cdd0306ee7717cd63f98f8df6486af55f79c8.torrent"))
+        assert first.size == .Some(99_497_279_488)
+        assert first.category == .Some(core.Category.Dataset)
+        assert first.peers == .None
+        assert first.info_url == .Some("https://academictorrents.com/details/c32cdd0306ee7717cd63f98f8df6486af55f79c8")
+    }
+}
+
+test "torznab reads hash rows and locator rows" {
+    provide { std.sys.SystemFs } {
+        let all = torznab.parse(fixture("torznab/jackett-ubuntu.xml")?)?
+        assert all.len() == 3
+        let first = all[0].clone()
+        assert first.name == "ubuntu-26.04-desktop-amd64.iso"
+        assert first.identity == hashed("dafc8c076ca2f3ed376eeae7c76a0d6be2415c45", .Some("http://127.0.0.1:9117/dl/thepiratebay/?jackett_apikey=k3y&path=abc&file=ubuntu"))
+        assert first.peers == .Some(Peers { seeders: 140, leechers: .Some(25) })
+        assert first.size == .Some(6_517_612_871)
+        assert first.category == .Some(core.Category.Software)
+        assert first.trackers == ["udp://tracker.opentrackr.org:1337/announce"]
+        let locator = all[1].clone()
+        assert locator.identity == Identity.Locator { torrent_url: "http://127.0.0.1:9117/dl/privatehd/?jackett_apikey=k3y&path=def&file=ubuntu" }
+        assert locator.peers == .Some(Peers { seeders: 3, leechers: .None })
+        let adult = all[2].clone()
+        assert adult.flags == [core.Flag.Adult]
+        assert adult.category == .Some(core.Category.Video)
+    }
+}
+
+test "a saved link leaves out the key and takes the current one back" {
+    let k3y: Option<str> = .Some("k3y")
+    let saved = the(torznab.save_link("jackett", k3y, "http://127.0.0.1:9117/dl/x/?jackett_apikey=k3y&path=a%2Bb%3D&file=Ubuntu+26.04"))?
+    assert saved == SavedLink { source: "jackett", url: "http://127.0.0.1:9117/dl/x/?path=a%2Bb%3D&file=Ubuntu+26.04", key_params: ["jackett_apikey"] }
+    assert torznab.link(saved, .Some("n3w")) == .Some("http://127.0.0.1:9117/dl/x/?path=a%2Bb%3D&file=Ubuntu+26.04&jackett_apikey=n3w")
+    assert torznab.link(saved, .None) == .None
+    let plain = the(torznab.save_link("jackett", k3y, "http://h/1/download?apikey=k3y&link=x"))?
+    assert plain.url == "http://h/1/download?link=x" && plain.key_params == ["apikey"]
+    // A key in the path.
+    assert torznab.save_link("jackett", k3y, "http://h/dl/k3y/a.torrent?apikey=k3y").is_none()
+    // An encoded key.
+    assert torznab.save_link("jackett", k3y, "http://h/dl?apikey=k3y&next=%2Fget%3Fkey%3Dk3y").is_none()
+    let keyless = the(torznab.save_link("jackett", .None, "http://h/dl?id=7"))?
+    assert keyless.url == "http://h/dl?id=7" && keyless.key_params.is_empty()
+}
+
+// ---- archive.org ----
+
+fn archive_base() -> std.url.Url { web("https://archive.org/") }
+
+fn archive_items(name: str) -> Vec<archive_org.Listed> needs { std.sys.Fs } fails { std.sys.IoError, Unread } {
+    archive_org.items(fixture("archive.org/advancedsearch.php-$name.json")?, archive_base())?
+}
+
+test "archive.org's items read with their licenses" {
+    provide { std.sys.SystemFs } {
+        let all = archive_items("night-of-the-living-dead")?
+        assert all.len() == 50
+        let dvd = one_where([l.observation.clone() for l in all]) { o => o.info_url == .Some("https://archive.org/details/night_of_the_living_dead_dvd") }?
+        assert dvd.name == "Night of the Living Dead"
+        assert dvd.identity == hashed("6bc1af23a17fd62156ab2f0e41d3c86769c2c66c", .Some("https://archive.org/download/night_of_the_living_dead_dvd/night_of_the_living_dead_dvd_archive.torrent"))
+        assert dvd.size == .Some(5_003_733_941)
+        assert dvd.peers == .None && dvd.downloads == .Some(305_139)
+        assert dvd.category == .Some(core.Category.Video)
+        assert dvd.flags == [core.Flag.PublicDomain]
+        assert dvd.published == .Some(1_177_371_285)
+    }
+}
+
+test "an item's video files carry the size of their picture" {
+    provide { std.sys.SystemFs } {
+        let videos = archive_org.video_files(fixture("archive.org/metadata-files-PhantasmagoriaTheater-NightOfTheLivingDead1968321.json")?)?
+        assert [core.extension(v.name) for v in videos] == ["mov", "ogv", "mp4"]
+        assert [v.size for v in videos] == [286_303_405, 469_976_138, 416_743_288]
+        assert [(v.width, v.height) for v in videos] == [(320, 240), (400, 300), (320, 240)]
+        assert [v.codec for v in videos] == [.None, .Some(VideoCodec.Old), .Some(VideoCodec.Modern(.H264))]
+        assert archive_org.video_files(std.bytes.of_str("{\"result\": [{\"name\": \"a.mp4\", \"size\": 9, \"width\": \"0\", \"height\": \"0\"}]}"))?.is_empty()
+    }
+}
+
+test "a film filed as audio is video" {
+    provide { std.sys.SystemFs } {
+        let all = archive_items("big-buck-bunny")?
+        let read: Vec<Option<core.Category>> = []
+        for id in ["BigBuckBunny", "bigbuckbunnyav1", "JanMorgenstern-BigBuckBunny", "BigBuckBunny_124"] {
+            read.push(one_where([l.observation.clone() for l in all]) { o => o.info_url == .Some("https://archive.org/details/$id") }?.category)
+        }
+        assert read == [.Some(core.Category.Video), .Some(core.Category.Video), .Some(core.Category.Audio), .Some(core.Category.Video)]
+    }
+}
+
+test "a torrent that lists the download URL downloads from the item it is named after" {
+    let caminandes: Vec<str> = ["https://archive.org/download/", "http://ia600208.us.archive.org/6/items/", "/6/items/"]
+    assert the(archive_org.item(archive_base(), "Caminandes1LlamaDrama", caminandes))?.metadata.text == "https://archive.org/metadata/Caminandes1LlamaDrama"
+    let old: Vec<str> = ["http://archive.org/download/", "http://ia600308.us.archive.org/35/items"]
+    assert the(archive_org.item(archive_base(), "night_of_the_living_dead_dvd", old))?.identifier == "night_of_the_living_dead_dvd"
+    let others: Vec<Vec<str>> = [["http://dn801201.us.archive.org/0/items/"], ["https://archive.org/details/"], []]
+    for list in others { assert archive_org.item(archive_base(), "BigBuckBunny_124", list).is_none() }
+    assert archive_org.item(archive_base(), "..", caminandes).is_none()
+}
+
+fn linked_item(link: str) -> Option<str> { match archive_org.item_of_link(archive_base(), web(link)) { .Some(i) => .Some(i.identifier.clone()), .None => .None } }
+
+test "a torrent link on archive.org names its item" {
+    assert linked_item("https://archive.org/download/night_of_the_living_dead/night_of_the_living_dead_archive.torrent") == .Some("night_of_the_living_dead")
+    // Not a .torrent.
+    assert linked_item("https://archive.org/download/night_of_the_living_dead/film.mp4") == .None
+    // Another scheme.
+    assert linked_item("http://archive.org/download/night/night_archive.torrent") == .None
+    // Another host.
+    assert linked_item("https://example.com/download/night/night_archive.torrent") == .None
+    // Not a download.
+    assert linked_item("https://archive.org/details/night/night_archive.torrent") == .None
+}
+
+test "an item's servers serve the folder that holds its directory" {
+    provide { std.sys.SystemFs } {
+        let item = the(archive_org.item(archive_base(), "Caminandes1LlamaDrama", ["https://archive.org/download/"]))?
+        assert archive_org.mirrors(fixture("archive.org/metadata-Caminandes1LlamaDrama.json")?, item)? == ["https://dn600203.us.archive.org/0/items/"]
+        let both = "{\"d1\": \"ia800208.us.archive.org\", \"d2\": \"ia600208.us.archive.org\", \"dir\": \"/6/items/Caminandes1LlamaDrama\"}"
+        assert archive_org.mirrors(std.bytes.of_str(both), item)? == ["https://ia800208.us.archive.org/6/items/", "https://ia600208.us.archive.org/6/items/"]
+        let refused: Vec<(str, str)> = [
+            ("{}", "its metadata has no directory"),
+            ("{\"d1\": \"a.archive.org\", \"dir\": \"/0/items/Caminandes2\"}", "its directory \"/0/items/Caminandes2\" does not hold it by name"),
+            ("{\"d1\": \"a.archive.org\", \"dir\": \"/../Caminandes1LlamaDrama\"}", "its directory \"/../Caminandes1LlamaDrama\" does not hold it by name"),
+            ("{\"d1\": \"evil.example/x?\", \"dir\": \"/0/items/Caminandes1LlamaDrama\"}", "its metadata names no server"),
+        ]
+        for i in 0..refused.len() {
+            let read: Result<Vec<str>, Unread> = try { archive_org.mirrors(std.bytes.of_str(refused[i].0), item)? }
+            assert read == .Err(Unread { why: refused[i].1.clone() })
+        }
+    }
+}
+
+// ---- web seeds' redirects ----
+
+const SINTEL: str = "sintel.-2010.1080p/Sintel.2010.1080p.mkv"
+
+test "a web seed is asked for a file the way libtorrent does" {
+    assert the(redirect.request("https://archive.org/download/", SINTEL))?.text == "https://archive.org/download/sintel.-2010.1080p/Sintel.2010.1080p.mkv"
+    assert the(redirect.request("http://seed.example/files", "Big Set/disc 1/a#1.iso"))?.text == "http://seed.example/files/Big%20Set/disc%201/a%231.iso"
+    assert redirect.request("/7/items/", SINTEL).is_none()
+    assert redirect.request("ftp://seed.example/", SINTEL).is_none()
+}
+
+test "a redirect that keeps the file's path names a folder that serves every file" {
+    let asked = web("https://archive.org/download/sintel.-2010.1080p/Sintel.2010.1080p.mkv")
+    let landed = web("https://dn721609.ca.archive.org/0/items/sintel.-2010.1080p/Sintel.2010.1080p.mkv")
+    assert redirect.root(SINTEL, asked, landed) == .Some("https://dn721609.ca.archive.org/0/items/")
+    let asked = web("http://seed.example/Big%20Set/a%20b.iso")
+    assert redirect.root("Big Set/a b.iso", asked, web("http://cdn.example:8080/Big%20Set/a%20b.iso")) == .Some("http://cdn.example:8080/")
+}
+
+test "a seed that serves the file itself or redirects to one file adds no folder" {
+    let asked = web("https://seed.example/set/a.mkv")
+    for landed in ["https://seed.example/set/a.mkv", "https://cdn.example/set/a.mkv?signature=abc", "https://cdn.example/blobs/1f3a", "https://cdn.example/other/a.mkv"] {
+        assert redirect.root("set/a.mkv", asked, web(landed)) == .None
+    }
+}

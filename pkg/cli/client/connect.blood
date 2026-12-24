@@ -1,0 +1,350 @@
+/// The connection to the engine every command uses: this machine's, which it starts when none runs, or one on another
+/// machine that `torrential connect` chose.
+namespace cli.client
+
+const SECOND: u64 = 1_000_000_000
+const MS: u64 = 1_000_000
+
+/// How long an engine that refuses connections, as one does while it restarts, has to answer again.
+const BACK_WITHIN: u64 = 30 * SECOND
+
+const LOCAL_HINT: str = "run torrential connect --local to use this machine's engine instead"
+
+/// The engine a connection reaches: this machine's, whose log says what went wrong, or one on another machine that
+/// `torrential connect` chose, which this torrential never starts or stops.
+@derive(Eq, Show)
+pub enum Engine { Local { port: u16, log: str }, Remote(daemon.wire.Address) }
+
+/// Where the engine serves the web app and this torrential's requests.
+pub fn Engine.address(e: Engine) -> daemon.wire.Address {
+    match e { .Local { port, .. } => daemon.wire.Address.local(port), .Remote(address) => address.clone() }
+}
+
+/// The error for a connection to the engine that failed, ended, or did not answer in time.
+pub fn Engine.lost(e: Engine, why: daemon.wire.Failed) -> core.Error {
+    match e { .Local { log, .. } => lost_here(why, log), .Remote(address) => unreachable(address, why) }
+}
+
+/// The error for an answer to a request with no reply in it, such as 401 for a token the engine does not take.
+fn Engine.refused(e: Engine, status: u16) -> core.Error {
+    match e {
+        .Local { port, log } => core.Error.new(.DaemonUnavailable, "the engine on 127.0.0.1:$port refused the request with HTTP $status").hinted("see $log"),
+        .Remote(address) => if status == 401 { unpaired(address) } else {
+            core.Error.new(.DaemonUnavailable, "the engine at ${address.text()} refused the request with HTTP $status").hinted(LOCAL_HINT)
+        },
+    }
+}
+
+/// The error for an engine on another machine that no longer takes this machine's token.
+fn unpaired(address: daemon.wire.Address) -> core.Error {
+    let at = address.text()
+    core.Error.new(.NotPaired, "this machine is no longer paired with the engine at $at").hinted("run torrential devices add on that machine, then torrential connect $at --code <code>")
+}
+
+/// Why the engine at `address` on another machine cannot be reached.
+fn unreachable(address: daemon.wire.Address, why: daemon.wire.Failed) -> core.Error {
+    let at = address.text()
+    let message = match why {
+        .Late => "the engine at $at did not respond in time",
+        .Ended { .. } => "lost the connection to the engine at $at",
+        _ => "cannot reach the engine at $at: ${why.why()}",
+    }
+    core.Error.new(.DaemonUnavailable, message).hinted("check that it runs and that this machine can reach it, or $LOCAL_HINT")
+}
+
+/// The error for a connection to this machine's engine that ended or did not answer in time. `log` is the engine's
+/// log, which says why.
+pub fn lost_here(why: daemon.wire.Failed, log: str) -> core.Error {
+    core.Error.new(.DaemonUnavailable, if why is .Late { "the engine did not respond in time" } else { "lost the connection to the engine: ${why.why()}" }).hinted("see $log")
+}
+
+/// The answer of an engine that closed the connection where a frame should be.
+fn cut() -> daemon.wire.Failed { daemon.wire.Failed.Ended { why: "unexpected end of file" } }
+
+pub fn unexpected(reply: core.Response) -> core.Error { core.Error.internal("the engine sent an unexpected reply: ${core.json.encode(reply)}") }
+
+/// An engine that answered, and how to ask it more. Each request opens a connection of its own.
+@derive(Eq, Show)
+pub struct Conn { pub engine: Engine, token: str, version: str, pub engine_version: str, pub wire: u32, pub pid: u32 }
+
+/// One frame of a streamed reply: an update while the engine works, or the reply that ends it.
+pub enum Frame<U> { Update(U), Reply(core.Response) }
+
+impl<U: core.Wire> core.Wire for Frame<U> {
+    fn blank() -> Frame<U> { .Reply(core.Wire.blank()) }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.place()
+        let update = core.json.read<U>(src, mut r)
+        if !r.failed() {
+            x = .Update(move update)
+            return
+        }
+        r.back_to(start)
+        x = .Reply(core.json.read<core.Response>(src, mut r))
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { match x { .Update(u) => core.Wire.write_json(u, mut out), .Reply(reply) => reply.write_json(mut out) } }
+}
+
+/// Sends `request` and answers the reader of its reply, which waits at most the request's limit for each frame.
+pub fn Conn.follow(c: Conn, request: core.Request) -> daemon.wire.Reader needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+    let sender = daemon.wire.Client { version: c.version.clone(), wire: core.WIRE_VERSION }
+    match (try daemon.wire.post(c.engine.address(), c.token, sender, request, request.within_ms() * MS)) {
+        .Ok(.Frames(reader)) => reader,
+        .Ok(.Status(status)) => fail c.engine.refused(status),
+        .Err(e) => fail c.engine.lost(e),
+    }
+}
+
+/// Sends `request` and reads its reply within the request's limit. An error the engine answers fails.
+pub fn Conn.ask(c: Conn, request: core.Request) -> core.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+    match c.answer<core.Response>(request)? { .Error { error } => fail error.clone(), other => other }
+}
+
+/// The same, with the reply read as a `T`, which may be an error of the engine's too.
+fn Conn.answer<T: core.Wire>(c: Conn, request: core.Request) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+    let reader = c.follow(request)?
+    let read: Result<Option<T>, daemon.wire.Failed> = try { reader.frame<T>()? }
+    reader.close()
+    match move read { .Ok(.Some(reply)) => reply, .Ok(.None) => fail c.engine.lost(cut()), .Err(e) => fail c.engine.lost(e) }
+}
+
+fn Conn.replied(c: Conn, move read: Result<Option<core.Response>, daemon.wire.Failed>) -> core.Response fails { core.Error } {
+    match move read {
+        .Ok(.Some(.Error { error })) => fail error.clone(),
+        .Ok(.Some(reply)) => reply,
+        .Ok(.None) => fail c.engine.lost(cut()),
+        .Err(e) => fail c.engine.lost(e),
+    }
+}
+
+/// Sends `request`, hands each update the engine sends to `on_update`, and answers the reply that ends the stream. Each
+/// frame comes within the request's limit.
+pub fn Conn.stream<U: core.Wire>(c: Conn, request: core.Request, on_update: |U| -> ()) -> core.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+    let reader = c.follow(request)?
+    let read: Result<Option<core.Response>, daemon.wire.Failed> = try {
+        let last: Option<core.Response> = .None
+        loop {
+            match reader.frame<Frame<U>>()? {
+                .Some(.Update(update)) => on_update(update),
+                .Some(.Reply(reply)) => { last = .Some(reply); break }
+                .None => break,
+            }
+        }
+        last
+    }
+    reader.close()
+    c.replied(move read)?
+}
+
+/// Learns what engine answers here, from what it replied to `Hello`.
+fn Conn.greeted(move c: Conn, reply: core.Response) -> Conn fails { core.Error } {
+    match reply {
+        .Hello { engine_version, wire, pid } => Conn { engine: c.engine.clone(), token: c.token.clone(), version: c.version.clone(), engine_version: engine_version.clone(), wire, pid },
+        _ => fail unexpected(reply),
+    }
+}
+
+fn read_access(file: str) -> Option<daemon.wire.Access> needs { std.sys.Fs } fails { core.Error } {
+    try { daemon.wire.Access.read(file)? } catch { e => fail core.Error.new(.StateCorrupt, "cannot read $file: ${e.why()}") }
+}
+
+/// The engine that runs now, whatever its version, for reports and for stops the person asks for. It is the one at the
+/// port in the token file, which the engine writes before it answers there.
+pub fn running(paths: daemon.Paths, env: daemon.Env) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } fails { core.Error } {
+    let file = paths.engine_token()
+    let access = match read_access(file)? { .Some(a) => a, .None => return .None }
+    let hello = core.Request.Hello
+    loop {
+        let conn = Conn { engine: .Local { port: access.port, log: paths.log() }, token: access.token.clone(), version: env.version(), engine_version: "", wire: 0, pid: 0 }
+        let sender = daemon.wire.Client { version: env.version(), wire: core.WIRE_VERSION }
+        match (try daemon.wire.post(access.address(), access.token, sender, hello, hello.within_ms() * MS)) {
+            .Ok(.Frames(reader)) => {
+                let read: Result<Option<core.Response>, daemon.wire.Failed> = try { reader.frame<core.Response>()? }
+                reader.close()
+                let reply = conn.replied(move read)?
+                return .Some(conn.greeted(reply)?)
+            }
+            .Err(.Denied { .. }) => fail sandbox_error(.Loopback { port: access.port }, env),
+            // A port that takes the request and never answers, as a stuck engine's does.
+            .Err(.Late) => fail lost_here(.Late, paths.log()),
+            // Not the engine that wrote the file: none listens at its port, or another program does.
+            .Ok(.Status(_)) | .Err(_) => {}
+        }
+        // An engine that started since took the port, and wrote its own token first.
+        match read_access(file)? {
+            .Some(newer) => { if newer == access { return .None }; access = newer }
+            .None => return .None,
+        }
+    }
+}
+
+/// The engine, for a command to use. A client never stops a newer engine, and uses one only when it is newer by its
+/// patch number alone: a newer minor release runs code this torrential does not know, which the person restarts this
+/// torrential to run too. Every connection a command uses comes from here.
+pub fn existing(paths: daemon.Paths, env: daemon.Env) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } fails { core.Error } {
+    let found = running(paths, env)?
+    if found is .Some(conn) {
+        if daemon.update.newer_minor(conn.engine_version, env.version()) {
+            fail core.Error.new(.DaemonVersion, "the engine runs the newer torrential ${conn.engine_version}, so restart this torrential")
+        }
+    }
+    found
+}
+
+/// The engine on another machine that `chosen` names. One that does not answer is an error that says so, since this
+/// torrential never starts an engine in its place.
+pub fn remote(chosen: Remote, env: daemon.Env) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+    let asking = Conn { engine: .Remote(chosen.address.clone()), token: chosen.token.clone(), version: env.version(), engine_version: "", wire: 0, pid: 0 }
+    let reply = asking.ask(.Hello)?
+    let conn = asking.greeted(reply)?
+    if conn.wire != core.WIRE_VERSION {
+        fail core.Error.new(.DaemonVersion, "the engine at ${chosen.address.text()} runs torrential ${conn.engine_version}, which speaks protocol ${conn.wire}, and this torrential speaks ${core.WIRE_VERSION}")
+            .hinted("run torrential update on both machines")
+    }
+    conn
+}
+
+/// The engine a command uses, without starting one: the one on another machine that `torrential connect` chose, or this
+/// machine's when it runs.
+pub fn found(paths: daemon.Paths, env: daemon.Env) -> Option<Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } fails { core.Error } {
+    match Remotes.using(paths)? { .Some(chosen) => .Some(remote(chosen, env)?), .None => existing(paths, env)? }
+}
+
+/// The engine a command uses: the one on another machine that `torrential connect` chose, or this machine's, which this
+/// starts, or restarts to run this release, as needed. `mismatch` learns why it may not run this torrential.
+pub fn ensure(paths: daemon.Paths, env: daemon.Env, mut mismatch: Option<str>) -> Conn needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
+    if Remotes.using(paths)? is .Some(chosen) { return remote(chosen, env)? }
+    let service = daemon.service.starts_another(env, paths)
+    let conn = this_or_any(paths, env, service.is_some())?
+    if mismatch.is_none() { mismatch = why_other(.Some(conn.engine_version.clone()), service, env.version()) }
+    conn
+}
+
+/// This torrential's engine, or the engine that runs when this one cannot take over. An engine newer by its patch
+/// stays, and so does one the login service would only start again from another binary.
+fn this_or_any(paths: daemon.Paths, env: daemon.Env, service_elsewhere: bool) -> Conn needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
+    let conn = match existing(paths, env)? { .Some(conn) => conn, .None => return start_engine(paths, env)? }
+    let stays = conn.engine_version == env.version() || daemon.update.newer(conn.engine_version, env.version()) || service_elsewhere
+    let speaks = conn.wire == core.WIRE_VERSION
+    if stays && speaks { return conn }
+    match (try stop(conn, .Switch)) {
+        .Ok(_) => replace_engine(paths, env)?,
+        // The engine keeps its version while a film plays. A client that speaks its protocol uses it.
+        .Err(staying) => {
+            if !speaks { fail staying }
+            match existing(paths, env)? { .Some(conn) => conn, .None => fail staying }
+        }
+    }
+}
+
+/// Why an engine of version `engine`, or no engine, may not run this torrential of version `this`, in plain words with
+/// the fix: the engine runs another version, or the login service starts `service`, another binary, as an install from
+/// another path leaves it.
+pub fn why_other(engine: Option<str>, service: Option<str>, this: str) -> Option<str> {
+    let install = "run torrential engine install to have it start this one"
+    let other: Option<str> = match engine { .Some(v) => if v == this { .None } else { .Some(v.clone()) }, .None => .None }
+    match service {
+        .Some(exe) => .Some(match other {
+            .Some(v) => "the engine runs torrential $v from $exe, which the login service starts, not this torrential $this; $install",
+            .None => "the login service starts $exe, not this torrential $this; $install",
+        }),
+        .None => match other {
+            .Some(v) => .Some(if daemon.update.newer(v, this) {
+                "the engine runs the newer torrential $v, not this torrential $this; run torrential update to bring this one up to date"
+            } else {
+                "the engine still runs torrential $v, not this torrential $this; it switches once no film plays, or run torrential engine stop"
+            }),
+            .None => .None,
+        },
+    }
+}
+
+/// Says, after a command, why the engine it used may not run this torrential.
+pub fn mismatch_notice(mismatch: str, audience: daemon.update.Audience) -> str {
+    let first = std.text.ascii_upper_str(mismatch[0..1].clone())
+    match audience { .Person => "$first${mismatch[1..]}.", .Agent => "# $mismatch" }
+}
+
+/// This torrential's engine, in place of an older one that just exited. When the login service started the older engine,
+/// it starts this release once that engine exits, so this waits for that engine instead of starting one, which would
+/// leave the service's engine without the state folder.
+fn replace_engine(paths: daemon.Paths, env: daemon.Env) -> Conn needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { core.Error } {
+    if daemon.service.switching(paths, daemon.log.now()) {
+        if poll(BACK_WITHIN, { => existing(paths, env)? })? is .Some(conn) { return conn }
+    }
+    start_engine(paths, env)?
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    Asked,
+    /// The engine is older than this client, which starts its own version once the engine stops. The engine stays while
+    /// a film plays.
+    Switch,
+}
+
+/// Asks the engine to stop and waits until it exits, or fails with why the engine stays.
+pub fn stop(conn: Conn, why: Stop) -> u32 needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
+    let request = core.Request.Shutdown { asked: why == .Asked }
+    let within = request.within_ms() * MS
+    let read: Result<Option<core.Response>, core.Error> = try {
+        let reader = conn.follow(request)?
+        let read: Option<Option<core.Response>> = try reader.frame<core.Response>()
+        reader.close()
+        read ?? .None
+    }
+    if read is .Ok(.Some(.Error { error })) { fail error.clone() }
+    exits(conn.pid, within)?
+}
+
+/// Waits up to `within` for the engine `pid` to exit.
+fn exits(pid: u32, within: u64) -> u32 needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
+    let gone: Option<bool> = poll(within, { => if daemon.process.alive(pid) { .None } else { .Some(true) } })
+    match gone {
+        .Some(_) => pid,
+        .None => fail core.Error.new(.DaemonUnavailable, "the engine (pid $pid) did not exit").hinted("kill $pid, then run the command again"),
+    }
+}
+
+/// Stops the engine as the person asks, and answers the process ID of the last engine it stopped. An engine that exits
+/// for the login service to start an update says so in its state folder, so this waits across the gap until the new
+/// engine starts and stops that one too. An engine that holds the state folder but does not answer, such as one from a
+/// torrential before 0.6, gets a SIGTERM, which it takes as a stop.
+pub fn stop_asked(paths: daemon.Paths, env: daemon.Env) -> Option<u32> needs { host.Calls, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { core.Error } {
+    let deadline = std.sys.Clock.now() + BACK_WITHIN
+    let stopped: Option<u32> = .None
+    loop {
+        let failed: Option<core.Error> = .None
+        match (try running(paths, env)) {
+            .Ok(found) => {
+                let switching = daemon.service.switching(paths, daemon.log.now())
+                match found {
+                    .Some(conn) => stopped = .Some(stop(conn, .Asked)?),
+                    .None => if !switching {
+                        if holder(paths.lock()) is .Some(pid) {
+                            daemon.process.interrupt(pid)
+                            stopped = .Some(exits(pid, core.Request.Shutdown { asked: true }.within_ms() * MS)?)
+                        }
+                    },
+                }
+                if !switching { return stopped }
+            }
+            // An engine that switches can take the connection and exit before it answers.
+            .Err(e) => { if e.code != .DaemonUnavailable { fail e }; failed = .Some(e) }
+        }
+        if std.sys.Clock.now() > deadline { match failed { .Some(e) => fail e, .None => return stopped } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Asks `ready` until it answers, fails, or `within` passes, often at first and less often later.
+pub fn poll<T>(within: u64, ready: () -> Option<T> fails E) -> Option<T> needs { std.sys.Clock } fails E {
+    let started = std.sys.Clock.now()
+    loop {
+        let found = ready()?
+        if found.is_some() { return found }
+        let waited = std.sys.Clock.now() - started
+        if waited > within { return .None }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.clamp<u64>(waited / 10, 2 * MS, 20 * MS).to_i64() })
+    }
+}

@@ -1,0 +1,28 @@
+/// When the task that owns the session has nothing to do until an order comes.
+namespace torrents
+
+test "the engine looks at its torrents only while one moves" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "resting", three(), .V1)
+            started("$root/state", [], { mut k =>
+                let _ = k.idle(SECOND)
+                expect(k.free_for(std.sys.Clock.now()) == SLEEP)
+                k.does(.Add(f.order("$root/dl", [true, true, true])))
+                expect(k.idle(2 * SECOND).any({ e => e is .Stats { .. } }))
+                expect(k.free_for(std.sys.Clock.now()) == IDLE)
+                k.settle(f.id)
+                let _ = k.idle(2 * SECOND)
+                expect(k.free_for(std.sys.Clock.now()) == SLEEP)
+                // The DHT's nodes are saved, and looked after, by the clock.
+                let now = std.sys.Clock.now()
+                k.dht_state = .Some("$root/state/dht.state")
+                k.dht_saved_at = now
+                k.dht_checked_at = now
+                expect(k.free_for(now + SECOND) == CHECK_DHT_EVERY - SECOND)
+                expect(k.free_for(now + 2 * CHECK_DHT_EVERY) == 0)
+                k.dht_state = .None
+            })
+        })?
+    }
+}

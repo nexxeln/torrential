@@ -1,0 +1,653 @@
+/// Playing a title: which sources a play tries, in what order, and what it says of each.
+namespace daemon
+
+/// A search result for a test torrent, listed by `source`.
+fn listing_of(t: daemon.fake.TorrentFile, source: str, seeders: Option<u32>) -> core.Release {
+    let size: u64 = 0
+    for f in t.files { size += f.size }
+    core.Release {
+        id: .Torrent(t.info_hash.id()), name: t.name.clone(), size: .Some(size), seeders, category: .Some(.Video), sources: [source.clone()],
+        magnet: .Some("magnet:?xt=urn:btih:${t.info_hash.id().hex()}&dn=${t.name}"),
+    }
+}
+
+/// Four releases of Night of the Living Dead (1968), in the order the search lists them. The first never sends its file list, the
+/// second holds no video, no peer has any piece of the third, and the fourth plays. The search also finds the 1990 remake, which is
+/// not this film.
+fn night() -> Vec<daemon.fake.TorrentFile> {
+    [
+        made(0xa1, "Night.of.the.Living.Dead.1968.720p.BluRay.x264", [("Night.1968.720p.mp4", 2 * GI)])
+        made(0xa2, "Night.of.the.Living.Dead.1968.DVD9", [("VIDEO_TS/NIGHT.iso", 4 * GI)])
+        made(0xa3, "Night.of.the.Living.Dead.1968.1080p.WEB.x264", [("Night.1968.1080p.mp4", 3 * GI), ("Night.1968.1080p.srt", 50_000)])
+        made(0xa4, "night_of_the_living_dead", [("night_of_the_living_dead.mp4", 700 * MI), ("night_of_the_living_dead.srt", 50_000)])
+    ]
+}
+
+/// A search each source of which answers at once.
+fn at_once(catalog: Vec<core.Release>, sources: Vec<str>) -> daemon.fake.Search {
+    daemon.fake.Search.scripted(catalog, [daemon.fake.Source { name: s.clone(), after_ms: 0 } for s in sources], std.BTreeMap.new<str, Vec<u8>>())
+}
+
+fn night_search() -> daemon.fake.Search {
+    let n = night()
+    let remake = made(0xa5, "Night.of.the.Living.Dead.1990.1080p.BluRay.x264", [("Night.1990.mkv", 9 * GI)])
+    at_once([
+        listing_of(n[0], "knaben", .Some(40)), listing_of(n[1], "knaben", .Some(40)), listing_of(n[2], "knaben", .Some(40)), listing_of(n[3], "archive.org", .None),
+        listing_of(remake, "knaben", .Some(90)),
+    ], ["knaben", "archive.org"])
+}
+
+/// The peers of those releases.
+fn of_night(swarm: daemon.fake.Swarm) -> Vec<daemon.fake.TorrentFile> {
+    let n = night()
+    for i in 1..4 { swarm.publish(n[i]) }
+    swarm.withhold(n[2].info_hash.id(), std.u32.MAX)
+    n
+}
+
+/// Timing for a test whose source sends its file list and its first bytes: each wait may take the play's whole budget, so a slow
+/// machine waits for them instead of skipping the source.
+const WHOLE_BUDGET: daemon.titles.Timing = daemon.titles.Timing { file_list: 20 * SECOND, first_bytes: 20 * SECOND, budget: 20 * SECOND, home: 300 * MS }
+
+/// One step of a title play, short enough to compare whole.
+fn step_text(step: core.AttemptEvent) -> str {
+    match step {
+        .Resolved { video, title, .. } => "resolved ${video.text()} ${title.name}",
+        .Searched { found, .. } => "searched $found",
+        .Trying { rank, of, release } => "trying $rank of $of ${release.name}",
+        .Check { check } => "check ${core.codec.word(check)}",
+        .Skipped { release, reason } => "skipped ${skip_text(release, reason)}",
+        .Playing { video, job, file, resume_at, .. } => "playing ${video.text()} ${short(job)} file $file at ${core.json.encode(resume_at)}",
+        .Failed { error, tried } => "failed ${error.line()} [${core.text.join([core.json.encode(skip_text(t.release, t.reason)) for t in tried], ", ")}]",
+    }
+}
+
+fn skip_text(release: core.ReleaseId, reason: core.Skip) -> str { "${release.text()[0..6]} ${core.json.encode(reason)}" }
+
+fn jot(notes: std.sync.Mutex<Vec<str>>, note: str) { notes.with { mut n => n.push(note.clone()) } }
+
+/// Plays `ask` and answers its steps.
+fn Ctx.steps_of(ctx: Ctx, ask: daemon.titles.PlayTitle) -> Vec<str> needs { Served } {
+    let notes: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    let _ = daemon.titles.play(ctx, ask, { step => jot(notes, step_text(step)) })
+    std.sync.Mutex.into_inner(move notes)
+}
+
+fn title_ask(video: str) -> daemon.titles.PlayTitle fails { core.Error } { daemon.titles.PlayTitle { video: core.VideoRef.parse(video)?, player: .External, plays: core.Plays.browser() } }
+
+/// Plays a title as `POST /api/title/play` does, and answers its steps.
+fn Ctx.titled(ctx: Ctx, video: str, pin: Option<daemon.fake.TorrentFile>, replace: Option<daemon.fake.TorrentFile>) -> Vec<str> needs { Served } fails { core.Error } {
+    ctx.steps_of(daemon.titles.PlayTitle {
+        pin: match pin { .Some(t) => .Some(.Torrent(t.info_hash.id())), .None => .None }, replace: match replace { .Some(t) => .Some(t.info_hash.id()), .None => .None }, ..title_ask(video)?
+    })
+}
+
+fn end_of(steps: Vec<str>) -> str { if steps.is_empty() { "" } else { steps[steps.len() - 1].clone() } }
+
+/// Plays `t` into the downloads folder as the source of `title`, and answers the hold on it.
+fn Ctx.here_for(ctx: Ctx, r: Rig, t: daemon.fake.TorrentFile, title: str) -> u64 fails { core.Error } {
+    let started: Result<(core.Job, u64), core.Error> = ctx.hub.with { h => try r.play_for(h, t, title) }
+    started?.1
+}
+
+fn Ctx.all_are(ctx: Ctx, wanted: Vec<str>) -> Vec<core.Job> needs { std.sys.Clock, std.sys.Stdio } { ctx.hub.with { h => h.until_all(wanted) } }
+
+/// Each download's ID and state, sorted by ID.
+fn Ctx.stand(ctx: Ctx) -> Vec<str> fails { core.Error } {
+    let all = ["${short(j.id)} ${j.status.name()}" for j in ctx.jobs([])?]
+    all.sort()
+    all
+}
+
+/// What the engine answers the command line's `request`, after any steps.
+fn final_reply(ctx: Ctx, request: core.Request) -> core.Response needs { Served } {
+    let all = frames(ctx, request)
+    let read: Option<core.Response> = if all.is_empty() { .None } else { try core.json.decode<core.Response>(all[all.len() - 1]) }
+    read ?? core.Response.Error { error: core.Error.internal("no reply") }
+}
+
+fn title_request(source: Option<str>) -> core.TitleRequest fails { core.Error } { core.TitleRequest { video: core.VideoRef.parse("tt0063350")?, source: source.clone() } }
+
+/// Every step of a play that finds `name` on this machine, from `short`.
+fn plays_from_here(name: str, short: str) -> Vec<str> {
+    ["resolved tt0063350 Night of the Living Dead", "trying 1 of 1 $name", "check file_list", "check start", "check first_bytes", "playing tt0063350 $short file 0 at null"]
+}
+
+const NO_LIST: str = "{\"reason\":\"no_file_list\",\"waited_s\":1,\"text\":\"no peer sent its file list in 1s\"}"
+const NO_BYTES: str = "{\"reason\":\"no_data\",\"waited_s\":1,\"text\":\"no data arrived in 1s\"}"
+const NOT_VIDEO: str = "{\"reason\":\"no_video\",\"text\":\"none of its files is the video\"}"
+
+fn got_past_a_folder(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let night = of_night(swarm)
+    let theirs = "${r.downloads()}/Night.of.the.Living.Dead.1968.1080p.WEB.x264"
+    put_file("$theirs/Night.1968.1080p.mp4", "the person's own film")
+    let steps = ctx.steps_of(daemon.titles.PlayTitle { to: .Folder(.None), ..title_ask("tt0063350")? })
+    let said = "$theirs already exists, and playing a title writes only where nothing is"
+    let error = "{\"code\":\"path_conflict\",\"message\":\"$said\",\"hint\":\"move it away, or run torrential get a3a3a3 to download this torrent yourself\",\"details\":{\"paths\":[\"$theirs\"]}}"
+    alike([s.clone() for s in steps if s.starts_with("skipped a3a3a3")], ["skipped a3a3a3 {\"reason\":\"failed\",\"error\":$error,\"text\":\"$said\"}"])
+    alike([end_of(steps)], ["playing tt0063350 a4a4a4 file 0 at null"])
+    // The source in the way never became a download.
+    let left = ctx.hub.with { h => h.until("the other trials are gone", { jobs => jobs.len() == 1 }) }
+    expect(left[0].id == night[3].info_hash.id())
+    alike(contents(theirs), ["Night.1968.1080p.mp4: the person's own film"])
+}
+
+test "title play: getting one skips a source whose folder already exists and gets the next" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { got_past_a_folder(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn got_past_a_shut_folder(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    // Root sees into a folder that is shut.
+    if host.uid() == 0 { return }
+    let night = of_night(swarm)
+    let theirs = "${r.downloads()}/Night.of.the.Living.Dead.1968.1080p.WEB.x264"
+    put_file("$theirs/Night.1968.1080p.mp4", "the person's own film")
+    mode(r.downloads(), 0o000)
+    let steps = ctx.steps_of(daemon.titles.PlayTitle { to: .Folder(.None), pin: .Some(.Torrent(night[2].info_hash.id())), ..title_ask("tt0063350")? })
+    mode(r.downloads(), 0o755)
+    let said = "cannot see whether $theirs exists, and playing a title writes only where nothing is: Permission denied (os error 13)"
+    expect(steps.len() > 2)
+    let skipped = steps[steps.len() - 2].clone()
+    if !(skipped.contains("\"reason\":\"failed\"") && skipped.contains("\"code\":\"path_conflict\",\"message\":\"$said\"")) { alike([skipped], [said]) }
+    expect(end_of(steps).starts_with("failed "))
+    expect(ctx.jobs([])?.is_empty())
+    alike(contents(theirs), ["Night.1968.1080p.mp4: the person's own film"])
+}
+
+test "title play: getting one skips a source when the disk cannot say that its path is free" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { got_past_a_shut_folder(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn plain_until_played(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let id = of_night(swarm)[3].info_hash.id()
+    match final_reply(ctx, .GetTitle { title: title_request(.Some("a4a4a4"))? }) { .GetTitle { reply, .. } => expect(reply.job.id == id), other => alike(["$other"], ["a title"]) }
+    expect(!swarm.streamed(id))
+    match final_reply(ctx, .PlayTitle { title: title_request(.Some("a4a4a4"))? }) { .PlayTitle { reply, .. } => expect(reply.job.id == id), other => alike(["$other"], ["a title"]) }
+    expect(swarm.streamed(id))
+}
+
+test "title play: one downloaded with get comes in plain order until it is played" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { plain_until_played(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn quietly(ctx: Ctx, ask: daemon.titles.PlayTitle, notes: std.sync.Mutex<Vec<str>>) needs { Served } {
+    let _ = daemon.titles.play(ctx, ask, { step => jot(notes, step_text(step)) })
+}
+
+/// Plays `ask` until its caller has `left`. A cancelled task takes its whole scope along, so each play has a scope of its own.
+fn until_gone_away(ctx: Ctx, ask: daemon.titles.PlayTitle, notes: std.sync.Mutex<Vec<str>>, left: std.sync.Mutex<bool>) needs { Served } {
+    scope {
+        let playing = fork { quietly(ctx, ask, notes) }
+        while !left.with({ mut l => l }) { nap(10) }
+        std.tasks.Task.cancel(move playing)
+    }
+}
+
+fn until_said(notes: std.sync.Mutex<Vec<str>>, step: str) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10 * SECOND
+    while !notes.with({ mut n => n.contains(step) }) { expect(std.sys.Clock.now() < deadline); nap(10) }
+}
+
+fn two_plays_leave(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let film = of_night(swarm)[3].clone()
+    let ask = daemon.titles.PlayTitle { pin: .Some(.Torrent(film.info_hash.id())), ..title_ask("tt0063350")? }
+    let (one, two) = (std.sync.Mutex.new<Vec<str>>([]), std.sync.Mutex.new<Vec<str>>([]))
+    let (first_left, second_left) = (std.sync.Mutex.new<bool>(false), std.sync.Mutex.new<bool>(false))
+    let folder = r.folder_of(film)
+    let there: Vec<str> = ["night_of_the_living_dead", "night_of_the_living_dead/night_of_the_living_dead.mp4"]
+    scope {
+        let first = fork { until_gone_away(ctx, ask, one, first_left) }
+        until_said(one, "check first_bytes")
+        let second = fork { until_gone_away(ctx, ask, two, second_left) }
+        until_said(two, "check first_bytes")
+        put_file("$folder/${there[1]}", "payload")
+
+        first_left.with { mut left => left = true }
+        first.join_ok()
+        settled()
+        // The file written above is checked before the download goes on, and a slow machine is still checking here.
+        let _ = ctx.all_are(["downloading"])
+        alike(tree(folder), there)
+
+        second_left.with { mut left => left = true }
+        second.join_ok()
+        let _ = ctx.all_are(["paused"])
+    }
+    settled()
+    expect(ctx.hub.with({ h => h.states() }) == ["paused"])
+    alike(tree(folder), there)
+    let _ = std.sync.Mutex.into_inner(move one)
+    let _ = std.sync.Mutex.into_inner(move two)
+    let _ = std.sync.Mutex.into_inner(move first_left)
+    let _ = std.sync.Mutex.into_inner(move second_left)
+}
+
+test "title play: one that goes away leaves the source another play tests, and the last to go stops it" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(0, { root, swarm => serve(root, Setting { timing: WHOLE_BUDGET }, swarm, Exposure {}, { r, ctx => went(try { two_plays_leave(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn harbor_pack() -> daemon.fake.TorrentFile {
+    made(0xb1, "Harbor.Lights.S01.1080p.WEB.x264", [
+        ("Harbor.Lights.S01E01.1080p.WEB.x264.mp4", 900 * MI), ("Harbor.Lights.S01E02.1080p.WEB.x264.mp4", 900 * MI), ("Harbor.Lights.S01E02.1080p.WEB.x264.srt", 40_000),
+        ("Harbor.Lights.S01E03.1080p.WEB.x264.mp4", 900 * MI),
+    ])
+}
+
+fn pack_search() -> daemon.fake.Search {
+    let other = made(0xb2, "Harbor.Lights.S02E01.1080p.WEB.x264", [("Harbor.Lights.S02E01.mp4", 900 * MI)])
+    at_once([listing_of(other, "knaben", .Some(30)), listing_of(harbor_pack(), "knaben", .Some(20))], ["knaben"])
+}
+
+fn from_a_pack(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    swarm.publish(harbor_pack())
+    alike(ctx.titled("tt9999901:1:2", .None, .None)?, [
+        "resolved tt9999901:1:2 Harbor Lights", "searched 1", "trying 1 of 1 Harbor.Lights.S01.1080p.WEB.x264", "check file_list", "check start", "check first_bytes",
+        "playing tt9999901:1:2 b1b1b1 file 1 at null",
+    ])
+    let job = ctx.job(harbor_pack().info_hash.id())?
+    expect(job.selection == .Patterns(["Harbor.Lights.S01E02.1080p.WEB.x264.mp4", "Harbor.Lights.S01E02.1080p.WEB.x264.srt"]))
+    alike([match job.title { .Some(l) => "${l.title.text()} ${l.span.text()}", .None => "" }], ["tt9999901 s1"])
+}
+
+test "title play: an episode in a season pack plays the file whose name reads as it" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(pack_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { from_a_pack(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn here_first(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let _ = ctx.here_for(r, of_night(swarm)[3], "tt0063350")?
+    alike(ctx.titled("tt0063350", .None, .None)?, plays_from_here("night_of_the_living_dead", "a4a4a4"))
+    expect(made_up.with { s => s.searches() } == 0)
+}
+
+test "title play: a download here that holds the film plays before any search" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { here_first(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn interface_down(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let _ = ctx.here_for(r, of_night(swarm)[3], "tt0063350")?
+    let _ = ctx.all_are(["done"])
+    swarm.interface("wg0", false)
+    let deadline = std.sys.Clock.now() + 10 * SECOND
+    while ctx.waiting_for()?.is_none() { expect(std.sys.Clock.now() < deadline); nap(10) }
+    alike(ctx.titled("tt0063350", .None, .None)?, plays_from_here("night_of_the_living_dead", "a4a4a4"))
+    alike(ctx.titled("tt0100258", .None, .None)?, [
+        "resolved tt0100258 Night of the Living Dead"
+        "failed network_unavailable: torrential is waiting for wg0, the torrent_interface in config.yaml, to come up []"
+    ])
+    // No source was looked for or tried.
+    expect(made_up.with { s => s.searches() } == 0 && ctx.jobs([])?.len() == 1)
+}
+
+test "title play: while the torrent interface is down one fails at once unless its film is here" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { interface_down(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn without_catalog_search(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let film = of_night(swarm)[3].clone()
+    let _ = ctx.here_for(r, film, "tt0063350")?
+    ctx.played(film.info_hash.id())?
+    alike(ctx.titled("tt0063350", .None, .None)?, plays_from_here("night_of_the_living_dead", "a4a4a4"))
+    // A title with no download here needs the search.
+    alike(ctx.titled("tt0100258", .None, .None)?, ["resolved tt0100258 Night of the Living Dead", "failed fetch_failed: cannot search IMDb or Cinemeta: no network []"])
+    expect(made_up.with { s => s.searches() } == 0)
+}
+
+test "title play: one whose download is here plays while the catalog search is unreachable" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(false), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { without_catalog_search(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn stopped_waits(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let _ = ctx.here_for(r, of_night(swarm)[2], "tt0063350")?
+    let _ = ctx.all_are(["error"])
+    alike(ctx.titled("tt0063350", .None, .None)?[0..3].to_vec(), ["resolved tt0063350 Night of the Living Dead", "searched 4", "trying 1 of 4 Night.of.the.Living.Dead.1968.1080p.WEB.x264"])
+}
+
+test "title play: a download here that stopped on an error waits for the search" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { stopped_waits(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn held_film() -> daemon.fake.TorrentFile { made(0xb7, "Night.of.the.Living.Dead.1968.1080p.WEB.x264", [("Night.1968.1080p.mp4", 3 * GI)]) }
+
+/// Keeps the engine's state from being written from just before the file list arrives until after a play gives up on one.
+fn hold_up(root: str, swarm: daemon.fake.Swarm) needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 20 * SECOND
+    while swarm.held() == 0 { expect(std.sys.Clock.now() < deadline); nap(10) }
+    while_locked(root, { =>
+        swarm.let_go()
+        nap(700)
+    })
+}
+
+fn slow_disk(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    swarm.publish(held_film())
+    swarm.hold(.Metadata)
+    let played: Result<Vec<str>, core.Error> = .Ok([])
+    scope {
+        let slow = fork { hold_up(r.root, swarm) }
+        played = try ctx.titled("tt0063350", .None, .None)
+        slow.join_ok()
+    }
+    alike(played?, [
+        "resolved tt0063350 Night of the Living Dead", "searched 1", "trying 1 of 1 Night.of.the.Living.Dead.1968.1080p.WEB.x264", "check file_list", "check start", "check first_bytes",
+        "playing tt0063350 b7b7b7 file 0 at null",
+    ])
+}
+
+test "title play: a source whose file list arrives in time plays while a slow disk holds up the engine" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(at_once([listing_of(held_film(), "knaben", .Some(40))], ["knaben"]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { slow_disk(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn quick_and_dead() -> Vec<daemon.fake.TorrentFile> {
+    [made(0xc1, "Night.of.the.Living.Dead.1968.DVDRip.x264", [("Night.1968.mp4", 700 * MI)]), made(0xc2, "Night.of.the.Living.Dead.1968.1080p.WEB.x264", [("Night.1968.1080p.mp4", 3 * GI)])]
+}
+
+fn lawful_search() -> daemon.fake.Search {
+    let t = quick_and_dead()
+    daemon.fake.Search.scripted([listing_of(t[0], "archive.org", .None), listing_of(t[1], "knaben", .Some(40))], [
+        daemon.fake.Source { name: "archive.org", after_ms: 0 }, daemon.fake.Source { name: "knaben", after_ms: 300 }, daemon.fake.Source { name: "nyaa", after_ms: 5000 },
+    ], std.BTreeMap.new<str, Vec<u8>>())
+}
+
+fn lawful_first(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    swarm.publish(quick_and_dead()[1])
+    let started = std.sys.Clock.now()
+    alike(ctx.titled("tt0063350", .None, .None)?, [
+        "resolved tt0063350 Night of the Living Dead", "searched 1", "trying 1 of 1 Night.of.the.Living.Dead.1968.DVDRip.x264", "check file_list", "skipped c1c1c1 $NO_LIST",
+        "trying 2 of 2 Night.of.the.Living.Dead.1968.1080p.WEB.x264", "check file_list", "check start", "check first_bytes", "playing tt0063350 c2c2c2 file 0 at null",
+    ])
+    expect(std.sys.Clock.now() - started < 4 * SECOND)
+}
+
+test "title play: one starts on a lawful catalog at once and does not wait for a slow index" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(lawful_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { lawful_first(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn four_sizes() -> Vec<daemon.fake.TorrentFile> {
+    let sizes: Vec<(u8, str)> = [(0xd1, "480p"), (0xd2, "576p"), (0xd3, "720p"), (0xd4, "1080p")]
+    [made(s.0, "Night.of.the.Living.Dead.1968.${s.1}.WEB.x264", [("Night.1968.mp4", GI)]) for s in sizes]
+}
+
+fn dead_swarms(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    swarm.publish(four_sizes()[3])
+    let started = std.sys.Clock.now()
+    let steps = ctx.titled("tt0063350", .None, .None)?
+    let took = std.sys.Clock.now() - started
+    alike(steps, [
+        "resolved tt0063350 Night of the Living Dead", "searched 4", "trying 1 of 4 Night.of.the.Living.Dead.1968.480p.WEB.x264", "check file_list", "skipped d1d1d1 $NO_LIST",
+        "trying 2 of 4 Night.of.the.Living.Dead.1968.576p.WEB.x264", "check file_list", "skipped d2d2d2 $NO_LIST", "trying 3 of 4 Night.of.the.Living.Dead.1968.720p.WEB.x264", "check file_list",
+        "skipped d3d3d3 $NO_LIST", "trying 4 of 4 Night.of.the.Living.Dead.1968.1080p.WEB.x264", "check file_list", "check start", "check first_bytes", "playing tt0063350 d4d4d4 file 0 at null",
+    ])
+    expect(took < 2 * SECOND)
+}
+
+test "title play: three dead swarms in a row cost one wait for a file list" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(at_once([listing_of(t, "knaben", .Some(40)) for t in four_sizes()], ["knaben"]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting { timing: daemon.titles.Timing { file_list: SECOND, ..TIMING } }, swarm, Exposure {}, { r, ctx => went(try { dead_swarms(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn paused_again(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let film = of_night(swarm)[2].clone()
+    ctx.hub.with { h => went(try {
+        let _ = r.get(h, by_file(film), [])?
+        expect(h.pause([named(film)])? == [("a3a3a3", "paused")])
+    }) }
+    alike(ctx.titled("tt0063350", .Some(film), .None)?[1..7].to_vec(), [
+        "searched 4", "trying 1 of 1 Night.of.the.Living.Dead.1968.1080p.WEB.x264", "check file_list", "check start", "check first_bytes", "skipped a3a3a3 $NO_BYTES",
+    ])
+    alike(ctx.stand()?, ["a3a3a3 paused"])
+}
+
+test "title play: a paused download a trial resumes is paused again when it does not start" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { paused_again(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn replaced(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let night = of_night(swarm)
+    swarm.withhold(night[2].info_hash.id(), 0)
+    alike([end_of(ctx.titled("tt0063350", .None, .None)?)], ["playing tt0063350 a3a3a3 file 0 at null"])
+    // The sources that failed a moment ago go last.
+    alike(ctx.titled("tt0063350", .None, .Some(night[2].clone()))?, [
+        "resolved tt0063350 Night of the Living Dead", "searched 4", "trying 1 of 3 night_of_the_living_dead", "check file_list", "check start", "check first_bytes",
+        "playing tt0063350 a4a4a4 file 0 at null",
+    ])
+    alike(ctx.stand()?, ["a3a3a3 paused", "a4a4a4 downloading"])
+}
+
+test "title play: replace plays another source and then pauses the one that stalled" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(100 * MI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { replaced(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+const NIGHT_LINK: str = "https://archive.org/download/night_of_the_living_dead/night_of_the_living_dead_archive.torrent"
+
+fn linked_pair() -> Vec<daemon.fake.TorrentFile> {
+    [made(0xe3, "night_of_the_living_dead", [("night_of_the_living_dead.mp4", 700 * MI)]), made(0xe4, "Night.of.the.Living.Dead.1968.720p.x264", [("Night.1968.720p.mp4", 2 * GI)])]
+}
+
+/// `t` as an index lists it that gives only the link of its .torrent file.
+fn by_link(t: daemon.fake.TorrentFile, n: u8, source: str, seeders: Option<u32>) -> core.Release {
+    core.Release { id: .Locator([n; 20]), magnet: .None, torrent_url: .Some(NIGHT_LINK), ..listing_of(t, source, seeders) }
+}
+
+/// A search that also serves the .torrent file of `t` at that link.
+fn link_search(catalog: Vec<core.Release>, t: daemon.fake.TorrentFile) -> daemon.fake.Search {
+    let s = at_once(catalog, ["knaben", "archive.org"])
+    s.serve_torrent(NIGHT_LINK, t.bytes())
+    s
+}
+
+fn pinned_by_link(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    for t in linked_pair() { swarm.publish(t) }
+    let ask = daemon.titles.PlayTitle { pin: .Some(.Locator([0xef; 20])), ..title_ask("tt0063350")? }
+    alike([end_of(ctx.steps_of(ask))], ["playing tt0063350 e3e3e3 file 0 at null"])
+    // Listed as the download it is now.
+    alike([end_of(ctx.steps_of(ask))], ["playing tt0063350 e3e3e3 file 0 at null"])
+}
+
+test "title play: a release pinned by the ID it was found as plays again once it downloads here" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(link_search([listing_of(linked_pair()[1], "knaben", .Some(40)), by_link(linked_pair()[0], 0xef, "archive.org", .None)], linked_pair()[0]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(100 * MI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { pinned_by_link(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn stalled_pair() -> Vec<daemon.fake.TorrentFile> {
+    [made(0xe1, "Night.of.the.Living.Dead.1968.1080p.WEB.x264", [("Night.1968.1080p.mp4", 3 * GI)]), made(0xe2, "night_of_the_living_dead", [("night_of_the_living_dead.mp4", 700 * MI)])]
+}
+
+fn stalled_by_link(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    for t in stalled_pair() { swarm.publish(t) }
+    let stalled = stalled_pair()[0].clone()
+    // Played for the film by its torrent, so no listing names it until its .torrent file is read.
+    let _ = ctx.here_for(r, stalled, "tt0063350")?
+    ctx.played(stalled.info_hash.id())?
+    alike(ctx.titled("tt0063350", .None, .Some(stalled))?, [
+        "resolved tt0063350 Night of the Living Dead", "searched 2", "trying 1 of 2 Night.of.the.Living.Dead.1968.1080p.WEB.x264", "check file_list",
+        "skipped ueeeee {\"reason\":\"stalled\",\"text\":\"it stalled\"}", "trying 2 of 2 night_of_the_living_dead", "check file_list", "check start", "check first_bytes",
+        "playing tt0063350 e2e2e2 file 0 at null",
+    ])
+    alike(ctx.stand()?, ["e1e1e1 paused", "e2e2e2 downloading"])
+}
+
+test "title play: replace skips a release whose .torrent file turns out to be the stalled download" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(link_search([by_link(stalled_pair()[0], 0xee, "knaben", .Some(40)), listing_of(stalled_pair()[1], "archive.org", .None)], stalled_pair()[0]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(100 * MI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { stalled_by_link(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn linked_film() -> daemon.fake.TorrentFile { made(0xe3, "Night.of.the.Living.Dead.1968.1080p.WEB.x264", [("Night.1968.1080p.mp4", 2 * GI)]) }
+
+fn listed_once(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    swarm.publish(linked_film())
+    alike([end_of(ctx.titled("tt0063350", .None, .None)?)], ["playing tt0063350 e3e3e3 file 0 at null"])
+    match reply_to(ctx, .Sources { video: core.VideoRef.parse("tt0063350")? }) {
+        .Sources { sources } => alike(["${r.id.text()[0..6]} ${r.name} ${r.sources}" for r in sources.result.releases], ["e3e3e3 Night.of.the.Living.Dead.1968.1080p.WEB.x264 [knaben]"]),
+        other => alike(["$other"], ["sources"]),
+    }
+    // A source named by the ID it was listed under before its download plays.
+    match final_reply(ctx, .PlayTitle { title: title_request(.Some("uededed"))? }) {
+        .PlayTitle { reply, .. } => expect(reply.job.id == linked_film().info_hash.id()),
+        other => alike(["$other"], ["a title"]),
+    }
+}
+
+test "title play: a download found by its .torrent link is listed once and still answers to that ID" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(link_search([by_link(linked_film(), 0xed, "knaben", .Some(40))], linked_film()), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(100 * MI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { listed_once(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn nothing_else(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let film = of_night(swarm)[3].clone()
+    alike([end_of(ctx.titled("tt0063350", .None, .None)?)], ["playing tt0063350 a4a4a4 file 0 at null"])
+    let id = film.info_hash.id()
+    let _ = ctx.hub.with { h => h.until("it is past its check", { jobs => [j.status.name() for j in jobs if j.id == id] == ["downloading"] }) }
+    let before = ctx.job(id)?
+    let tried = [core.json.encode(t) for t in ["a1a1a1 $NO_LIST", "a2a2a2 $NOT_VIDEO", "a3a3a3 $NO_BYTES"]]
+    alike([end_of(ctx.titled("tt0063350", .None, .Some(film))?)], ["failed no_source: no other source of Night of the Living Dead (1968) plays now [${core.text.join(tried, ", ")}]"])
+    let after = ctx.job(id)?
+    expect(after.status.name() == before.status.name() && after.selection == before.selection && after.title == before.title)
+    let _ = ctx.hub.with { h => h.until("the trials it made are gone", { jobs => jobs.len() == 1 }) }
+}
+
+test "title play: replace with no other source fails and leaves the stalled download alone" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(100 * MI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { nothing_else(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn pinned_only(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let film = of_night(swarm)[2].clone()
+    alike(ctx.titled("tt0063350", .Some(film), .None)?, [
+        "resolved tt0063350 Night of the Living Dead", "searched 4", "trying 1 of 1 Night.of.the.Living.Dead.1968.1080p.WEB.x264", "check file_list", "check start", "check first_bytes",
+        "skipped a3a3a3 $NO_BYTES", "failed no_source: this source of Night of the Living Dead (1968) does not play now [${core.json.encode("a3a3a3 $NO_BYTES")}]",
+    ])
+    let _ = ctx.all_are([])
+}
+
+test "title play: a pinned source that fails is the only one tried" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { pinned_only(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn archived() -> daemon.fake.TorrentFile { made(0xb1, "night_of_the_living_dead", [("night_of_the_living_dead.mp4", 700 * MI)]) }
+
+fn kept_torrent(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let film = archived()
+    swarm.publish(film)
+    alike([end_of(ctx.titled("tt0063350", .None, .None)?)], ["playing tt0063350 b1b1b1 file 0 at null"])
+    let _ = ctx.remove([named(film)], false)?
+    let _ = ctx.all_are([])
+    alike([end_of(ctx.titled("tt0063350", .None, .None)?)], ["playing tt0063350 b1b1b1 file 0 at null"])
+    // The second play reads the .torrent file the first one fetched.
+    alike(made_up.with { s => s.fetched() }, [NIGHT_LINK])
+}
+
+test "title play: it reads the .torrent file the engine kept from an earlier fetch" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(link_search([core.Release { magnet: .None, torrent_url: .Some(NIGHT_LINK), ..listing_of(archived(), "archive.org", .None) }], archived()), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { kept_torrent(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn own_folder(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let film = of_night(swarm)[3].clone()
+    let theirs = "${r.downloads()}/night_of_the_living_dead/night_of_the_living_dead.mp4"
+    put_file(theirs, "the person's own film")
+    alike([end_of(ctx.titled("tt0063350", .Some(film.clone()), .None)?)], ["playing tt0063350 a4a4a4 file 0 at null"])
+    let job = ctx.job(film.info_hash.id())?
+    expect(job.dir == r.folder_of(film) && job.place == core.Place.Plays)
+    expect(read(theirs) == "the person's own film")
+}
+
+test "title play: one downloads into a folder of its own and leaves a folder of the same name alone" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting { timing: WHOLE_BUDGET }, swarm, Exposure {}, { r, ctx => went(try { own_folder(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}
+
+fn stalled_folder(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
+    let film = of_night(swarm)[3].clone()
+    let plays = "${r.root}/plays"
+    FakeDisk.stall(plays)
+    let steps = ctx.titled("tt0063350", .Some(film.clone()), .None)?
+    alike(steps[0..5].to_vec(), ["resolved tt0063350 Night of the Living Dead", "searched 4", "trying 1 of 1 night_of_the_living_dead", "check file_list", "check start"])
+    let waiting = "torrential is waiting for access to ${r.folder_of(film)}"
+    if !(steps[5].starts_with("skipped a4a4a4") && steps[5].contains(waiting)) { alike([steps[5].clone()], [waiting]) }
+    FakeDisk.let_go(plays)
+}
+
+test "title play: one says it waits for a plays folder that does not answer" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { stalled_folder(r, ctx, swarm, made_up)? }) })? })?
+        } })?
+    }
+}

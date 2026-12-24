@@ -1,0 +1,400 @@
+/// Merges what each source listed into releases, filters them, and ranks them.
+namespace search
+
+const MAX_TRACKERS: u64 = 32
+
+/// One source's answer to one query.
+pub struct Run { pub source: SourceMeta, pub answer: Answer, pub elapsed_ms: u32 }
+
+pub enum Answer { Fresh(Vec<Observation>), Cached(Vec<Observation>), Failed(Failure) }
+
+/// The rows the query's words match, or None when most match none of them, as when an API answers another
+/// question.
+pub fn vet(terms: Terms, move rows: Vec<Observation>) -> Option<Vec<Observation>> {
+    let all = rows.len()
+    let kept: Vec<Observation> = Vec.with_capacity(all)
+    for o in move rows { if terms.is_relevant(o.name) { kept.push(move o) } }
+    if (all - kept.len()) * 2 > all { .None } else { .Some(kept) }
+}
+
+/// A release with its links as they are, and the private source its `.torrent` link came from.
+pub struct Linked { pub release: core.Release, pub source: Option<str> }
+
+pub struct Assembled { pub result: core.SearchResult, pub linked: Vec<Linked> }
+
+/// The search's answer, or a failure when no source answered.
+pub fn assemble(query: core.SearchQuery, profile: core.Profile, terms: Terms, runs: Vec<Run>, elapsed_ms: u32) -> Assembled fails { core.Error } {
+    let out = merged(query, profile, terms, runs, elapsed_ms)
+    for r in out.result.sources { if r.outcome.is_ok() { return out } }
+    fail all_failed(out.result.sources)
+}
+
+fn earlier(a: Run, b: Run) -> Ordering {
+    if a.source.authority != b.source.authority { a.source.authority.cmp(b.source.authority) } else { std.text.cmp(a.source.name, b.source.name) }
+}
+
+pub fn merged(query: core.SearchQuery, profile: core.Profile, terms: Terms, runs: Vec<Run>, elapsed_ms: u32) -> Assembled {
+    let order: Vec<u64> = [i for i in 0..runs.len()]
+    order.sort_by({ a, b => earlier(runs[a], runs[b]) })
+    let sources: Vec<core.SourceReport> = []
+    let sightings: Vec<Sighting> = []
+    let from: u64 = 0
+    for i in 0..order.len() {
+        match runs[order[i]].answer {
+            .Fresh(rows) | .Cached(rows) => for n in 0..rows.len() { sightings.push(Sighting { source: runs[order[i]].source, row: rows[n] }) },
+            .Failed(_) => {}
+        }
+        if i + 1 == order.len() || runs[order[i + 1]].source.name != runs[order[i]].source.name {
+            sources.push(report(runs, order[from..i + 1]))
+            from = i + 1
+        }
+    }
+    let hidden_adult: u32 = 0
+    let kept = filter(move merge(sightings, terms), query, mut hidden_adult)
+    rank(mut kept, query.sort, profile)
+    let total = clamp_u32(kept.len())
+    if kept.len() > query.limit.to_u64() { kept.truncate(query.limit.to_u64()) }
+    for i in 0..kept.len() { kept[i].link(sightings) }
+    let releases: Vec<core.Release> = [c.shown() for c in kept]
+    let asked = query.clone()
+    asked.profile = profile.clone()
+    let linked: Vec<Linked> = Vec.with_capacity(kept.len())
+    for c in move kept {
+        let Candidate { release, private_url, .. } = move c
+        linked.push(Linked { release, source: private_url })
+    }
+    Assembled { result: core.SearchResult { query: asked, releases, total, hidden_adult, sources, elapsed_ms }, linked }
+}
+
+fn clamp_u32(n: u64) -> u32 { if n > 0xFFFF_FFFF { 0xFFFF_FFFF } else { n.to_u32() } }
+
+fn outcome_of(run: Run) -> core.Outcome {
+    match run.answer {
+        .Fresh(rows) => .Ok { results: clamp_u32(rows.len()) },
+        .Cached(rows) => .Cached { results: clamp_u32(rows.len()) },
+        .Failed(failure) => failure.outcome(),
+    }
+}
+
+/// One source's report over its runs, one for each of a title's queries.
+fn report(runs: Vec<Run>, at: [u64]) -> core.SourceReport {
+    let outcome = outcome_of(runs[at[0]])
+    let elapsed_ms = runs[at[0]].elapsed_ms
+    for i in 1..at.len {
+        outcome = joined_outcome(outcome, outcome_of(runs[at[i]]))
+        elapsed_ms = std.num.max<u32>(elapsed_ms, runs[at[i]].elapsed_ms)
+    }
+    core.SourceReport { source: runs[at[0]].source.name.clone(), outcome, elapsed_ms }
+}
+
+/// Two runs of one source as one outcome. Their rows add up, fresh wins over cached, and an answer wins over a
+/// failure. Of two failures, the first says why.
+fn joined_outcome(first: core.Outcome, then: core.Outcome) -> core.Outcome {
+    if !then.is_ok() { return first.clone() }
+    if !first.is_ok() { return then.clone() }
+    let results = clamp_u32(answered(first) + answered(then))
+    if first is .Cached { .. } && then is .Cached { .. } { .Cached { results } } else { .Ok { results } }
+}
+
+fn answered(o: core.Outcome) -> u64 { match o { .Ok { results } | .Cached { results } => results.to_u64(), _ => 0 } }
+
+fn all_failed(sources: Vec<core.SourceReport>) -> core.Error {
+    let names: Vec<str> = [r.source.clone() for r in sources]
+    core.Error.new(.ProvidersUnavailable, "all sources failed (${core.text.join(names, ", ")})")
+        .hinted("check the network connection, or retry with a longer --timeout")
+        .detailed(core.Details { sources: .Some(sources.clone()) })
+}
+
+struct Candidate {
+    /// Its magnet link is missing until `link`.
+    release: core.Release
+    /// The sightings it came from.
+    group: Vec<u64>
+    hash: Option<core.InfoHash>
+    private_url: Option<str>
+    /// The trackers came from a private source and carry the user's passkey.
+    private_trackers: bool
+    /// The page link came from a private source, which may put a passkey in it.
+    private_info: bool
+    relevance: Relevance
+    extra_words: u16
+    /// A trailer, a clip, or another extra, by a word the query does not hold.
+    extra: bool
+    downloads: Option<u64>
+    lawful: bool
+    quality: core.Quality
+    resolution: Option<core.Resolution>
+    arches: Vec<core.Arch>
+    spoken: core.Spoken
+    /// Set only in a title's search, for a release of the wanted title.
+    title: Option<TitleFit> = .None
+    /// The video files its catalog lists, in a title's search.
+    videos: Vec<VideoFile>
+    /// Its place among the others, as `rank` compares them.
+    key: Vec<u64> = []
+}
+
+/// How a release of the wanted title plays here. Its span is in `release.span`.
+struct TitleFit {
+    swarm: core.Swarm
+    audio: Audio
+    /// Other titles share the name and this release names no year.
+    undated: bool
+    /// Mbit/s per film or episode. None when the size or the runtime is unknown.
+    mbps: Option<f64>
+    /// Words in the name beyond the title, its year, and tags, as an alternate version has.
+    other_words: u64
+}
+
+/// Gives the release its magnet link. Only the releases a search shows need one.
+fn Candidate.link(mut c: Candidate, sightings: Vec<Sighting>) {
+    let any_public = c.group.any { i => sightings[i].source.public }
+    let trackers: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in c.group { if sightings[i].source.public || !any_public { for t in sightings[i].row.trackers { let _ = trackers.insert(t.clone()) } } }
+    let shared: Vec<str> = trackers.to_vec_cloned()
+    if shared.len() > MAX_TRACKERS { shared.truncate(MAX_TRACKERS) }
+    c.release.magnet = match c.hash { .Some(h) => .Some(build_magnet(h, c.release.name, shared)), .None => .None }
+    c.private_trackers = !any_public && !shared.is_empty()
+}
+
+/// The release without what a private source may have put a key in.
+priv fn Candidate.shown(c: Candidate) -> core.Release {
+    let release = c.release.clone()
+    if c.private_url.is_some() { release.torrent_url = .None }
+    if c.private_trackers {
+        release.magnet = match c.hash { .Some(h) => .Some(build_magnet(h, release.name, [])), .None => .None }
+    }
+    if c.private_info { release.info_url = .None }
+    release
+}
+
+/// One source's row.
+struct Sighting { source: view SourceMeta, row: view Observation }
+
+fn merge(sightings: Vec<Sighting>, terms: Terms) -> Vec<Candidate> {
+    // A torrent listed by its v2 hash alone joins the listing that gives both.
+    let aliases: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for s in sightings {
+        if s.row.identity is .Hash { hash: .Hybrid { v1, v2 }, .. } {
+            let id = std.enc.hex_str(v1)
+            let alias = core.InfoHash.V2(v2).id().hex()
+            let known: Option<str> = aliases.get_cloned(alias)
+            let least = match known { .Some(k) => if std.text.cmp(k, id) is .Less { k } else { id }, .None => id }
+            aliases.insert(alias, least)
+        }
+    }
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let ids: Vec<core.ReleaseId> = []
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..sightings.len() {
+        let id: core.ReleaseId = match sightings[i].row.identity {
+            .Hash { hash, .. } => {
+                let known: Option<str> = aliases.get_cloned(hash.id().hex())
+                let alias: Option<core.TorrentId> = match known { .Some(k) => core.TorrentId.of_hex(k), .None => .None }
+                .Torrent(alias ?? hash.id())
+            }
+            .Locator { torrent_url } => .Locator(sha1(std.bytes.of_str(torrent_url))),
+        }
+        let place: Option<u64> = places.get_cloned(id.text())
+        match place {
+            .Some(at) => groups[at].push(i),
+            .None => {
+                places.insert(id.text(), groups.len())
+                ids.push(id)
+                groups.push([i])
+            }
+        }
+    }
+    [combine(ids[g], sightings, groups[g], terms) for g in 0..groups.len()]
+}
+
+/// The value the source with the least authority gives, and of several the least.
+fn first_of<T: Ord + Copy>(sightings: Vec<Sighting>, group: Vec<u64>, field: |Observation| -> Option<T>) -> Option<T> {
+    let best: Option<T> = .None
+    let authority: u16 = 0
+    for i in group {
+        let s = sightings[i]
+        if field(s.row) is .Some(v) {
+            let leads = match best {
+                .Some(b) => s.source.authority < authority || s.source.authority == authority && v.cmp(b) is .Less,
+                .None => true,
+            }
+            if leads {
+                best = .Some(v)
+                authority = s.source.authority
+            }
+        }
+    }
+    best
+}
+
+/// A name without the ellipsis indexes mark a cut title with, or None for one that is not cut.
+fn uncut(name: str) -> Option<str> {
+    for mark in ["...", "…"] { if name.ends_with(mark) { return .Some(trim_end(name[0..name.len() - mark.len()])) } }
+    .None
+}
+
+/// The longest name. Of two as long, the whole one leads the cut one, then the one of the source with the least
+/// authority.
+fn best_name(sightings: Vec<Sighting>, group: Vec<u64>) -> str {
+    let best = ""
+    let best_key: (u64, u64, u64) = (0, 0, 0)
+    for n in 0..group.len() {
+        let s = sightings[group[n]]
+        let whole = uncut(s.row.name)
+        let key = (LAST - (whole ?? s.row.name).char_count(), bit(whole.is_some()), s.source.authority.to_u64())
+        let order = if key.0 != best_key.0 { key.0.cmp(best_key.0) } else if key.1 != best_key.1 { key.1.cmp(best_key.1) }
+            else if key.2 != best_key.2 { key.2.cmp(best_key.2) } else { std.text.cmp(s.row.name, best) }
+        if n == 0 || order is .Less {
+            best = s.row.name.clone()
+            best_key = key
+        }
+    }
+    best
+}
+
+/// A link and where it came from. The least leads: authority, then a public source, then the link itself.
+struct Link { authority: u16, private: bool, url: str, source: str }
+
+fn least_link(best: Option<Link>, link: Link) -> Option<Link> {
+    let .Some(b) = best else { return .Some(link.clone()) }
+    let order = if link.authority != b.authority { link.authority.cmp(b.authority) }
+        else if link.private != b.private { bit(link.private).cmp(bit(b.private)) }
+        else if link.url != b.url { std.text.cmp(link.url, b.url) }
+        else { std.text.cmp(link.source, b.source) }
+    .Some(if order is .Less { link.clone() } else { b.clone() })
+}
+
+fn more_peers(a: Option<Peers>, b: Option<Peers>) -> Option<Peers> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    if x.seeders != y.seeders { return if x.seeders > y.seeders { a } else { b } }
+    let .Some(p) = x.leechers else { return b }
+    let .Some(q) = y.leechers else { return a }
+    if q > p { b } else { a }
+}
+
+fn combine(id: core.ReleaseId, sightings: Vec<Sighting>, group: Vec<u64>, terms: Terms) -> Candidate {
+    let name = best_name(sightings, group)
+    let category: Option<core.Category> = first_of(sightings, group, { o => o.category })
+    let size: Option<u64> = first_of(sightings, group, { o => o.size })
+    let published: Option<i64> = first_of(sightings, group, { o => o.published })
+    let peers: Option<Peers> = .None
+    let downloads: Option<u64> = .None
+    let flags: Vec<core.Flag> = []
+    let link: Option<Link> = .None
+    let info: Option<Link> = .None
+    let lawful = false
+    let videos: Vec<VideoFile> = []
+    let relevance = Relevance { matched: 0, year: .Other }
+    let v1: Option<[u8; 20]> = .None
+    let v2: Option<[u8; 32]> = .None
+    let authorities: Vec<(u16, str)> = []
+    for i in group {
+        let s = sightings[i].source
+        let o = sightings[i].row
+        peers = more_peers(peers, o.peers)
+        if o.downloads is .Some(n) { downloads = .Some(std.num.max<u64>(n, downloads ?? 0)) }
+        for f in o.flags { core.add_flag(mut flags, f) }
+        if is_cam(o.name, category) { core.add_flag(mut flags, .Cam) }
+        let flat = folded(o.name)
+        let words = tokens(flat)
+        if are_adult(words) { core.add_flag(mut flags, .Adult) }
+        if o.torrent_url() is .Some(url) { link = least_link(link, Link { authority: s.authority, private: !s.public, url, source: s.name.clone() }) }
+        if o.info_url is .Some(url) { info = least_link(info, Link { authority: s.authority, private: !s.public, url: url.clone(), source: "" }) }
+        if s.lawful { lawful = true }
+        if videos.is_empty() { videos = o.videos.clone() }
+        let own = terms.relevance_of(o.name, words)
+        if own.cmp(relevance) is .Greater { relevance = own }
+        if o.identity is .Hash { hash, .. } {
+            if hash.v1() is .Some(h) { v1 = .Some(greater20(v1, h)) }
+            if hash.v2() is .Some(h) { v2 = .Some(greater32(v2, h)) }
+        }
+        let listed = false
+        for a in authorities { if a.0 == s.authority && a.1 == s.name { listed = true } }
+        if !listed { authorities.push((s.authority, s.name.clone())) }
+    }
+    authorities.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { std.text.cmp(a.1, b.1) } })
+    let listed_by: Vec<str> = [a.1.clone() for a in authorities]
+    let hash: Option<core.InfoHash> = match v1 {
+        .Some(a) => match v2 { .Some(b) => .Some(.Hybrid { v1: a, v2: b }), .None => .Some(.V1(a)) },
+        .None => match v2 { .Some(b) => .Some(.V2(b)), .None => .None },
+    }
+    let quality = core.Quality.parse(name)
+    let flat = folded(name)
+    let words = tokens(flat)
+    let extra = are_extra(words, terms)
+    let resolution: Option<core.Resolution> = match quality.resolution {
+        .Some(r) => if extra || is_too_small(size, r) { .None } else { .Some(r) },
+        .None => .None,
+    }
+    let extra_words = terms.extra_words_of(name, words)
+    let arches = core.Arch.named_in(name)
+    let spoken = core.Spoken.named_in(name, terms.words)
+    let private_url: Option<str> = match link { .Some(l) => if l.private { .Some(l.source.clone()) } else { .None }, .None => .None }
+    let private_info = match info { .Some(l) => l.private, .None => false }
+    let release = core.Release {
+        id,
+        magnet: .None,
+        name,
+        size,
+        seeders: match peers { .Some(p) => .Some(p.seeders), .None => .None },
+        leechers: match peers { .Some(p) => p.leechers, .None => .None },
+        published,
+        category,
+        flags,
+        sources: listed_by,
+        torrent_url: match link { .Some(l) => .Some(l.url.clone()), .None => .None },
+        info_url: match info { .Some(l) => .Some(l.url.clone()), .None => .None },
+    }
+    Candidate {
+        release, group: group.clone(), hash, private_url, private_trackers: false, private_info, relevance, extra_words, extra, downloads, lawful, quality,
+        resolution, arches, spoken, videos,
+    }
+}
+
+fn greater20(a: Option<[u8; 20]>, b: [u8; 20]) -> [u8; 20] {
+    match a { .Some(x) => if std.text.cmp(std.enc.hex_str(x), std.enc.hex_str(b)) is .Greater { x } else { b }, .None => b }
+}
+
+fn greater32(a: Option<[u8; 32]>, b: [u8; 32]) -> [u8; 32] {
+    match a { .Some(x) => if std.text.cmp(std.enc.hex_str(x), std.enc.hex_str(b)) is .Greater { x } else { b }, .None => b }
+}
+
+fn filter(move candidates: Vec<Candidate>, q: core.SearchQuery, mut hidden_adult: u32) -> Vec<Candidate> {
+    let kept: Vec<Candidate> = []
+    for c in move candidates {
+        let r = c.release
+        if q.category is .Some(want) { if r.category != Option.Some(want) { continue } }
+        if q.min_seeds is .Some(min) { if r.seeders is .Some(s) { if s < min { continue } } else { continue } }
+        if q.max_size is .Some(max) { if r.size is .Some(s) { if s > max { continue } } else { continue } }
+        if q.wanted is .Some(w) { if !fitted(mut c, w, q.profile.preferences.language) { continue } }
+        if !q.adult && core.has_flag(c.release.flags, .Adult) { hidden_adult += 1 } else { kept.push(move c) }
+    }
+    kept
+}
+
+/// Notes on the candidate how it is a release of the wanted title. False when it is another title or an extra such
+/// as its trailer, when its swarm is known to be dead, or when its bitrate says it is a fake.
+fn fitted(mut c: Candidate, wanted: core.Wanted, chosen: Option<core.Language>) -> bool {
+    if c.extra { return false }
+    let .Some(reading) = wanted.fit(c.release.name) else { return false }
+    let .Some(own_swarm) = swarm(c.release.seeders, c.lawful) else { return false }
+    let mbps = bitrate(c.release.size, reading.span, wanted)
+    // A batch that counts its episodes says how many it holds, which may be a few of a season.
+    if reading.span is .Season(_) | .Complete {
+        if reading.counted is .Some(run) { mbps = per_episode(c.release.size, counted(run.0, run.1), wanted) }
+    }
+    if mbps is .Some(m) { if m < FAKE_MBPS { return false } }
+    c.release.span = .Some(reading.span)
+    c.release.swarm = .Some(own_swarm)
+    c.release.spoken = .Some(c.spoken.clone())
+    c.title = .Some(TitleFit {
+        swarm: own_swarm,
+        audio: audio(c.spoken, wanted.languages, chosen),
+        undated: wanted.namesakes is .Leading && reading.year.is_none(),
+        mbps,
+        other_words: wanted.other_words(c.release.name),
+    })
+    true
+}

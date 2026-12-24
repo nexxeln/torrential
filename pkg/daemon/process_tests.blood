@@ -1,0 +1,27 @@
+namespace daemon.process
+
+test "a process is alive until it is asked to stop and gone" {
+    provide { host.Calls, std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert alive(std.sys.Process.pid())
+        let cmd = std.sys.command("/bin/sleep")
+        cmd.args = ["30"]
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+        let child = std.sys.spawn_io(cmd, options)?
+        let pid = child.pid()
+        assert alive(pid)
+        interrupt(pid)
+        assert child.close_exit()? == std.sys.Exit.Signal { number: 15 }
+        assert !alive(pid)
+        assert alive(0)
+        interrupt(0)
+    }
+}
+
+test "this process hears that it is asked to stop" {
+    provide { std.sys.SystemProcess, std.sys.Signals.Live, host.Calls } {
+        let watcher = watch()?
+        defer std.sys.Signals.close(move watcher)?
+        interrupt(std.sys.Process.pid())
+        asked_to_stop(watcher)?
+    }
+}

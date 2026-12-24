@@ -1,0 +1,479 @@
+// Ported from granit-parser 2.0.0, src/parser.rs (MIT OR Apache-2.0, used here under MIT). Its notices are in
+// LICENSE-yaml.md.
+
+/// The parser of config.yaml's reader: from tokens to events, one at a time.
+namespace daemon.yaml
+
+/// Where an event is: line and column from 1, its first character and how many it has. Line 0 is unknown.
+@derive(Copy, Eq)
+struct Loc { line: u64 = 0, col: i64 = 0, at: u64 = 0, len: u64 = 0 }
+
+fn loc(start: Mark, end: Mark) -> Loc { Loc { line: start.line, col: start.col + 1, at: start.index, len: end.index - start.index } }
+
+@derive(Copy, Eq)
+enum What { None, Stream, StreamEnd, Document, DocumentEnd, Alias, Recursive, Scalar, List, ListEnd, Map, MapEnd }
+
+/// The texts are numbers into `Scanner.texts`, whose first two are `~` and the empty one.
+@derive(Copy)
+struct Event {
+    what: What
+    at: Loc
+    text: u64 = 1
+    plain: bool = false
+    owned: bool = false
+    /// The anchor it defines or names, or 0.
+    anchor: u64 = 0
+    tag: Tag = .None
+    /// The tag in full and as the file has it, or the empty text.
+    raw: u64 = 1
+    spelled: u64 = 1
+}
+
+@derive(Copy, Eq)
+enum State {
+    StreamStart, ImplicitDocumentStart, DocumentStart, DocumentContent, DocumentEnd,
+    BlockNode, BlockNodeOrList, FlowNode,
+    BlockListEntry, PlainListEntry, PlainListNode, BlockMapKey, BlockMapValue,
+    FlowListFirst, FlowListEntry, FlowListMapKey, FlowListMapValue, FlowListMapEnd,
+    FlowMapFirst, FlowMapKey, FlowMapValue, FlowMapNoValue,
+}
+
+struct Parser {
+    scanner: Scanner
+    token: Option<Token> = .None
+    state: State = .StreamStart
+    states: Vec<State> = []
+    level: u64 = 0
+    last_end: Mark = Mark { at: 0, index: 0, line: 1, col: 0 }
+    anchors: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    next_anchor: u64 = 1
+    prefixes: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    ended: bool = false
+}
+
+/// The properties before a node.
+@derive(Copy)
+struct Props { anchor: u64 = 0, tag: Tag = .None, raw: u64 = 1, spelled: u64 = 1, end: Mark = Mark { at: 0, index: 0, line: 1, col: 0 }, some: bool = false }
+
+fn Parser.peek(mut p: Parser) -> Token fails { Problem } {
+    if p.token is .Some(t) { return t }
+    let t = p.scanner.next()?
+    p.token = .Some(t)
+    t
+}
+
+fn Parser.kind(mut p: Parser) -> Kind fails { Problem } { p.peek()?.kind }
+
+fn Parser.skip(mut p: Parser) { p.token = .None }
+
+fn Parser.pop(mut p: Parser) {
+    let last = p.states.len() - 1
+    p.state = p.states[last]
+    p.states.truncate(last)
+}
+
+fn wrong_at(t: Token, message: str) -> Problem { wrong(t.start.line, message) }
+
+fn null_at(at: Loc) -> Event { Event { what: .Scalar, at, text: 0, plain: true } }
+
+/// The next event: `None` once the text has ended or something in it was wrong.
+fn Parser.next(mut p: Parser) -> Event fails { Problem } {
+    if p.ended { return Event { what: .None, at: Loc {} } }
+    p.ended = true
+    let (event, end) = p.step()?
+    p.last_end = end
+    p.ended = event.what == What.StreamEnd
+    event
+}
+
+/// An event and where it ends.
+fn Parser.step(mut p: Parser) -> (Event, Mark) fails { Problem } {
+    match p.state {
+        .StreamStart => {
+            let t = p.peek()?
+            p.state = .ImplicitDocumentStart
+            p.skip()
+            done(.Stream, t)
+        }
+        .ImplicitDocumentStart => p.document_start(true)?,
+        .DocumentStart => p.document_start(false)?,
+        .DocumentContent => match p.kind()? {
+            .Version | .Prefix | .Reserved | .DocumentStart | .DocumentEnd | .StreamEnd => {
+                p.pop()
+                p.null(p.last_end)
+            }
+            _ => { p.state = .BlockNode; p.node(true, false)? }
+        },
+        .DocumentEnd => p.document_end()?,
+        .BlockNode => p.node(true, false)?,
+        .BlockNodeOrList => p.node(true, true)?,
+        .FlowNode => p.node(false, false)?,
+        .BlockListEntry => p.block_list_entry()?,
+        .PlainListEntry => {
+            let t = p.peek()?
+            if t.kind != Kind.BlockEntry {
+                p.level -= 1
+                p.pop()
+                return empty(.ListEnd, t.start)
+            }
+            p.skip()
+            p.plain_list_node(t)?
+        }
+        .PlainListNode => p.plain_list_node(Token { kind: .BlockEntry, start: p.last_end, end: p.last_end })?,
+        .BlockMapKey => p.block_map_key()?,
+        .BlockMapValue => {
+            let t = p.peek()?
+            if t.kind != Kind.Value { p.state = .BlockMapKey; return p.null(t.start) }
+            p.skip()
+            match p.kind()? {
+                .Key | .Value | .BlockEnd => { p.state = .BlockMapKey; p.null_in(t) }
+                _ => p.inner(.BlockNodeOrList, .BlockMapKey)?,
+            }
+        }
+        .FlowListFirst => p.flow_list_entry(true)?,
+        .FlowListEntry => p.flow_list_entry(false)?,
+        .FlowListMapKey => {
+            let t = p.peek()?
+            match t.kind {
+                .FlowEntry | .FlowSequenceEnd => { p.state = .FlowListMapValue; p.null(t.start) }
+                _ => p.inner(.FlowNode, .FlowListMapValue)?,
+            }
+        }
+        .FlowListMapValue => {
+            let t = p.peek()?
+            if t.kind != Kind.Value { p.state = .FlowListMapEnd; return p.null(t.start) }
+            p.skip()
+            let next = p.peek()?
+            match next.kind {
+                .FlowEntry | .FlowSequenceEnd => { p.state = .FlowListMapEnd; p.null(next.start) }
+                _ => p.inner(.FlowNode, .FlowListMapEnd)?,
+            }
+        }
+        .FlowListMapEnd => {
+            p.state = .FlowListEntry
+            empty(.MapEnd, p.peek()?.start)
+        }
+        .FlowMapFirst => p.flow_map_key(true)?,
+        .FlowMapKey => p.flow_map_key(false)?,
+        .FlowMapNoValue => { p.state = .FlowMapKey; p.null(p.peek()?.start) }
+        .FlowMapValue => {
+            let t = p.peek()?
+            if t.kind != Kind.Value { p.state = .FlowMapKey; return p.null(t.start) }
+            p.skip()
+            match p.kind()? {
+                .FlowEntry | .FlowMappingEnd => { p.state = .FlowMapKey; p.null_in(t) }
+                _ => p.inner(.FlowNode, .FlowMapKey)?,
+            }
+        }
+    }
+}
+
+fn done(what: What, t: Token) -> (Event, Mark) { (Event { what, at: loc(t.start, t.end) }, t.end) }
+
+fn empty(what: What, at: Mark) -> (Event, Mark) { (Event { what, at: loc(at, at) }, at) }
+
+/// The null that stands where a node is missing.
+fn Parser.null(p: Parser, at: Mark) -> (Event, Mark) { (null_at(loc(at, at)), at) }
+
+fn Parser.null_in(p: Parser, t: Token) -> (Event, Mark) { (null_at(loc(t.start, t.end)), t.end) }
+
+/// Reads a node in state `at`, after which `then` comes.
+fn Parser.inner(mut p: Parser, at: State, then: State) -> (Event, Mark) fails { Problem } {
+    p.states.push(then)
+    p.state = at
+    p.node(at != State.FlowNode, at == State.BlockNodeOrList)?
+}
+
+fn Parser.document_start(mut p: Parser, implicit: bool) -> (Event, Mark) fails { Problem } {
+    while p.kind()? == Kind.DocumentEnd { p.skip() }
+    p.anchors.clear()
+    let t = p.peek()?
+    match t.kind {
+        .StreamEnd => { p.skip(); return done(.StreamEnd, t) }
+        .Version | .Prefix | .Reserved | .DocumentStart => {}
+        _ => if implicit {
+            p.prefixes.clear()
+            p.states.push(.DocumentEnd)
+            p.state = .BlockNode
+            return done(.Document, t)
+        },
+    }
+    p.directives()?
+    let start = p.peek()?
+    if start.kind != Kind.DocumentStart { fail wrong_at(start, "did not find expected <document start>") }
+    p.states.push(.DocumentEnd)
+    p.state = .DocumentContent
+    p.skip()
+    done(.Document, start)
+}
+
+fn Parser.directives(mut p: Parser) fails { Problem } {
+    p.prefixes.clear()
+    let versioned = false
+    loop {
+        let t = p.peek()?
+        match t.kind {
+            .Version => {
+                if versioned { fail wrong_at(t, "duplicate version directive") }
+                if t.a != 1 { fail wrong_at(t, "unsupported YAML major version") }
+                versioned = true
+            }
+            .Prefix => {
+                let handle = p.scanner.texts[t.a].clone()
+                if p.prefixes.contains(handle) { fail wrong_at(t, "the TAG directive must only be given at most once per handle in the same document") }
+                p.prefixes.insert(move handle, p.scanner.texts[t.b].clone())
+            }
+            .Reserved => {}
+            _ => return,
+        }
+        p.skip()
+    }
+}
+
+fn Parser.document_end(mut p: Parser) -> (Event, Mark) fails { Problem } {
+    let t = p.peek()?
+    p.prefixes.clear()
+    if t.kind == Kind.DocumentEnd {
+        p.skip()
+        p.state = .ImplicitDocumentStart
+        return done(.DocumentEnd, t)
+    }
+    match t.kind {
+        .Version | .Prefix | .Reserved => fail wrong_at(t, "missing explicit document end marker before directive"),
+        _ => {}
+    }
+    p.state = .DocumentStart
+    empty(.DocumentEnd, p.last_end)
+}
+
+fn Parser.define(mut p: Parser, t: Token, mut props: Props) {
+    props.anchor = p.next_anchor
+    props.end = t.end
+    props.some = true
+    p.next_anchor += 1
+    p.anchors.insert(p.scanner.texts[t.a].clone(), props.anchor)
+}
+
+fn Parser.tag(mut p: Parser, t: Token, mut props: Props) fails { Problem } {
+    let handle = p.scanner.texts[t.a].clone()
+    let suffix = p.scanner.texts[t.b].clone()
+    let prefix = if handle.is_empty() && suffix == "!" { "" } else if p.prefixes.get_cloned(handle) is .Some(prefix) { prefix }
+        else if handle == "!!" { NAMESPACE }
+        else if handle.len() >= 2 && handle.starts_with("!") && handle.ends_with("!") { fail wrong_at(t, "the handle wasn't declared") }
+        else { handle.clone() }
+    let raw = "$prefix$suffix"
+    props.tag = Tag.of(raw)
+    props.raw = p.scanner.keep(move raw)
+    props.spelled = p.scanner.keep(if handle.is_empty() && suffix != "!" { "!<$suffix>" } else { "$handle$suffix" })
+    props.end = t.end
+    props.some = true
+}
+
+fn Parser.node(mut p: Parser, block: bool, plain_list: bool) -> (Event, Mark) fails { Problem } {
+    let props = Props {}
+    let t = p.peek()?
+    match t.kind {
+        .Alias => {
+            p.pop()
+            p.skip()
+            let id = p.anchors.get_cloned(p.scanner.texts[t.a]) ?? fail wrong_at(t, UNKNOWN)
+            return (Event { what: .Alias, at: loc(t.start, t.end), anchor: id }, t.end)
+        }
+        .Anchor => {
+            p.skip()
+            p.define(t, mut props)
+            let next = p.peek()?
+            if next.kind == Kind.Tag { p.skip(); p.tag(next, mut props)? }
+        }
+        .Tag => {
+            p.skip()
+            p.tag(t, mut props)?
+            let next = p.peek()?
+            if next.kind == Kind.Anchor { p.skip(); p.define(next, mut props) }
+        }
+        _ => {}
+    }
+    let t = p.peek()?
+    let event = Event { what: .Scalar, at: loc(t.start, t.end), anchor: props.anchor, tag: props.tag, raw: props.raw, spelled: props.spelled }
+    match t.kind {
+        .BlockEntry if plain_list => {
+            p.deeper(t)?
+            p.state = .PlainListNode
+            event.what = .List
+        }
+        .Scalar => {
+            p.pop()
+            event.text = t.a
+            event.plain = t.plain
+            event.owned = t.owned
+        }
+        .FlowSequenceStart => { p.state = .FlowListFirst; event.what = .List }
+        .FlowMappingStart => { p.state = .FlowMapFirst; event.what = .Map }
+        .BlockSequenceStart if block => { p.deeper(t)?; p.state = .BlockListEntry; event.what = .List }
+        .BlockMappingStart if block => { p.deeper(t)?; p.state = .BlockMapKey; event.what = .Map }
+        _ if props.some => {
+            p.pop()
+            event.at = loc(props.end, props.end)
+            event.plain = true
+            event.text = if props.tag == Tag.None { 0 } else { 1 }
+            return (event, props.end)
+        }
+        _ => fail wrong_at(t, match p.state {
+            .FlowNode => "unexpected EOF while parsing an implicit flow mapping",
+            .BlockNode => "unexpected EOF while parsing a block sequence",
+            _ => "unexpected EOF while parsing a block mapping",
+        }),
+    }
+    p.skip()
+    (event, t.end)
+}
+
+fn Parser.deeper(mut p: Parser, t: Token) fails { Problem } {
+    if p.level >= NESTING { fail wrong_at(t, TOO_DEEP) }
+    p.level += 1
+}
+
+fn Parser.block_list_entry(mut p: Parser) -> (Event, Mark) fails { Problem } {
+    let t = p.peek()?
+    if t.kind == Kind.BlockEnd {
+        p.level -= 1
+        p.pop()
+        p.skip()
+        return done(.ListEnd, t)
+    }
+    if t.kind != Kind.BlockEntry { fail wrong_at(t, "while parsing a block collection, did not find expected '-' indicator") }
+    p.skip()
+    match p.kind()? {
+        .BlockEntry | .BlockEnd => { p.state = .BlockListEntry; p.null_in(t) }
+        _ => p.inner(.BlockNode, .BlockListEntry)?,
+    }
+}
+
+/// An entry of a list at its key's own column, whose dash was `t`.
+fn Parser.plain_list_node(mut p: Parser, t: Token) -> (Event, Mark) fails { Problem } {
+    match p.kind()? {
+        .BlockEntry | .Key | .Value | .BlockEnd => { p.state = .PlainListEntry; p.null_in(t) }
+        _ => p.inner(.BlockNode, .PlainListEntry)?,
+    }
+}
+
+fn Parser.block_map_key(mut p: Parser) -> (Event, Mark) fails { Problem } {
+    let t = p.peek()?
+    match t.kind {
+        .Key => {
+            p.skip()
+            let next = p.peek()?
+            match next.kind {
+                .Key | .Value | .BlockEnd => { p.state = .BlockMapValue; p.null(next.start) }
+                _ => p.inner(.BlockNodeOrList, .BlockMapValue)?,
+            }
+        }
+        .Value => { p.state = .BlockMapValue; p.null(t.start) }
+        .BlockEnd => {
+            p.level -= 1
+            p.pop()
+            p.skip()
+            done(.MapEnd, t)
+        }
+        _ => fail wrong_at(t, "while parsing a block mapping, did not find expected key"),
+    }
+}
+
+fn Parser.flow_map_key(mut p: Parser, first: bool) -> (Event, Mark) fails { Problem } {
+    let t = p.peek()?
+    if t.kind != Kind.FlowMappingEnd {
+        if !first {
+            if t.kind != Kind.FlowEntry { fail wrong_at(t, "while parsing a flow mapping, did not find expected ',' or '}'") }
+            p.skip()
+        }
+        let key = p.peek()?
+        match key.kind {
+            .Key => {
+                p.skip()
+                let next = p.peek()?
+                return match next.kind {
+                    .Value | .FlowEntry | .FlowMappingEnd => { p.state = .FlowMapValue; p.null(next.start) }
+                    _ => p.inner(.FlowNode, .FlowMapValue)?,
+                }
+            }
+            .Value => { p.state = .FlowMapValue; return p.null(key.start) }
+            .FlowMappingEnd => {}
+            _ => return p.inner(.FlowNode, .FlowMapNoValue)?,
+        }
+    }
+    let end = p.peek()?
+    p.pop()
+    p.skip()
+    done(.MapEnd, end)
+}
+
+fn Parser.flow_list_entry(mut p: Parser, first: bool) -> (Event, Mark) fails { Problem } {
+    let t = p.peek()?
+    if t.kind != Kind.FlowSequenceEnd && !first {
+        if t.kind != Kind.FlowEntry { fail wrong_at(t, "while parsing a flow sequence, expected ',' or ']'") }
+        p.skip()
+    }
+    let next = p.peek()?
+    match next.kind {
+        .FlowSequenceEnd => { p.pop(); p.skip(); done(.ListEnd, next) }
+        .Key => { p.state = .FlowListMapKey; p.skip(); done(.Map, next) }
+        _ => p.inner(.FlowNode, .FlowListEntry)?,
+    }
+}
+
+const NAMESPACE: str = "tag:yaml.org,2002:"
+
+const UNKNOWN: str = "reference to unknown value"
+
+/// What a tag asks for. `Loose` is a lone `!`, which makes the value text.
+@derive(Copy, Eq, Show)
+enum Tag { None, Int, Float, Bool, Null, List, Map, Time, Binary, Text, Merge, Value, Loose, Include, Angle, Other }
+
+fn Tag.of(raw: str) -> Tag {
+    let name: str = if raw.starts_with(NAMESPACE) { raw[NAMESPACE.len()..].clone() } else { raw.clone() }
+    let named = name.len() < raw.len()
+    let bare: str = if name.starts_with("!") { name[1..].clone() } else { name.clone() }
+    if !named && bare.len() == name.len() { return .Other }
+    if bare == "include" || bare.starts_with("include#") { return .Include }
+    if named && name == "merge" { return .Merge }
+    if named && name == "value" { return .Value }
+    if !named && (bare.is_empty() || bare == "!") { return .Loose }
+    let doubled = !named && bare.starts_with("!")
+    let word: str = if doubled { bare[1..].clone() } else { bare.clone() }
+    match word {
+        "int" => .Int,
+        "float" => .Float,
+        "bool" => .Bool,
+        "null" => .Null,
+        "seq" => .List,
+        "map" => .Map,
+        "str" => .Text,
+        "timestamp" => .Time,
+        "binary" => .Binary,
+        "time" if !doubled => .Time,
+        "degrees" | "radians" if !doubled => .Angle,
+        _ => .Other,
+    }
+}
+
+/// Whether a value so tagged is text whatever it looks like.
+fn Tag.is_text(t: Tag) -> bool { t == Tag.Text || t == Tag.Loose }
+
+/// Whether a value so tagged can be read as text.
+fn Tag.reads_as_text(t: Tag) -> bool {
+    match t { .None | .Text | .Merge | .Value | .Other | .Include | .Loose => true, _ => false }
+}
+
+fn Tag.is_core(t: Tag) -> bool {
+    match t { .Int | .Float | .Bool | .Null | .List | .Map | .Text => true, _ => false }
+}
+
+/// Whether a node of kind `what` may have this tag.
+fn Tag.fits(t: Tag, what: What) -> bool {
+    match t {
+        .None | .Loose | .Other => true,
+        .List => what == What.List,
+        .Map => what == What.Map,
+        _ => what == What.Scalar,
+    }
+}

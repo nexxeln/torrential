@@ -1,0 +1,256 @@
+/// Servers on this machine that stand in for the sources, and for engines of other versions.
+namespace cli.tests
+
+/// One answer of a stand-in web server.
+@derive(Eq, Show)
+enum Reply {
+    Bytes { body: Vec<u8>, delay_ms: u64 = 0 },
+    Status(u16),
+    Redirect(str),
+}
+
+fn ok_text(body: str) -> Reply { .Bytes { body: std.bytes.of_str(body) } }
+
+fn ok_bytes(body: Vec<u8>) -> Reply { .Bytes { body: body.clone() } }
+
+/// The answers to each path that starts with `prefix`, ignoring case: in turn, and then the last again and again.
+@derive(Eq, Show)
+struct Route { prefix: str, replies: Vec<Reply> }
+
+fn in_turn(prefix: str, replies: Vec<Reply>) -> Route { Route { prefix: prefix.clone(), replies: replies.clone() } }
+
+fn route(prefix: str, reply: Reply) -> Route { Route { prefix: prefix.clone(), replies: [reply.clone()] } }
+
+/// How the server answers a request.
+@derive(Eq, Show)
+enum Acts {
+    Web(Vec<Route>),
+    /// As an engine of each version in turn: hello with the version, a refused switch to shutdown, which hands over to the
+    /// next version, and no downloads to the rest. It stops after the last version's hello.
+    Engines(Vec<str>),
+    /// As an engine that plays a film and speaks another protocol: it answers hello, and refuses to switch.
+    Busy,
+    /// As an engine one protocol version older, which answers hello and stops when asked.
+    Older,
+    /// Hears each request without a word. With `hangs_up` it closes the connection, else only once it stops.
+    Mute { hangs_up: bool },
+}
+
+struct Site {
+    /// None once the site stopped, when nothing listens on its port any more.
+    listener: std.sync.Mutex<Option<std.os.Fd>>
+    port: u16
+    acts: Acts
+    /// What was asked, in order: paths, or for an engine the operations.
+    asked: std.sync.Mutex<Vec<str>>
+    stopped: std.sync.Atomic<bool>
+    /// The first request whose path ends with this waits until `Site.open_gate`. Others are answered meanwhile.
+    gate: str = ""
+    held: std.sync.Atomic<bool>
+    opened: std.sync.Atomic<bool>
+}
+
+fn Site.open_gate(s: Site) { s.opened.store(true, .SeqCst) }
+
+fn Site.open(acts: Acts) -> Site needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    Site { listener: std.sync.Mutex.new<Option<std.os.Fd>>(.Some(listener)), port, acts: acts.clone(), asked: std.sync.Mutex.new<Vec<str>>([]), stopped: std.sync.Atomic.new<bool>(false), held: std.sync.Atomic.new<bool>(false), opened: std.sync.Atomic.new<bool>(false) }
+}
+
+/// A web server whose routes `answers` gives, once its address is known.
+fn Site.web() -> Site needs { std.sys.Net } fails { std.sys.IoError } { Site.open(.Web([]))? }
+
+fn Site.answers(mut s: Site, routes: Vec<Route>) { s.acts = .Web(routes.clone()) }
+
+/// Runs `body` while the site answers.
+fn Site.during<T>(s: Site, body: () -> T) -> T needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let serving = fork { s.serve() }
+        let out = body()
+        s.stop()
+        std.tasks.Task.join_ok(move serving)
+        out
+    }
+}
+
+/// An engine stand-in that `home`'s torrential finds by its token file.
+fn Site.engine(home: Home, acts: Acts) -> Site needs { host.Calls, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(home.state())?
+    let site = Site.open(acts)?
+    let wrote: Result<(), std.sys.IoError> = try daemon.wire.Access { port: site.port, token: std.text.repeat("5a", 32) }.write(home.token_file())
+    match wrote { .Ok(_) => {}, .Err(e) => { site.close(); fail e } }
+    site
+}
+
+fn Site.close(move s: Site) needs { std.sys.Net } {
+    let Site { listener, asked, .. } = s
+    if std.sync.Mutex.into_inner(move listener) is .Some(fd) { std.sys.Net.close(move fd) ?? () }
+    let _ = std.sync.Mutex.into_inner(move asked)
+}
+
+fn Site.base(s: Site) -> str { "http://127.0.0.1:${s.port}" }
+
+fn Site.stop(s: Site) { s.stopped.store(true, .SeqCst) }
+
+/// The paths asked for that start with `prefix`.
+fn Site.heard(s: Site, prefix: str) -> Vec<str> {
+    let all: Vec<str> = s.asked.with { mut asked => asked.clone() }
+    [p.clone() for p in all if p.starts_with(prefix)]
+}
+
+struct Visit { fd: std.os.Fd, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64 = 0, due: u64 = 0, answered: bool = false, gated: bool = false, last: bool = false, done: bool = false }
+
+/// Answers until `Site.stop`, or until an engine's last answer.
+fn Site.serve(s: Site) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let visits: Vec<Visit> = []
+    while !(s.stopped.load(.SeqCst) && visits.is_empty()) {
+        loop {
+            let came: Option<std.os.Fd> = s.listener.with { mut l => match l { .Some(fd) => try std.sys.Net.accept_nonblocking(fd), .None => .None } }
+            match move came { .Some(fd) => visits.push(Visit { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }), .None => break }
+        }
+        for i in 0..visits.len() { s.go_on(mut visits[i]) }
+        let left: Vec<Visit> = []
+        for v in move visits { if v.done || s.stopped.load(.SeqCst) && !v.answered { leave(move v) } else { left.push(v) } }
+        visits = left
+        let slept: Option<()> = try std.tasks.sleep(std.time.millis(1))
+        if slept.is_none() { break }
+    }
+    let listener: Option<std.os.Fd> = s.listener.with { mut l => l.take() }
+    if move listener is .Some(fd) { std.sys.Net.close(move fd) ?? () }
+    for v in move visits { leave(move v) }
+}
+
+fn leave(move v: Visit) needs { std.sys.Net } {
+    let Visit { fd, .. } = v
+    std.sys.Net.close(move fd) ?? ()
+}
+
+fn waits(e: std.sys.IoError) -> bool { match e.kind { .WouldBlock => true, .Other { code } => code == std.os.EAGAIN, _ => false } }
+
+fn Site.go_on(s: Site, mut v: Visit) needs { std.sys.Net, std.sys.Clock } {
+    if !v.answered {
+        match (try std.sys.Net.recv_upto(v.fd, mut v.rx, 65536)) {
+            .Ok(n) => if n == 0 { v.done = true; return },
+            .Err(e) => if !waits(e) { v.done = true; return },
+        }
+        let text = std.text.from_utf8_lossy(v.rx.view_of())
+        if core.text.split_once(text, "\r\n\r\n") is .Some((head, body)) {
+            let length: u64 = 0
+            for line in core.text.split(core.text.ascii_lower(head), "\r\n") { if core.text.after(line, "content-length: ") is .Some(n) { length = core.text.parse_u64(n) ?? 0 } }
+            if body.len() >= length {
+                // What follows is the next request, for a web seed sends several before the first answer.
+                v.rx.consume(head.len() + 4 + length)
+                s.answer(mut v, head, body)
+            }
+        }
+        return
+    }
+    if v.gated {
+        if s.opened.load(.SeqCst) || s.stopped.load(.SeqCst) { v.gated = false } else { return }
+    }
+    if std.sys.Clock.now() < v.due { return }
+    while v.sent < v.tx.len() {
+        match (try std.sys.Net.send_from(v.fd, v.tx, v.sent)) {
+            .Ok(n) => v.sent += n,
+            .Err(e) => { if !waits(e) { v.done = true }; return }
+        }
+    }
+    v.answered = false
+    v.tx.clear()
+    v.sent = 0
+    if v.last { v.done = true }
+}
+
+fn Site.answer(s: Site, mut v: Visit, head: str, body: str) needs { std.sys.Clock } {
+    v.answered = true
+    v.due = std.sys.Clock.now()
+    match s.acts {
+        .Web(routes) => {
+            let words = core.text.split(head, " ")
+            let path = if words.len() > 1 { words[1].clone() } else { "/" }
+            if s.gate != "" && path.ends_with(s.gate) { v.gated = !s.held.swap(true, .SeqCst) }
+            let turn: u64 = 0
+            let found: Option<u64> = routes.find_index({ r => core.text.ascii_lower(path).starts_with(core.text.ascii_lower(r.prefix)) })
+            s.asked.with { mut asked =>
+                if found is .Some(i) { for p in asked { if routes.find_index({ r => core.text.ascii_lower(p).starts_with(core.text.ascii_lower(r.prefix)) }) == Option.Some(i) { turn += 1 } } }
+                asked.push(path.clone())
+            }
+            match found {
+                .None => v.say("404 No", "", []),
+                .Some(i) => {
+                    let replies: view Vec<Reply> = routes[i].replies
+                    match replies[std.num.min<u64>(turn, replies.len() - 1)] {
+                        .Status(code) => v.say("$code No", "", []),
+                        .Redirect(to) => v.say("302 Found", "Location: $to\r\n", []),
+                        .Bytes { body, delay_ms } => {
+                            v.due += delay_ms * 1_000_000
+                            match wanted_range(head) {
+                                .Some((first, last)) => v.say("206 Partial", "Content-Range: bytes $first-$last/${body.len()}\r\n", body[first..last + 1].to_vec()),
+                                .None => v.say("200 OK", "", body.clone()),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            let op = match (try read_json(body)) { .Ok(doc) => at(doc, "op"), .Err(_) => "-" }
+            let turns: u64 = 0
+            s.asked.with { mut asked =>
+                for o in asked { if o == "shutdown" { turns += 1 } }
+                asked.push(op.clone())
+            }
+            if s.acts is .Mute { hangs_up } {
+                v.answered = false
+                v.done = hangs_up
+                return
+            }
+            let (reply, last) = engine_says(s.acts, op, turns)
+            v.tx.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            let length = reply.len().to_u32()
+            for shift in [24u32, 16, 8, 0] { v.tx.push_byte(((length >> shift) & 0xff).to_u8()) }
+            v.tx.push_str(reply)
+            v.last = true
+            if last { s.stop() }
+        }
+    }
+}
+
+/// What a stand-in engine that was asked to stop `turns` times answers `op`, and whether that is its last answer.
+fn engine_says(acts: Acts, op: str, turns: u64) -> (str, bool) {
+    match (acts, op) {
+        (.Engines(versions), "hello") => (hello_of(versions[turns], core.WIRE_VERSION), turns + 1 == versions.len()),
+        (.Engines(_), "shutdown") => (REFUSED_SWITCH, false),
+        (.Busy, "hello") => (hello_of("0.1.0", 99), false),
+        (.Busy, _) => (REFUSED_SWITCH, true),
+        (.Older, "hello") => (hello_of(VERSION, core.WIRE_VERSION - 1), false),
+        (.Older, "shutdown") => (r#"{"type":"ok"}"#, true),
+        (.Older, _) => (r#"{"type":"error","error":{"code":"daemon_version","message":"the engine speaks another protocol"}}"#, false),
+        _ => (r#"{"type":"jobs","jobs":[]}"#, false),
+    }
+}
+
+const REFUSED_SWITCH: str = r#"{"type":"error","error":{"code":"daemon_version","message":"torrential switches to 0.4.0 when the film ends"}}"#
+
+fn hello_of(version: str, wire: u32) -> str { "{\"type\":\"hello\",\"engine_version\":\"$version\",\"wire\":$wire,\"pid\":4194304}" }
+
+fn Visit.say(mut v: Visit, status: str, also: str, body: Vec<u8>) {
+    v.tx.push_str("HTTP/1.1 $status\r\n${also}Content-Length: ${body.len()}\r\n\r\n")
+    v.tx.push_bytes(body)
+}
+
+/// The first and the last byte a request asks for, when it names both.
+fn wanted_range(head: str) -> Option<(u64, u64)> {
+    for line in core.text.split(core.text.ascii_lower(head), "\r\n") {
+        if core.text.after(line, "range: bytes=") is .Some(r) {
+            let (first, last) = core.text.split_once(core.text.trim(r), "-")?
+            return .Some((core.text.parse_u64(first)?, core.text.parse_u64(last)?))
+        }
+    }
+    .None
+}
+
+/// Bytes from the search crate's recorded answers.
+fn recorded(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("crates/search/tests/fixtures/$name")? }

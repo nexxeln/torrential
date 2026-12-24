@@ -1,0 +1,147 @@
+/// The machine torrential runs on: its system, processor, largest display and language.
+namespace daemon.machine
+
+const TIMEOUT: u64 = 5_000_000_000
+
+pub fn os() -> core.Os { match std.os.target() { .MacOs => .Macos, .Linux => .Linux, _ => .Other } }
+
+pub fn arch() -> Option<core.Arch> { match std.os.host_cpu() { .Aarch64 => .Some(.Arm64), .X86_64 => .Some(.X86_64) } }
+
+pub fn detect(env: daemon.Env) -> core.Machine needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Error } {
+    if env.hook(daemon.hooks.MACHINE) is .Some(json) {
+        return try { core.json.decode<core.Machine>(json)? } catch {
+            e => fail core.Error.new(.Usage, "${daemon.hooks.MACHINE} is not a machine: $e"),
+        }
+    }
+    let display: Option<core.Display> = match os() {
+        .Macos => match run("/usr/sbin/system_profiler", ["SPDisplaysDataType", "-json"], TIMEOUT) {
+            .Some(json) => profiled_display(json),
+            .None => .None,
+        },
+        .Linux => drm_display("/sys/class/drm"),
+        .Other => .None,
+    }
+    core.Machine { os: os(), display, arch: arch(), language: language(os(), env) }
+}
+
+/// The language `detect` reads, without waiting for its display probe.
+pub fn system_language(env: daemon.Env) -> Option<core.Language> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if env.hook(daemon.hooks.MACHINE).is_none() { return language(os(), env) }
+    let machine: Option<core.Machine> = try detect(env)
+    match machine { .Some(m) => m.language.clone(), .None => .None }
+}
+
+/// macOS keeps the language the user picked in `AppleLanguages`, and a shell often has no `LANG` at all.
+/// Elsewhere the locale variables decide, in the order POSIX reads them.
+priv fn language(os: core.Os, env: daemon.Env) -> Option<core.Language> needs { std.sys.Process, std.sys.Clock } {
+    if os == core.Os.Macos {
+        if run("/usr/bin/defaults", ["read", "-g", "AppleLanguages"], TIMEOUT) is .Some(list) {
+            if first_apple_language(list) is .Some(l) { return .Some(l) }
+        }
+    }
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if env.get(name) is .Some(locale) { return core.Language.from_locale(locale) }
+    }
+    .None
+}
+
+/// The first entry of `defaults read -g AppleLanguages`, which prints `(\n    "en-IN"\n)`.
+priv fn first_apple_language(list: str) -> Option<core.Language> {
+    for line in core.text.split(list, "\n") {
+        let entry = std.text.trim(line).clone()
+        while entry.ends_with(",") { entry = entry[0..entry.len() - 1].clone() }
+        while entry.ends_with("\"") { entry = entry[0..entry.len() - 1].clone() }
+        while entry.starts_with("\"") { entry = entry[1..entry.len()].clone() }
+        if entry != "" && entry != "(" && entry != ")" { return core.Language.from_locale(entry) }
+    }
+    .None
+}
+
+@derive(core.Wire)
+priv struct Profiler { @core.Wire(rename: "SPDisplaysDataType") gpus: Vec<Gpu> = [] }
+
+@derive(core.Wire)
+priv struct Gpu { @core.Wire(rename: "spdisplays_ndrvs") displays: Vec<Profiled> = [] }
+
+@derive(core.Wire)
+priv struct Profiled {
+    /// The panel, as `spdisplays_3024x1964Retina`.
+    @core.Wire(rename: "spdisplays_pixelresolution") panel: Option<str> = .None
+    /// The frame the desktop draws, as `3600 x 2338`, which a scaled mode makes larger than the panel.
+    @core.Wire(rename: "_spdisplays_pixels") pixels: Option<str> = .None
+    /// As `spdisplays_built-in-liquid-retina-xdr`.
+    @core.Wire(rename: "spdisplays_display_type") kind: Option<str> = .None
+}
+
+priv fn profiled_display(json: str) -> Option<core.Display> {
+    let read: Result<Profiler, std.json.Bad> = try core.json.decode<Profiler>(json)
+    let profiler = match read { .Ok(p) => p.clone(), .Err(_) => return .None }
+    let best: Option<core.Display> = .None
+    for gpu in profiler.gpus {
+        for d in gpu.displays {
+            let found = dimensions(d.panel ?? "") ?? (dimensions(d.pixels ?? "") ?? continue)
+            let hdr = core.text.ascii_lower(d.kind ?? "").contains("xdr")
+            best = larger(best, core.Display { width: found.0, height: found.1, hdr })
+        }
+    }
+    best
+}
+
+/// The one of the two with more pixels, and `next` when they have as many.
+priv fn larger(best: Option<core.Display>, next: core.Display) -> Option<core.Display> {
+    match best { .Some(b) => if pixels(next) >= pixels(b) { .Some(next) } else { .Some(b) }, .None => .Some(next) }
+}
+
+priv fn pixels(d: core.Display) -> u64 { d.width.to_u64() * d.height.to_u64() }
+
+/// The first two numbers in `text`.
+priv fn dimensions(text: str) -> Option<(u32, u32)> {
+    let first: Option<u32> = .None
+    let digits = ""
+    for i in 0..text.len() + 1 {
+        let b: u8 = if i < text.len() { std.text.byte(text, i) } else { ' ' }
+        if b >= '0' && b <= '9' { std.text.push_byte(mut digits, b); continue }
+        if core.text.parse_u32(std.mem.take(mut digits)) is .Some(n) {
+            match first { .Some(width) => return .Some((width, n)), .None => first = .Some(n) }
+        }
+    }
+    .None
+}
+
+priv fn drm_display(root: str) -> Option<core.Display> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return .None }
+    let best: Option<core.Display> = .None
+    for entry in entries {
+        let dir = daemon.files.join(root, entry.name)
+        if std.text.trim(daemon.files.text(daemon.files.join(dir, "status")) ?? "") != "connected" { continue }
+        for mode in core.text.split(daemon.files.text(daemon.files.join(dir, "modes")) ?? "", "\n") {
+            if dimensions(mode) is .Some(found) { best = larger(best, core.Display { width: found.0, height: found.1, hdr: false }) }
+        }
+    }
+    best
+}
+
+/// What `program` prints, when it exits with success within `timeout` nanoseconds and prints text.
+priv fn run(program: str, move args: Vec<str>, timeout: u64) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let deadline = std.sys.Clock.now() + timeout
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { .. } => return .None }
+    let out = std.bytes.Bytes.new()
+    let done: Option<std.sys.Exit> = try {
+        while child.read_stdout_within(mut out, left(deadline))? > 0 {}
+        child.wait_within(left(deadline))?
+    } catch { std.sys.IoError { .. } => .None }
+    // One that has ended is only let go of.
+    child.abort()
+    if done != Option.Some(std.sys.Exit.Code { code: 0 }) { return .None }
+    let text: Option<str> = try out.to_str()
+    text
+}
+
+/// The nanoseconds until `deadline`.
+priv fn left(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < deadline { deadline - now } else { 0 }
+}

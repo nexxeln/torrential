@@ -1,0 +1,83 @@
+/// `torrential server`: the engine as a server on Linux. It starts at boot without a login, listens on the network with
+/// nothing paired, and lets paired devices in by any address.
+namespace cli.client
+
+@derive(core.Wire)
+struct ServerReport {
+    /// What it did: `installed`, `already_installed`, `uninstalled` or `not_installed`.
+    result: str
+    /// The systemd user unit that runs the engine.
+    unit: str
+    /// Whether systemd keeps this user's services running without a login.
+    lingering: bool
+    /// The open pairing offer, after an install.
+    offer: Option<core.PairingOffer>
+}
+
+pub fn server_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
+    // systemd is what starts a server at boot without a login, so other systems say so.
+    if !(std.os.target() is .Linux) { fail core.Error.new(.Usage, "torrential server runs only on Linux").hinted("on this computer, torrential devices add lets a phone or TV in") }
+    let paths = daemon.Paths.from_process(env)?
+    if m.command == "server install" { server_install(env, paths, mode)? } else { server_uninstall(env, paths, mode)? }
+}
+
+fn server_install(env: daemon.Env, paths: daemon.Paths, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
+    let uid = host.uid()
+    let lingered = daemon.service.lingering(env, uid)
+    if !lingered {
+        if mode == .Human { cli.output.say_err("Turning on lingering, so systemd runs the engine without a login. sudo may ask for your password.") }
+        daemon.service.linger(env, uid, true, mode == .Human && std.sys.Stdio.is_tty(0))?
+        try {
+            paths.make_state()?
+            std.sys.Fs.write(paths.server_lingers(), [])?
+        } catch { e => fail core.Error.new(.StorageError, "cannot write ${paths.state}: ${daemon.files.why(e)}") }
+    }
+    let wrote = daemon.config.save_server(paths, true, daemon.files.Writes.new(env, "torrential server install"))?.1
+    // The engine reads config.yaml as it starts, so the one running now makes way.
+    if running(paths, env)? is .Some(conn) { let _ = stop(conn, .Asked)? }
+    let unit = daemon.service.install(env, paths)?
+    let conn = match poll(BACK_WITHIN, { => existing(paths, env)? })? {
+        .Some(conn) => conn,
+        .None => fail core.Error.new(.DaemonUnavailable, "systemd did not start the engine").hinted("see journalctl --user -u torrential and ${paths.log()}"),
+    }
+    let list = match conn.ask(.AddDevice)? { .Devices { list } => list, other => fail unexpected(other) }
+    let changed = !lingered || wrote || unit.result is .Installed
+    let report = ServerReport { result: if changed { "installed" } else { "already_installed" }, unit: unit.unit.clone(), lingering: true, offer: list.offer.clone() }
+    let fields = server_fields(report)
+    let summary = ["the engine starts at boot without a login, and paired devices reach it from anywhere"].to_vec()
+    if list.offer is .Some(offer) {
+        if mode == .Human { cli.output.offer(blocks(daemon.qr.qr(offer.url))) }
+        for f in offer_fields(offer, daemon.log.now()) { fields.push(f.clone()) }
+        for line in offer_summary(list.unreachable) { summary.push(line.clone()) }
+    }
+    cli.output.emit(mode, cli.output.Doc { body: .Fields { title: [], fields }, summary, next: .Some("torrential devices") }, cli.output.typed("server", report))
+}
+
+fn server_uninstall(env: daemon.Env, paths: daemon.Paths, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
+    let uid = host.uid()
+    let lingers: bool = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(paths.server_lingers()))?; true } catch { _ => false }
+    if lingers {
+        daemon.service.linger(env, uid, false, mode == .Human && std.sys.Stdio.is_tty(0))?
+        let _ = try std.sys.Fs.remove(paths.server_lingers())
+    }
+    let wrote = daemon.config.save_server(paths, false, daemon.files.Writes.new(env, "torrential server uninstall"))?.1
+    // The next engine, which the next command or login starts, listens on the network only while a device is paired.
+    if wrote { if running(paths, env)? is .Some(conn) { let _ = stop(conn, .Asked)? } }
+    let home = match env.home() { .Some(home) => home, .None => fail core.Error.new(.Usage, "HOME is not set") }
+    let report = ServerReport {
+        result: if lingers || wrote { "uninstalled" } else { "not_installed" },
+        unit: daemon.service.Manager.Systemd.unit_path(home, paths),
+        lingering: daemon.service.lingering(env, uid),
+        offer: .None,
+    }
+    let doc = cli.output.Doc {
+        body: .Fields { title: [], fields: server_fields(report) },
+        summary: ["the engine starts at login or with the next command, and listens on the network only while a device is paired"],
+        next: .None,
+    }
+    cli.output.emit(mode, doc, cli.output.typed("server", report))
+}
+
+fn server_fields(r: ServerReport) -> Vec<(str, cli.output.Cell)> {
+    [("result", cli.output.cell(r.result)), ("unit", cli.output.cell(r.unit)), ("linger", cli.output.cell(if r.lingering { "on" } else { "off" }))]
+}

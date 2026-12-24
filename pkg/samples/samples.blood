@@ -1,0 +1,36 @@
+/// What the programs share.
+namespace samples
+
+/// Where the tests of search read recorded answers.
+pub const FIXTURES: str = "crates/search/tests/fixtures"
+/// An answer larger than this is not kept as a fixture.
+pub const MAX_BODY: u64 = 256 << 10
+
+pub fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+pub fn complain(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes("$line\n") }
+
+pub fn arguments() -> Vec<str> needs { std.sys.Env } { [a.clone() for a in std.os.args()] }
+
+fn spaces(text: str, width: u64) -> str { let n = std.text.char_count(text); if n < width { std.text.repeat(" ", width - n) } else { "" } }
+pub fn left(text: str, width: u64) -> str { "$text${spaces(text, width)}" }
+pub fn right(text: str, width: u64) -> str { "${spaces(text, width)}$text" }
+
+/// Runs `search` with its worker beside it.
+pub fn searched(s: search.Search, query: core.SearchQuery) -> core.SearchResult needs { search.Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    provide { search.Watch.Nobody } { s.search(query)? }
+}
+
+/// The certificates the system trusts.
+pub fn roots() -> tls.TrustStore needs { std.sys.TlsRoots, std.sys.Stdio } {
+    try { tls.TrustStore.system()? } catch { e => {
+        complain("cannot read the system's certificates: $e")
+        tls.TrustStore.new()
+    } }
+}
+
+/// Writes `body` to `name` under the fixtures.
+pub fn keep(name: str, body: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$FIXTURES/$name"
+    if core.text.rsplit_once(path, "/") is .Some(split) { std.sys.Fs.make_dir_all(split.0)? }
+    std.sys.Fs.write(path, body.to_vec())?
+}

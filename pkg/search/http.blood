@@ -1,0 +1,235 @@
+/// How search asks the network: what one request may take, when it is asked again, and what is said of one that
+/// failed. The requests themselves are the service `Web`, so tests answer them without a network.
+namespace search
+
+pub const VERSION: str = "0.9.0"
+
+const MILLISECOND: u64 = 1_000_000
+const SECOND: u64 = 1_000_000_000
+const DAY: u64 = 86_400_000_000_000
+
+/// Who a request says it is from.
+@derive(Copy, Eq, Show)
+pub enum Agent {
+    Engine,
+    /// A browser's name, so lookups of titles, pictures and subtitles say nothing about the program or the person.
+    Browser,
+    /// Names the program and says where it is from. Wikidata turns away a program that does not.
+    Named,
+}
+
+pub fn Agent.text(a: Agent) -> str {
+    match a { .Engine => "torrential/$VERSION", .Browser => "Mozilla/5.0", .Named => "torrential/$VERSION (https://github.com/nexxeln/torrential)" }
+}
+
+/// Where a request may lead.
+@derive(Eq, Show)
+pub enum Reach {
+    /// Any address, over up to ten redirects.
+    Anywhere,
+    /// The public internet, and an address off it only as the origin the request was at already: web seeds, whose
+    /// redirects must not lead inside. A host name is held to its public addresses.
+    Public,
+    /// The public internet, where each redirect must lead to an address a picture may come from. One that does
+    /// not is the answer itself.
+    Pictures(PictureFrom),
+}
+
+/// The hosts the catalogs' pictures are on: Cinemeta's under metahub.space, IMDb's under media-amazon.com, and
+/// image.tmdb.org, where Cinemeta's episode pictures redirect. A host matches an entry that it is or ends with
+/// after a dot. Checked live on 2026-11-13.
+const PICTURE_HOSTS: [str; 3] = ["metahub.space", "media-amazon.com", "image.tmdb.org"]
+
+/// Redirects of a picture, the one that is refused among them.
+pub const PICTURE_REDIRECTS: u32 = 5
+/// Redirects of a web seed, the one that is refused among them.
+pub const SEED_REDIRECTS: u32 = 10
+
+/// Where a picture may be fetched from. Each redirect is checked again.
+@derive(Eq, Show)
+pub struct PictureFrom {
+    /// The host of a Cinemeta mirror the person set in config.yaml.
+    pub mirror: Option<str> = .None
+    /// A plain HTTP loopback address, for tests against a local server.
+    pub plain: Option<std.url.Url> = .None
+}
+
+/// An `https` address on port 443 with no user name, whose host is a name under `PICTURE_HOSTS` or the mirror's,
+/// or an address on the plain origin.
+pub fn PictureFrom.allows(from: PictureFrom, url: std.url.Url) -> bool {
+    if from.plain is .Some(plain) { if plain.scheme == url.scheme && plain.host == url.host && plain.port == url.port { return true } }
+    if is_address(url.host) { return false }
+    let known = (from.mirror ?? "") == url.host
+    for host in PICTURE_HOSTS { if url.host == host || url.host.ends_with(".$host") { known = true } }
+    known && url.scheme == "https" && url.port.is_none() && url.userinfo.is_empty()
+}
+
+/// Whether `host` is an address written out and not a name.
+fn is_address(host: str) -> bool {
+    if host.starts_with("[") { return true }
+    let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    ip.is_some()
+}
+
+/// One request.
+@derive(Eq, Show)
+pub struct Ask {
+    pub url: std.url.Url
+    pub agent: Agent = .Engine
+    pub reach: Reach = .Anywhere
+    /// JSON to post. None gets.
+    pub json: Option<str> = .None
+    /// Asks for the first byte alone, to learn where the request lands. The answer comes without a body.
+    pub landing: bool = false
+    /// Bytes the body may have, unpacked.
+    pub cap: u64
+    /// When all of it must be over, as `std.sys.Clock.now` counts.
+    pub until: u64
+}
+
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: u16
+    /// Where it came from, once redirects were followed.
+    pub url: std.url.Url
+    /// Empty unless the answer is a success.
+    pub body: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub enum FetchError {
+    /// No answer came in the nanoseconds the fetch waited.
+    Timeout(u64),
+    Status(u16),
+    Connect(str),
+    TooLarge(u64),
+    Decode(str),
+}
+
+/// What a request in flight says of itself. `at` is the number it was asked under.
+pub enum Event {
+    /// The head of the last answer is here.
+    Head { at: u64, status: u16 },
+    Over { at: u64, reply: Result<Reply, FetchError> },
+}
+
+pub shareable service Web {
+    /// Asks, and answers with the whole body. As soon as the last redirect's head is here, sends `events` a
+    /// `Head`. An answer whose status is no success ends there, without its body. Gives up at `ask.until`, and as
+    /// soon as the scope it runs in is cancelled, and fails with `Timeout(0)` for both.
+    fn ask(ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply fails { FetchError };
+}
+
+pub fn Failure.of(e: FetchError) -> Failure {
+    match e {
+        .Timeout(_) => .Timeout,
+        .Status(status) => .Http(status),
+        .Connect(reason) => .Connect(reason.clone()),
+        .TooLarge(cap) => .BadResponse("response larger than $cap bytes"),
+        .Decode(reason) => .BadResponse(reason.clone()),
+    }
+}
+
+/// `e` in the words a person reads.
+pub fn FetchError.reason(e: FetchError) -> str {
+    match e {
+        .Timeout(waited) => {
+            let seconds = (waited + SECOND / 2) / SECOND
+            if seconds == 1 { "no response in 1 second" } else { "no response in $seconds seconds" }
+        }
+        .Status(status) => "HTTP $status",
+        .Connect(reason) | .Decode(reason) => clean(reason),
+        .TooLarge(cap) => "larger than ${cap >> 20} MiB",
+    }
+}
+
+fn milliseconds_since(started: u64) -> u32 needs { std.sys.Clock } { clamp_u32((std.sys.Clock.now() - started) / MILLISECOND) }
+
+/// The body at `ask.url`. A request that has not answered after three fifths of its time is joined by a second
+/// one, and a server's own error is asked again.
+pub fn fetch(ask: Ask) -> Vec<u8> needs { Web, std.sys.Clock, std.tasks.Tasks } fails { FetchError } { timed(ask, true)?.body }
+
+/// The answer to `ask`, which is asked once. Asking twice can cost twice: a Torznab search fans out to the
+/// person's private trackers, and one of those may count each request for a `.torrent` as a grab.
+pub fn fetch_once(ask: Ask) -> Reply needs { Web, std.sys.Clock, std.tasks.Tasks } fails { FetchError } { timed(ask, false)? }
+
+/// Whoever gives up, a timeout says how long the fetch waited.
+fn timed(ask: Ask, again: bool) -> Reply needs { Web, std.sys.Clock, std.tasks.Tasks } fails { FetchError } {
+    let started = std.sys.Clock.now()
+    let got: Result<Reply, FetchError> = if again { patient(ask) } else { once(ask) }
+    match move got {
+        .Ok(reply) => reply.clone(),
+        .Err(.Timeout(_)) => fail FetchError.Timeout(std.sys.Clock.now() - started),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// An answer whose status is no success is an error.
+fn judged(reply: Result<Reply, FetchError>) -> Result<Reply, FetchError> {
+    match reply {
+        .Ok(r) => if r.status >= 200 && r.status < 300 { .Ok(r.clone()) } else { .Err(.Status(r.status)) },
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+fn once(ask: Ask) -> Result<Reply, FetchError> needs { Web } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.new<Event>(0)
+    let reply: Result<Reply, FetchError> = try { Web.ask(ask, 0, events)? }
+    std.sync.Channel.release(move events)
+    judged(reply)
+}
+
+/// The least time left that is worth asking again in.
+const MIN_RETRY: u64 = 600_000_000
+
+fn patient(ask: Ask) -> Result<Reply, FetchError> needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    let left = ask.until.saturating_sub(std.sys.Clock.now())
+    let joins = left * 2 / 5 > MIN_RETRY
+    let (first, retried) = if joins { hedged(ask, left * 3 / 5) } else { (once(ask), false) }
+    if first is .Err(.Status(status)) {
+        if status >= 500 && !retried && ask.until.saturating_sub(std.sys.Clock.now()) > MIN_RETRY {
+            std.sys.Clock.sleep(std.time.millis(200))
+            return once(ask)
+        }
+    }
+    first
+}
+
+fn send(events: std.sync.Channel<Event>, ask: Ask, at: u64) needs { Web } {
+    let reply: Result<Reply, FetchError> = try { Web.ask(ask, at, events)? }
+    let _ = events.send(.Over { at, reply: judged(reply) })
+}
+
+/// The first request to succeed, where a second goes out when the first has said nothing for `wait`. Once the
+/// head of a good answer is here its request has won, however long the body takes, and the other one is
+/// dropped. Also whether there was a second.
+fn hedged(ask: Ask, wait: u64) -> (Result<Reply, FetchError>, bool) needs { Web, std.tasks.Tasks } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.new<Event>(0)
+    let out: (Result<Reply, FetchError>, bool) = scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        tasks.push(fork { send(events, ask, 0) })
+        let next: Option<Event> = match events.recv_timeout(wait) { .Ok(e) => .Some(e), .Err(_) => .None }
+        let second = next.is_none()
+        if second { tasks.push(fork { send(events, ask, 1) }) }
+        let won: Option<u64> = .None
+        let failed: u64 = 0
+        let got: Result<Reply, FetchError> = .Err(.Timeout(0))
+        loop {
+            let event: Event = match next { .Some(e) => e.clone(), .None => events.recv() ?? break }
+            next = .None
+            match event {
+                .Head { at, status } => if won.is_none() && status >= 200 && status < 300 { won = .Some(at) },
+                .Over { at, reply } => {
+                    if won is .Some(winner) { if winner != at { continue } }
+                    got = reply.clone()
+                    failed += 1
+                    if reply is .Ok(_) || won.is_some() || failed == tasks.len() { break }
+                }
+            }
+        }
+        for t in move tasks { std.tasks.Task.cancel(move t) }
+        (got, second)
+    }
+    std.sync.Channel.release(move events)
+    out
+}

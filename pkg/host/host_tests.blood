@@ -1,0 +1,18 @@
+namespace host
+
+test "a disk has a size, and a path that is not there has none" {
+    provide { Calls } {
+        let disk = room("/")?
+        assert disk.total > 0
+        assert disk.free <= disk.total
+        let missing = try { room("/not/there")?; "found" } catch { std.sys.IoError { kind, .. } => kind.message() }
+        assert missing == "No such file or directory"
+    }
+}
+
+test "a file system's magic number names the kinds that work over a network" {
+    assert kind_of_magic(0x6969) == Option.Some("nfs")
+    assert kind_of_magic(0xfe534d42) == Option.Some("smb2")
+    // ext4 and btrfs.
+    for local in [0xef53u64, 0x9123683eu64] { assert kind_of_magic(local).is_none() }
+}

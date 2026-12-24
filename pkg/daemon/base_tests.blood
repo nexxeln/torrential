@@ -1,0 +1,135 @@
+namespace daemon
+
+fn resolve(pairs: [(str, str)]) -> Paths fails { core.Error } { Paths.resolve(Env.of(pairs), 501, .Some("/Users/ada/Downloads"))? }
+
+test "TORRENTIAL_HOME holds everything but downloads" {
+    let p = resolve([("HOME", "/Users/ada"), ("TORRENTIAL_HOME", "/tmp/th")])?
+    assert p.state == "/tmp/th/state"
+    assert p.engine_token() == "/tmp/th/state/engine-token"
+    assert p.runtime == "/tmp/th/run"
+    assert p.downloads == "/Users/ada/Downloads/torrential"
+    assert p.plays() == "/tmp/th/data/plays"
+}
+
+test "the XDG folders apply without TORRENTIAL_HOME" {
+    let p = resolve([("HOME", "/Users/ada"), ("XDG_STATE_HOME", "/var/st")])?
+    assert p.state == "/var/st/torrential"
+    assert p.config == "/Users/ada/.config/torrential"
+    assert p.plays() == "/Users/ada/.local/share/torrential/plays"
+    assert p.runtime == "/tmp/torrential-501"
+    let p = resolve([("HOME", "/home/ada"), ("XDG_RUNTIME_DIR", "/run/user/501")])?
+    assert p.runtime == "/run/user/501/torrential"
+}
+
+test "the desktop's download folder is read as xdg-user-dirs writes it" {
+    let read = [
+        ("XDG_DOWNLOAD_DIR=\"$$HOME/Descargas\"\n", "/home/ada/Descargas"),
+        ("# a comment\nXDG_MUSIC_DIR=\"/m\"\n  XDG_DOWNLOAD_DIR = \"/big disk/in\\$$x\"\n", "/big disk/in$$x"),
+        ("XDG_DOWNLOAD_DIR=\"$$HOME/\"\n", ""),
+        ("XDG_DOWNLOAD_DIR=\"Downloads\"\n", ""),
+        ("XDG_DOWNLOAD_DIR=/plain\n", ""),
+    ]
+    for r in read { assert (download_dir("/home/ada", r.0) ?? "") == r.1 }
+}
+
+test "agents are detected by their variables" {
+    assert Env.of([("CLAUDECODE", "1")]).agent() == Option.Some(Agent.ClaudeCode)
+    assert Env.of([("AI_AGENT", "claude-code_2-1-301_agent")]).agent() == Option.Some(Agent.ClaudeCode)
+    assert Env.of([("CODEX_CI", "1")]).agent() == Option.Some(Agent.Codex)
+    assert Env.of([("AI_AGENT", "amp")]).agent() == Option.Some(Agent.Other)
+    assert Env.of([("CLAUDECODE", "")]).agent().is_none()
+    assert Env.of([]).agent().is_none()
+}
+
+test "a Codex sandbox mark names Codex inside another harness" {
+    let env = Env.of([("CLAUDECODE", "1"), ("CODEX_SANDBOX", "seatbelt")])
+    assert env.agent() == Option.Some(Agent.ClaudeCode)
+    assert env.sandbox_harness() == Option.Some(Agent.Codex)
+}
+
+fn held(pause: str, key: str, value: str) -> u64 {
+    Env.of([(daemon.hooks.DELETION_PAUSE, pause.clone()), (key.clone(), value.clone())]).pause(daemon.hooks.DELETION_PAUSE)
+}
+
+test "only a process a test started reads test settings" {
+    assert held("30s", "HOME", "/") == 0
+    // An engine on the public network is no test engine.
+    assert held("30s", daemon.hooks.NETWORK, "public") == 0
+    assert held("30s", daemon.hooks.NETWORK, "loopback") == 30 * SECOND
+    // And a minute at most.
+    assert held("2h", daemon.hooks.ENGINE, "fake") == 60 * SECOND
+    assert Env.of([(daemon.hooks.VERSION, "0.1.0")]).version() == VERSION
+    assert Env.of([(daemon.hooks.VERSION, "0.1.0"), (daemon.hooks.ENGINE, "fake")]).version() == "0.1.0"
+}
+
+test "a leading tilde means the home folder" {
+    let env = Env.of([("HOME", "/Users/ada")])
+    assert env.expand_home("~") == "/Users/ada"
+    assert env.expand_home("~/Movies/films") == "/Users/ada/Movies/films"
+    for home in ["~/", "~//", "~/.", "~/./"] { assert env.expand_home(home) == "/Users/ada" }
+    for x in ["~//x", "~/./x", "~/x/", "~/x/./"] { assert env.expand_home(x) == "/Users/ada/x" }
+    assert env.expand_home("~/a//b/../c") == "/Users/ada/a//b/../c"
+    assert env.expand_home("~ada/Movies") == "~ada/Movies"
+    assert env.expand_home("/srv/~/films") == "/srv/~/films"
+    assert Env.of([]).expand_home("~/Movies") == "~/Movies"
+}
+
+test "a bad test setting is a usage error that names it" {
+    let env = Env.of([(daemon.hooks.NETWORK, "loopback"), (daemon.hooks.PEERS, "127.0.0.1:1, nope")])
+    let said = try { let _ = env.loopback_peers()?; "" } catch { core.Error { message, .. } => message }
+    assert said == "TORRENTIAL_TEST_PEERS has \" nope\", which is not an address"
+    let env = Env.of([(daemon.hooks.NETWORK, "loopback"), (daemon.hooks.ENDPOINTS, "a = http://x/,b")])
+    let said = try { let _ = env.endpoints(daemon.hooks.ENDPOINTS)?; "" } catch { core.Error { message, .. } => message }
+    assert said == "TORRENTIAL_TEST_ENDPOINTS has \"b\", which is not name=url"
+}
+
+test "every error exits with a listed code other than pending" {
+    for error in core.ERROR_CODES {
+        let code = daemon.exit.code(error)
+        assert code != daemon.exit.PENDING
+        assert (for m in daemon.exit.meanings() { if m.0 == code { break true } } else { false })
+    }
+    assert daemon.exit.code(.AmbiguousRef) == 3 && daemon.exit.code(.PathConflict) == 4
+    assert daemon.exit.code(.ProvidersUnavailable) == 5 && daemon.exit.code(.DiskFull) == 7
+}
+
+test "the reserve is two percent, between two and ten GiB" {
+    assert reserve(10 * GIB) == 2 * GIB
+    assert reserve(256_000_000_000) == 5_120_000_000
+    assert reserve(1_000_000_000_000) == 10 * GIB
+    assert reserve(4_000_000_000_000) == 10 * GIB
+}
+
+test "a path's name and the folder it is in" {
+    let cases = [("/a/b", "b", "/a"), ("/a", "a", "/"), ("a", "a", ""), ("/a/b/", "b", "/a"), ("/", "", "-"), ("/a/..", "", "/a"), ("//a", "a", "/"), ("/a/b/.", "b", "/a"), ("//", "", "-"), ("./a", "a", ".")]
+    for c in cases {
+        assert (daemon.files.name(c.0) ?? "") == c.1
+        assert (daemon.files.parent(c.0) ?? "-") == c.2
+    }
+}
+
+test "a file is written whole, keeps its permissions, and a private one is for its owner alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, host.Calls } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer dir.close()?
+        let path = "${dir.path()}/f"
+        daemon.files.make_folders("${dir.path()}/x/y", 0o700)?
+        daemon.files.make_folders("${dir.path()}/x/y", 0o700)?
+        daemon.files.write_atomic(path, "one")?
+        host.set_mode(path, 0o640)?
+        daemon.files.write_atomic(path, "two")?
+        assert std.sys.Fs.read_text(path)? == "two"
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o640
+        daemon.files.write_private(path, "three")?
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+        daemon.files.remove(path)?
+        daemon.files.remove(path)?
+        let said = try { daemon.files.write_atomic("${dir.path()}/no/f", "x")?; "" } catch { std.sys.IoError { kind, path } => daemon.files.why(std.sys.IoError { kind, path }) }
+        assert said == "No such file or directory (os error 2)"
+    }
+}
+
+test "a program that is not one is described as the system does" {
+    if !(std.os.target() is .Windows) { assert daemon.files.why(std.sys.io_of(8, "mpv")) == "Exec format error (os error 8)" }
+}

@@ -1,0 +1,1091 @@
+/// What plays once the engine has said what is in the file: the video element, everything a key or a button can ask of
+/// it, and what follows it. Another source of the same video takes over the same element, which keeps the screen full
+/// and the browser's leave to play sound.
+namespace web
+
+/// The controls hide after this long without input while the video plays.
+const AWAKE_MS: f64 = 2500.0
+/// A click waits this long for a second one before it plays or pauses, so a double click only toggles fullscreen.
+const DOUBLE_MS: f64 = 220.0
+/// Scroll-wheel distance for one 5% step of volume.
+const WHEEL_STEP: f64 = 60.0
+const HINT_MS: f64 = 12000.0
+const RESUMED_MS: f64 = 8000.0
+const SAVE_EVERY_MS: f64 = 5000.0
+const BEZEL_MS: f64 = 500.0
+const JUMP_MS: f64 = 900.0
+const NOTE_MS: f64 = 1400.0
+/// The spinner waits this long, so short seeks and quick refills do not flash it.
+const PATIENCE_MS: f64 = 450.0
+/// With no bytes arriving for this long, the wait is on the swarm.
+const STARVED_MS: f64 = 8000.0
+const UP_NEXT_SECONDS: u64 = 10
+/// Going back from this early in a chapter goes to the one before it.
+const CHAPTER_GRACE: f64 = 3.0
+pub const SPEEDS: [f64; 10] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+
+/// What the player shows of a video element, without the playhead: time and buffered ranges change many times a
+/// second, and the parts that draw them read the element themselves.
+@derive(Copy, Eq)
+pub struct Seen {
+    paused: bool = true
+    /// Not enough data to play at the current time.
+    waiting: bool = true
+    /// A frame has been shown since the element was given a file.
+    started: bool = false
+    ended: bool = false
+    volume: f64 = 1.0
+    muted: bool = false
+    speed: f64 = 1.0
+    /// Seconds, or None until the element knows.
+    duration: Option<f64> = .None
+}
+
+/// The pages of the settings popover. `Subtitles` also opens straight from its own button.
+@derive(Copy, Eq)
+pub enum Setting { Main, Subtitles, Languages, Versions, Style, Audio, Speed }
+
+/// A line at the top: what changed and its new value. `level` draws a bar from 0 to 1.
+struct Note { text: str, level: Option<f64>, until: f64 }
+
+/// The elements that follow the playhead, and are written to without drawing the page.
+@derive(Copy, Eq)
+pub enum Part { Video, Frame, Bar, Played, Thumb, Buffered, Clock, ClockToo }
+
+fn Part.at(p: Part) -> u64 {
+    match p { .Video => 0, .Frame => 1, .Bar => 2, .Played => 3, .Thumb => 4, .Buffered => 5, .Clock => 6, .ClockToo => 7 }
+}
+
+pub enum StageMsg {
+    /// An element of the player is on the page.
+    Shown(Part),
+    /// The video element said something.
+    Video,
+    /// The screen is about to be painted.
+    Frame,
+    /// Time to save the place.
+    Save,
+    /// Once a second, for the recovery and a switch.
+    Watch,
+    Played,
+    Refused,
+    /// A button that a key also stands for.
+    Do(web.keys.Command),
+    /// The play button in the middle, which says nothing over the picture.
+    Start,
+    Replay,
+    Next,
+    CountDown,
+    StayHere,
+    Retry,
+    /// The pointer over the player, on the controls, or off them.
+    Wake,
+    OnControls,
+    OffControls,
+    /// The pointer on the picture.
+    Up,
+    Clicked,
+    Single,
+    Wheel,
+    StartOver,
+    Fullscreen,
+    PictureInPicture,
+    AirPlay,
+    FlipClock,
+    Volume,
+    Menu(Setting),
+    Open(Setting),
+    MenuBack,
+    MenuClose,
+    MenuKey,
+    MenuShown,
+    Pick { key: str },
+    Shift(f64),
+    InSync,
+    Scale(f64),
+    Backing(web.storage.Backing),
+    Lift,
+    Hear { stream: u32 },
+    Speed(f64),
+    Files,
+    /// A panel's own row takes focus.
+    PanelShown,
+    CloseFiles,
+    Sources,
+    OpenSources,
+    CloseSources,
+    FocusSources,
+    CloseSheet,
+    /// A click inside a dialog, which the layer around it does not hear.
+    Inside,
+    BarDown,
+    BarMove,
+    BarUp,
+    BarCancel,
+    BarLeave,
+    Pieces,
+    PiecesAgain,
+    Online,
+    OnlineAgain,
+    Cues { turn: u32 },
+    /// The pointer rested on one place of the bar.
+    Rested { key: str },
+    Framed { key: str, step: u32 },
+    Media { action: str },
+    Locked,
+}
+
+pub struct Stage {
+    /// Whether a video plays. The rest means something only then.
+    on: bool = false
+    /// Counts stages, so what one asked for does not reach the next.
+    n: u32 = 0
+    id: str = ""
+    file: u32 = 0
+    url: str = ""
+    media: web.api.MediaInfo = web.api.MediaInfo { duration: .None, container: "", video: .None, audio: [], subtitles: [], direct: .None, ffmpeg: .Missing, chapters: [] }
+    /// The torrent's videos, which the files panel lists when there are several. Empty for a title.
+    videos: Vec<core.TorrentFile> = []
+    /// Seconds.
+    start: f64 = 0.0
+    seen: Seen = Seen {}
+    /// The last time played, which a new source starts from and the position memory stores.
+    last_time: f64 = 0.0
+    resumed: bool = false
+    resumed_until: f64 = 0.0
+    /// The audio stream the person chose, or None for the file's own choice.
+    audio: Option<u32> = .None
+    /// False once the browser said it reads the file and did not.
+    direct: bool = true
+    plan: web.plan.Plan = .NoDecoder
+    /// What the source was made for. A new one is made when that changes.
+    wired: str = ""
+    /// Counts Try agains. Each builds the source anew, since a phone that locked can leave the old one dead.
+    attempt: u32 = 0
+    begins: Option<f64> = .None
+    failure: Option<web.api.Error> = .None
+    /// The browser refused to start without a click.
+    needs_click: bool = false
+    /// The source waits for the person, who paused the one before it.
+    held: bool = false
+    unsaved: web.saving.Unsaved = web.saving.Unsaved {}
+    saves: Option<Timer> = .None
+    saves_with: Option<f64> = .None
+    subtitles: web.tracks.Subtitles = web.tracks.Subtitles {}
+    online_request: u32 = 0
+    cues: web.cues.CueTrack = web.cues.CueTrack {}
+    /// The track the cues are of.
+    cues_for: str = ""
+    lines: Vec<web.vtt.Cue> = []
+    native: web.cues.Native = web.cues.Native {}
+    /// Seconds the subtitles show later than written.
+    offset: f64 = 0.0
+    style: web.storage.SubtitleStyle = web.storage.SubtitleStyle {}
+    /// The track last announced. None before the first draw, which announces nothing.
+    announced: Option<str> = .None
+    /// An online track made for another release can be early or late. This one's player says so.
+    hint: str = ""
+    hint_until: f64 = 0.0
+    /// The pages of the settings opened so far, the current one last.
+    menu: Vec<Setting> = []
+    files: bool = false
+    sources: bool = false
+    sources_were: bool = false
+    sheet: bool = false
+    stats: bool = false
+    stats_until: f64 = 0.0
+    /// The pointer rests on the controls, which keeps them shown.
+    on_controls: bool = false
+    awake: bool = true
+    awake_until: f64 = 0.0
+    /// The timeline takes focus once it shows.
+    focus_bar: bool = false
+    /// A symbol in the middle of the picture: when it was drawn, and whether it is Play.
+    bezel: Option<(f64, bool)> = .None
+    /// Seconds jumped, summed while jumps keep coming, on the side they went to.
+    jump: Option<(f64, f64)> = .None
+    note: Option<Note> = .None
+    click: Option<Timer> = .None
+    tap_at: f64 = -1000.0
+    tap_side: f64 = 0.0
+    mouse: bool = true
+    wheel: f64 = 0.0
+    fullscreen: bool = false
+    /// The click under way closed the list of TVs, and does nothing else to the picture.
+    cast_closed: bool = false
+    /// The time the pointer is dragging the seek bar to.
+    scrub: Option<f64> = .None
+    /// Where the pointer is along the bar, from 0 to 1.
+    pointed: Option<f64> = .None
+    drawn_at: f64 = -1.0
+    drawn_buffered: bool = false
+    /// The ranges the bar shows as buffered, in percent.
+    buffered: Vec<(f64, f64)> = []
+    drawn_second: f64 = -1.0
+    /// The seconds the time label shows, and whether it counts down.
+    drawn_clock: (f64, bool) = NO_CLOCK
+    /// The time label counts down.
+    remaining: bool = false
+    chapter: Option<u64> = .None
+    /// The engine's piece map of the file, while it answers.
+    pieces: Option<Vec<f64>> = .None
+    pieces_request: u32 = 0
+    pieces_timer: Option<Timer> = .None
+    polling: bool = false
+    /// Asked for before every repaint, and its slot.
+    frames: (web.js.Val, u32) = NO_FRAMES
+    thumb: Thumbing = Thumbing {}
+    /// Seconds to the next episode, or None when the person stays.
+    left: Option<u64> = .None
+    ending: bool = false
+    countdown: Option<Timer> = .None
+    waits_from: Option<f64> = .None
+    impatient: bool = false
+    starves_from: Option<f64> = .None
+    starved: bool = false
+    session: str = ""
+    session_slots: Vec<u32> = []
+    lock: web.js.Val = web.js.UNDEFINED
+    awaked: bool = false
+    watch: Option<Timer> = .None
+    watch_for: str = ""
+}
+
+fn App.on_stage(a: App, move m: StageMsg) -> Msg { .Stage { n: a.stage.n, m } }
+
+pub fn Stage.heard(s: Stage) -> Option<u32> {
+    if s.audio.is_some() { return s.audio }
+    match web.audio.default_of(s.media.audio) { .Some(i) => .Some(s.media.audio[i].stream), .None => .None }
+}
+
+/// Seconds, once known.
+pub fn Stage.length(s: Stage) -> Option<f64> { if s.media.duration.is_some() { s.media.duration } else { s.seen.duration } }
+
+pub fn Stage.converts(s: Stage) -> bool { s.media.ffmpeg == web.api.Readiness.Ready }
+
+const NO_CLOCK: (f64, bool) = (-1.0, false)
+const NO_FRAMES: (web.js.Val, u32) = (web.js.UNDEFINED, 0)
+
+/// Starts a video on the element, from `start` seconds.
+pub fn App.stage_enter(mut a: App, play: web.api.PlayInfo, media: web.api.MediaInfo, start: f64, resumed: bool, held: bool, hears: Vec<str>) needs { Page } {
+    let now = web.Browser.steady()
+    let n = a.stage.n + 1
+    let p = web.storage.preferences()
+    let local = web.tracks.local(play.subtitles, media.subtitles)
+    let videos: Vec<core.TorrentFile> = []
+    if a.route is .Watch { .. } { for f in play.files { if web.release.is_video_file(f.path) { videos.push(f.clone()) } } }
+    a.stage = Stage {
+        on: true, n, id: play.id.clone(), file: play.video.index, url: play.video.url.clone(), media: media.clone(),
+        videos: in_order(move videos, { f => f.path.clone() }, "en"),
+        start, last_time: start, resumed, resumed_until: now + RESUMED_MS, held,
+        audio: web.plan.starting_audio(media, hears),
+        subtitles: web.tracks.Subtitles.new(move local, p.subtitles ?? ""),
+        style: p.style, remaining: p.show_remaining, awake_until: now + AWAKE_MS,
+    }
+    if a.player.video.exists() { let _ = a.stage_seen("") }
+    a.stage_online()
+    let (callback, slot) = a.slots.always(a.on_stage(.Frame))
+    a.stage.frames = (callback.keep(), slot)
+    a.stage_frame_next()
+}
+
+/// Sorted by name as a person counts: `2` before `10` with `locale`, and as the browser sorts words without.
+pub fn in_order<T: std.Clone>(move all: Vec<T>, name: T -> str, locale: str) -> Vec<T> needs { Page } {
+    let out: Vec<T> = []
+    let names: Vec<str> = []
+    for x in all {
+        let own = name(x)
+        let at = out.len()
+        while at > 0 {
+            let args: Vec<web.js.Val> = [web.js.text(own)]
+            if !locale.is_empty() { args.append_move([web.js.text(locale), web.js.object([("numeric", web.js.TRUE)])]) }
+            if web.js.text(names[at - 1]).call("localeCompare", args).number() <= 0.0 { break }
+            at -= 1
+        }
+        let _ = try out.insert(at, x.clone())
+        let _ = try names.insert(at, own)
+    }
+    out
+}
+
+/// Ends what follows the video, and saves its place.
+pub fn App.stage_leave(mut a: App) needs { Page } {
+    if !a.stage.on { return }
+    a.stage_remember(!hidden())
+    for t in [a.stage.saves, a.stage.click, a.stage.pieces_timer, a.stage.countdown, a.stage.watch] { a.clear(t) }
+    a.stop(a.stage.online_request)
+    a.stop(a.stage.pieces_request)
+    a.cues_drop()
+    a.native_over()
+    a.thumb_drop()
+    a.session_over()
+    a.lock_drop()
+    if !a.stage.wired.is_empty() { a.source_close() }
+    a.slots.drop(a.stage.frames.1)
+    a.stage.frames.0.release()
+    a.stage = Stage { n: a.stage.n + 1 }
+}
+
+fn hidden() -> bool needs { Page } { web.js.document().get("hidden").truthy() }
+
+fn App.stage_frame_next(mut a: App) needs { Page } {
+    let _ = web.js.GLOBAL.call("requestAnimationFrame", [a.stage.frames.0])
+}
+
+/// Reads the element again after it said `event`. True when what the player shows of it changed.
+fn App.stage_seen(mut a: App, event: str) -> bool needs { Page } {
+    let v = a.player.video
+    let s = a.stage.seen
+    let was = s
+    if event == "emptied" { s.started = false }
+    let enough = v.get_number("readyState") >= 3.0
+    s.paused = v.get("paused").truthy()
+    s.ended = v.get("ended").truthy()
+    if event == "playing" || event == "canplay" && playhead(v) > 0.0 || !s.paused && enough && playhead(v) > 0.0 { s.started = true }
+    s.waiting = !s.ended && (v.get("seeking").truthy() || !enough)
+    s.volume = v.get_number("volume")
+    s.muted = v.get("muted").truthy()
+    s.speed = v.get_number("playbackRate")
+    let length = v.get_number("duration")
+    s.duration = if std.f64.is_nan(length) || std.f64.is_infinite(length) { .None } else { .Some(length) }
+    a.stage.seen = s
+    s != was
+}
+
+/// The events of the video element the player hears.
+pub const VIDEO_EVENTS: [str; 24] = [
+    "loadstart", "emptied", "loadedmetadata", "loadeddata", "durationchange", "canplay", "canplaythrough", "playing",
+    "waiting", "stalled", "play", "pause", "seeking", "seeked", "timeupdate", "ended", "volumechange", "ratechange",
+    "enterpictureinpicture", "leavepictureinpicture", "error", "webkitbeginfullscreen", "webkitendfullscreen",
+    "webkitplaybacktargetavailabilitychanged",
+]
+
+fn App.stage_video(mut a: App, ev: web.js.Val) needs { Page } {
+    let v = a.player.video
+    let event = ev.get("type").to_text()
+    a.quiet = !a.stage_seen(event)
+    match event {
+        "loadedmetadata" => a.source_measured(),
+        "seeking" => a.source_seeking(),
+        "waiting" => a.source_short(),
+        "error" => if !a.stage.wired.is_empty() { a.source_fail(media_error(v)) },
+        "webkitplaybacktargetavailabilitychanged" => {
+            a.player.air_play = ev.get("availability").to_text() == "available"
+            a.quiet = false
+        }
+        "webkitbeginfullscreen" => a.native_begin(),
+        "webkitendfullscreen" => a.native_over(),
+        "play" => {
+            a.stage.unsaved.resume()
+            a.stage_remember(!hidden())
+        }
+        "timeupdate" | "ended" => {
+            if a.stage.seen.started {
+                let done = v.get("ended").truthy()
+                a.stage.last_time = match a.stage.length() { .Some(d) => if done && d > 0.0 { d } else { playhead(v) }, .None => playhead(v) }
+                a.stage.unsaved.moved(!v.get("paused").truthy() || done)
+            }
+            if event == "ended" { a.stage_remember(!hidden()) }
+        }
+        "pause" => a.stage_remember(!hidden()),
+        "seeked" => a.cues_follow(),
+        _ => {}
+    }
+    if event == "timeupdate" || event == "seeked" { a.native_sync() }
+}
+
+/// Saves the place when there is one to save. `seen` says that a person could see the page up to now.
+fn App.stage_remember(mut a: App, seen: bool) needs { Page } {
+    if a.stage.unsaved.take(seen) is .Some(save) { a.player_save(a.stage.last_time, a.stage.saves_with, save.starts) }
+}
+
+/// The page was hidden or shown.
+pub fn App.stage_visibility(mut a: App) needs { Page } {
+    if !a.stage.on { return }
+    let gone = hidden()
+    // The page was in view until it hid, so where it got to is still worth saving.
+    if gone { a.stage_remember(true) }
+    // A phone that locked mid-play comes back with a dead stream. Coming back to the page tries again by itself.
+    if !gone && a.stage.failure.is_some() {
+        a.stage.attempt += 1
+        a.quiet = false
+    }
+    if a.stage.awaked { a.lock_take() }
+}
+
+pub fn App.stage_hidden(mut a: App) needs { Page } { if a.stage.on { a.stage_remember(true) } }
+
+pub fn App.stage_filled(mut a: App) needs { Page } {
+    if !a.stage.on { return }
+    let full = web.js.document().get("fullscreenElement")
+    a.stage.fullscreen = full.exists() && full.same(a.player.parts[Part.Frame.at()])
+    a.quiet = false
+}
+
+/// Puts the source, the subtitles, and what the system shows in step with what was chosen, before the page is drawn.
+pub fn App.stage_settle(mut a: App) needs { Page } {
+    if !a.stage.on || !a.player.video.exists() { return }
+    a.stage_wire()
+    // The place is saved with the length it has, and again once that changes.
+    let length = a.stage.length()
+    if a.stage.saves.is_none() || length != a.stage.saves_with {
+        if a.stage.saves.is_some() {
+            a.clear(a.stage.saves)
+            a.stage_remember(!hidden())
+        }
+        a.stage.saves_with = length
+        a.stage.saves = a.every(SAVE_EVERY_MS, a.on_stage(.Save))
+    }
+    a.stage_subtitles()
+    a.pieces_settle()
+    a.thumb_settle()
+    a.session_settle()
+    let playing = !a.stage.seen.paused && !a.stage.seen.ended
+    if playing != a.stage.awaked {
+        a.stage.awaked = playing
+        if playing { a.lock_take() } else { a.lock_drop() }
+    }
+    let now = web.Browser.steady()
+    let job = a.playing_job()
+    let waits = a.stage.seen.started && a.stage.seen.waiting && !a.stage.seen.ended
+    if waits != a.stage.waits_from.is_some() {
+        a.stage.waits_from = if waits { .Some(now) } else { .None }
+        a.stage.impatient = false
+    }
+    let starves = waits && !(job is .Some(j) && (j.progress.down_rate > 0 || j.status is .Done { .. }))
+    if starves != a.stage.starves_from.is_some() {
+        a.stage.starves_from = if starves { .Some(now) } else { .None }
+        a.stage.starved = false
+    }
+    let ending = a.stage.seen.ended && !a.stage_stuck()
+    if ending != a.stage.ending {
+        a.stage.ending = ending
+        a.clear(a.stage.countdown)
+        a.stage.left = .None
+        if ending && a.neighbor(true).is_some() {
+            a.stage.left = .Some(UP_NEXT_SECONDS)
+            a.stage.countdown = a.after(1000.0, a.on_stage(.CountDown))
+        }
+    }
+    // A remote goes back to the button that opened the list, once the bars it covered take focus again.
+    if a.stage.sources_were && !a.stage.sources && a.tv { a.then(a.on_stage(.FocusSources)) }
+    a.stage.sources_were = a.stage.sources
+    a.player_watch()
+}
+
+/// Whether the video cannot go on.
+pub fn App.stage_stuck(a: App) -> bool { a.stage.failure.is_some() || a.stage.plan.is_blocked() }
+
+/// Makes a source for the element when what it needs changed.
+fn App.stage_wire(mut a: App) needs { Page } {
+    a.stage.plan = web.plan.of(a.stage.media, a.stage.audio, a.stage.direct)
+    if a.stage.failure.clone() is .Some(error) {
+        // A file the browser said it could read, but could not: the engine repackages it.
+        if a.stage.plan is .Direct && a.stage.converts() && (error.code == "media_error_3" || error.code == "media_error_4") {
+            a.stage.direct = false
+            a.stage.failure = .None
+            a.stage.plan = web.plan.of(a.stage.media, a.stage.audio, false)
+        } else {
+            a.player_stuck(error)
+        }
+    }
+    let key = match a.stage.plan {
+        .Direct => "direct",
+        .Remux { kind, convert } => web.text.glue([kind, " ", "${convert}"]),
+        _ => "",
+    }
+    let duration = match a.stage.media.duration { .Some(d) => web.text.number(d), .None => "" }
+    let wired = if key.is_empty() { "" } else { web.text.glue([key, " ", web.text.whole((a.stage.heard() ?? 0).to_u64()), " ", duration, " ", web.text.whole(a.stage.attempt.to_u64())]) }
+    if wired == a.stage.wired { return }
+    if !a.stage.wired.is_empty() { a.source_close() }
+    a.stage.wired = wired.clone()
+    if wired.is_empty() { return }
+    a.source_open(a.stage.last_time)
+    a.stage.failure = .None
+    let v = a.player.video
+    let p = web.storage.preferences()
+    v.set("volume", web.js.num(p.volume))
+    v.set("muted", web.js.bool(p.muted))
+    v.set("playbackRate", web.js.num(p.speed))
+    v.set("defaultPlaybackRate", web.js.num(p.speed))
+    if a.stage.held {
+        a.stage.needs_click = true
+    } else {
+        let playing = v.call("play", [])
+        if playing.exists() { let _ = a.slots.settle(playing, a.on_stage(.Played), a.on_stage(.Refused)) }
+    }
+    a.stage.held = false
+    let _ = a.stage_seen("")
+}
+
+fn App.stage_note(mut a: App, text: str, level: Option<f64>) needs { Page } {
+    a.stage.note = .Some(Note { text: text.clone(), level, until: web.Browser.steady() + NOTE_MS })
+    a.quiet = false
+}
+
+fn App.stage_wake(mut a: App) needs { Page } {
+    a.stage.awake_until = web.Browser.steady() + AWAKE_MS
+    if !a.stage.awake {
+        a.stage.awake = true
+        a.quiet = false
+    }
+}
+
+/// Every key shows the controls, also one that a menu or a remote's focus keeps to itself.
+pub fn App.stage_any_key(mut a: App) needs { Page } {
+    a.quiet = true
+    if a.stage.on { a.stage_wake() }
+}
+
+fn App.play(mut a: App) needs { Page } {
+    let playing = a.player.video.call("play", [])
+    if playing.exists() { let _ = a.slots.settle(playing, .Idle, .Idle) }
+}
+
+/// `shown` draws the play or pause symbol over the picture, for actions with no button under the pointer.
+fn App.toggle(mut a: App, shown: bool) needs { Page } {
+    let v = a.player.video
+    let start = v.get("paused").truthy() || v.get("ended").truthy()
+    if start { a.play() } else { let _ = v.call("pause", []) }
+    if shown { a.stage.bezel = .Some((web.Browser.steady(), start)) }
+    a.quiet = !shown
+}
+
+fn App.landing(a: App, time: f64) -> f64 {
+    let last = match a.stage.length() { .Some(d) => std.f64.max(0.0, d - 0.25), .None => std.f64.INFINITY }
+    std.f64.min(std.f64.max(0.0, time), last)
+}
+
+fn App.seek_to(a: App, time: f64) needs { Page } { seek(a.player.video, a.landing(time)) }
+
+/// Jumps in one direction add up while the indicator is still showing.
+fn App.seek_by(mut a: App, seconds: f64) needs { Page } {
+    a.seek_to(playhead(a.player.video) + seconds)
+    let sum = seconds
+    if a.stage.jump is .Some(j) { if (j.0 < 0.0) == (seconds < 0.0) { sum = j.0 + seconds } }
+    a.stage.jump = .Some((sum, web.Browser.steady() + JUMP_MS))
+    a.quiet = false
+}
+
+fn App.set_volume(mut a: App, volume: f64) needs { Page } {
+    let v = a.player.video
+    v.set("volume", web.js.num(std.f64.min(1.0, std.f64.max(0.0, web.text.round(volume * 100.0) / 100.0))))
+    v.set("muted", web.js.bool(v.get_number("volume") == 0.0))
+    a.save_volume()
+}
+
+fn App.save_volume(mut a: App) needs { Page } {
+    let v = a.player.video
+    let p = web.storage.preferences()
+    p.volume = v.get_number("volume")
+    p.muted = v.get("muted").truthy()
+    web.storage.save_preferences(p)
+    let says = if p.muted || p.volume == 0.0 { "Muted" } else { web.text.glue(["Volume ", web.text.number(web.text.round(p.volume * 100.0)), "%"]) }
+    a.stage_note(says, .Some(if p.muted { 0.0 } else { p.volume }))
+}
+
+fn App.set_speed(mut a: App, speed: f64) needs { Page } {
+    let v = a.player.video
+    v.set("playbackRate", web.js.num(speed))
+    v.set("defaultPlaybackRate", web.js.num(speed))
+    let p = web.storage.preferences()
+    p.speed = speed
+    web.storage.save_preferences(p)
+    a.stage_note(if speed == 1.0 { "Normal speed" } else { web.text.glue([web.text.number(speed), "× speed"]) }, .None)
+}
+
+fn App.chapter_by(mut a: App, on: bool) needs { Page } {
+    let time = playhead(a.player.video)
+    let chapters = a.stage.media.chapters.clone()
+    let now = match (chapters.find_index { c => c.start <= time && time < c.end }) {
+        .Some(i) => i,
+        .None => {
+            a.stage_note("This video has no chapters", .None)
+            return
+        }
+    }
+    let to = now
+    if on {
+        to += 1
+    } else if time - chapters[now].start <= CHAPTER_GRACE {
+        if now == 0 {
+            a.stage_note("This is the first chapter", .None)
+            return
+        }
+        to -= 1
+    }
+    if to >= chapters.len() {
+        a.stage_note("This is the last chapter", .None)
+        return
+    }
+    a.seek_to(chapters[to].start)
+    a.stage_note(chapters[to].title ?? web.text.glue(["Chapter ", web.text.whole(to + 1)]), .None)
+}
+
+fn App.fill_screen(mut a: App) needs { Page } {
+    let document = web.js.document()
+    let v = a.player.video
+    if document.get("fullscreenElement").exists() {
+        let leaving = document.call("exitFullscreen", [])
+        if leaving.exists() { let _ = a.slots.settle(leaving, .Idle, .Idle) }
+    } else if document.get("fullscreenEnabled").truthy() {
+        let filling = a.player.parts[Part.Frame.at()].call("requestFullscreen", [])
+        if filling.exists() { let _ = a.slots.settle(filling, a.on_stage(.Fullscreen), .Idle) }
+    } else {
+        // Safari on iPhone fills the screen only with its own player, and refuses until the video's size is known.
+        let _ = v.call("webkitEnterFullscreen", [])
+    }
+}
+
+/// A phone turns sideways for a wide picture once it fills the screen. Browsers that cannot hold the turn refuse, which
+/// changes nothing.
+fn App.turn_sideways(mut a: App) needs { Page } {
+    let v = a.player.video
+    if !web.js.media("(pointer: coarse)") || v.get_number("videoWidth") <= v.get_number("videoHeight") { return }
+    let turning = web.js.GLOBAL.get("screen").get("orientation").call("lock", [web.js.text("landscape")])
+    if turning.exists() { let _ = a.slots.settle(turning, .Idle, .Idle) }
+}
+
+pub fn can_fill_screen(video: web.js.Val) -> bool needs { Page } {
+    web.js.document().get("fullscreenEnabled").truthy() || video.get("webkitEnterFullscreen").exists()
+}
+
+fn App.stage_shift(mut a: App, seconds: f64) needs { Page } {
+    let key = match a.stage.subtitles.chosen() { .Some(t) => t.key, .None => "" }
+    if key.is_empty() {
+        a.stage_note("Subtitles are off", .None)
+        return
+    }
+    let next = web.text.round(seconds * 10.0) / 10.0
+    if next != a.stage.offset { a.stage.hint_until = web.Browser.steady() + HINT_MS }
+    a.stage.offset = next
+    web.storage.save_subtitle_offset(a.stage.id, a.stage.file, key, next)
+    a.stage_note(if next == 0.0 { "Subtitles in sync" } else { web.text.glue(["Subtitles ", offset_text(next)]) }, .None)
+    a.native_again()
+}
+
+fn App.stage_hear(mut a: App, i: u64) needs { Page } {
+    let track = a.stage.media.audio[i].clone()
+    a.stage.audio = .Some(track.stream)
+    if track.language is .Some(tag) { if web.language.code(tag) is .Some(language) { a.player.language = language } }
+    a.stage_note(web.text.glue(["Audio: ", audio_label(track)]), .None)
+}
+
+/// Closes the settings. Focus in them goes back to the button that opened them.
+fn App.menu_close(mut a: App) needs { Page } {
+    let root = a.player.parts[Part.Frame.at()].call("querySelector", [web.js.text("[data-menu-root]")])
+    let within = root.call("contains", [web.js.document().get("activeElement")]).truthy()
+    let opener = root.call("querySelector", [web.js.text("[aria-expanded=true]")])
+    a.stage.menu = []
+    if within && opener.exists() { let _ = opener.call("focus", []) }
+    a.quiet = false
+}
+
+fn App.sources_open(mut a: App) needs { Page } {
+    a.stage.menu = []
+    a.player.listed = true
+    a.stage.sources = true
+}
+
+/// What N and P say when nothing plays after or before.
+fn App.no_neighbor(a: App, next: bool) -> str {
+    match a.player_kind() {
+        .Episode => if next { "This is the last episode" } else { "This is the first episode" },
+        .Film => if next { "Nothing plays after this film" } else { "Nothing plays before this film" },
+        .Torrent => if next { "This is the last video of the torrent" } else { "This is the first video of the torrent" },
+    }
+}
+
+/// Does what a key, a button, or a media key asks, each with its on-screen answer.
+fn App.stage_run(mut a: App, c: web.keys.Command) needs { Page } {
+    let v = a.player.video
+    a.quiet = false
+    match c {
+        .Toggle => a.toggle(true),
+        .SeekBy(seconds) => a.seek_by(seconds),
+        .SeekTo(fraction) => if a.stage.length() is .Some(d) && d > 0.0 {
+            a.seek_to(d * fraction)
+            a.stage_note(web.format.clock(a.landing(d * fraction)), .None)
+        },
+        // One frame, while paused.
+        .Step { on } => if v.get("paused").truthy() {
+            let fps = match a.stage.media.video { .Some(m) => m.fps ?? 24.0, .None => 24.0 }
+            a.seek_to(playhead(v) + (if on { 1.0 } else { -1.0 }) / fps)
+            let time = playhead(v)
+            let thousandths = "${std.f64.floor(std.f64.fract(time) * 1000.0).to_u64()}"
+            while thousandths.len() < 3 { thousandths = web.text.glue(["0", thousandths]) }
+            a.stage_note(web.text.glue([web.format.clock(time), ".", thousandths]), .None)
+        },
+        .Chapter { on } => a.chapter_by(on),
+        .VolumeBy(amount) => a.set_volume((if v.get("muted").truthy() { 0.0 } else { v.get_number("volume") }) + amount),
+        .Mute => {
+            let muted = !v.get("muted").truthy()
+            v.set("muted", web.js.bool(muted))
+            if !muted && v.get_number("volume") == 0.0 { v.set("volume", web.js.num(0.5)) }
+            a.save_volume()
+        }
+        .SpeedBy(steps) => {
+            let now = v.get_number("playbackRate")
+            let at: i64 = 3
+            for i in 0..SPEEDS.len { if SPEEDS[i] == now { at = i.to_i64() } }
+            a.set_speed(SPEEDS[std.num.min<i64>(SPEEDS.len.to_i64() - 1, std.num.max<i64>(0, at + steps)).to_u64()])
+        }
+        .Fullscreen => a.fill_screen(),
+        .File { on } => match a.neighbor(on) {
+            .Some(other) => navigate(mut a, other.1, true),
+            .None => a.stage_note(a.no_neighbor(on), .None),
+        },
+        .Subtitles => if !a.stage.subtitles.toggle() {
+            a.stage_note(if a.stage.subtitles.lookup is .Looking { "Still looking for subtitles online" } else { "No subtitles for this video" }, .None)
+        },
+        .SubtitleDelay(seconds) => a.stage_shift(a.stage.offset + seconds),
+        .Audio => {
+            let n = a.stage.media.audio.len()
+            if n < 2 {
+                a.stage_note("This video has one audio track", .None)
+                return
+            }
+            let heard = a.stage.heard()
+            let now = a.stage.media.audio.find_index { t => heard == Option.Some(t.stream) }
+            a.stage_hear(match now { .Some(i) => (i + 1) % n, .None => 0 })
+        }
+        .Sources => if a.player_kind() is .Torrent {
+            a.stage_note("Only films and episodes have other sources", .None)
+        } else if a.stage.sources {
+            a.stage.sources = false
+        } else {
+            a.sources_open()
+        },
+        .Stats => a.stage.stats = !a.stage.stats,
+        .Shortcuts => a.stage.sheet = !a.stage.sheet,
+        .Controls => {
+            a.stage_wake()
+            a.stage.focus_bar = true
+        }
+        .Leave => if a.stage.sheet {
+            a.stage.sheet = false
+        } else if !a.stage.menu.is_empty() {
+            a.menu_close()
+        } else if a.stage.files {
+            a.stage.files = false
+        } else if a.stage.sources {
+            a.stage.sources = false
+        } else if a.player.switching.under_way() {
+            a.player_turn(.Cancel)
+        } else {
+            a.player_back()
+        },
+    }
+}
+
+pub fn App.stage_key(mut a: App, ev: web.js.Val) needs { Page } {
+    if web.keys.command(web.keys.Press.of(ev)) is .Some(c) {
+        // The shortcut sheet is a dialog: under it, only the keys that close it act.
+        if a.stage.sheet && !(c is .Leave | .Shortcuts) { return }
+        let _ = ev.call("preventDefault", [])
+        a.stage_run(c)
+    }
+}
+
+/// Whether something is open over the picture, which a click on it closes.
+fn App.stage_covered(a: App) -> bool { !a.stage.menu.is_empty() || a.stage.files || a.stage.sources || a.cast_open() || a.stage.cast_closed }
+pub fn App.cast_open(a: App) -> bool { a.picker.key == "player" }
+
+/// Touch: a tap shows or hides the controls, and a second tap soon after seeks on the side it lands.
+fn App.stage_tap(mut a: App, ev: web.js.Val) needs { Page } {
+    let box = ev.get("currentTarget").call("getBoundingClientRect", [])
+    let side = (ev.get_number("clientX") - box.get_number("left")) / box.get_number("width")
+    let now = web.Browser.steady()
+    let again = now - a.stage.tap_at < 320.0 && apart(side, a.stage.tap_side) < 0.2
+    a.stage.tap_at = if again { 0.0 } else { now }
+    a.stage.tap_side = side
+    if !again {
+        if a.stage.awake {
+            a.stage.awake = false
+            a.quiet = false
+        } else {
+            a.stage_wake()
+        }
+        return
+    }
+    a.stage_wake()
+    if side < 0.35 { a.seek_by(-10.0) } else if side > 0.65 { a.seek_by(10.0) } else { a.toggle(true) }
+}
+
+/// A click plays or pauses, and a double click is fullscreen.
+fn App.stage_click(mut a: App, count: u64) needs { Page } {
+    if a.stage_covered() {
+        if count == 1 {
+            a.menu_close()
+            a.stage.files = false
+            a.stage.sources = false
+        }
+        return
+    }
+    if !a.stage.mouse { return }
+    let waited = a.stage.click.is_some()
+    a.clear(a.stage.click)
+    a.stage.click = .None
+    if count == 1 {
+        a.stage.click = a.after(DOUBLE_MS, a.on_stage(.Single))
+    } else if count == 2 {
+        // The first click already played or paused if the second came late. Put that back.
+        if !waited { a.toggle(false) }
+        a.fill_screen()
+    }
+}
+
+/// Draws what follows the playhead, straight to the page, and ends what showed for long enough.
+fn App.stage_frame(mut a: App, now: f64) needs { Page } {
+    a.quiet = true
+    let v = a.player.video
+    if !v.exists() { return }
+    let own = playhead(v)
+    a.bar_frame(a.stage.scrub ?? own)
+    let chapter = a.stage.media.chapters.find_index { c => c.start <= own && own < c.end }
+    if chapter != a.stage.chapter {
+        a.stage.chapter = chapter
+        a.quiet = false
+    }
+    let lines = a.stage.cues.at(own - a.stage.offset)
+    if !web.cues.same(lines, a.stage.lines) {
+        a.stage.lines = move lines
+        a.quiet = false
+    }
+    if a.stage.focus_bar {
+        a.stage.focus_bar = false
+        let _ = a.player.parts[Part.Frame.at()].call("querySelector", [web.js.text("[role=slider]")]).call("focus", [])
+    }
+    let over = false
+    if a.stage.awake && now >= a.stage.awake_until {
+        a.stage.awake = false
+        over = true
+    }
+    if a.stage.bezel is .Some(b) && now >= b.0 + BEZEL_MS {
+        a.stage.bezel = .None
+        over = true
+    }
+    if a.stage.jump is .Some(j) && now >= j.1 {
+        a.stage.jump = .None
+        over = true
+    }
+    if a.stage.note is .Some(n) && now >= n.until {
+        a.stage.note = .None
+        over = true
+    }
+    if a.stage.resumed && now >= a.stage.resumed_until {
+        a.stage.resumed = false
+        over = true
+    }
+    if !a.stage.hint.is_empty() && now >= a.stage.hint_until {
+        a.stage.hint = ""
+        over = true
+    }
+    if a.stage.waits_from is .Some(from) && !a.stage.impatient && now >= from + PATIENCE_MS {
+        a.stage.impatient = true
+        over = true
+    }
+    if a.stage.starves_from is .Some(from) && !a.stage.starved && now >= from + STARVED_MS {
+        a.stage.starved = true
+        over = true
+    }
+    if a.stage.stats && now >= a.stage.stats_until {
+        a.stage.stats_until = now + 500.0
+        over = true
+    }
+    if a.player_due(now) { over = true }
+    if over { a.quiet = false }
+}
+
+fn value_of(ev: web.js.Val) -> f64 needs { Page } { ev.get("currentTarget").get_number("value") }
+
+fn is_mouse(ev: web.js.Val) -> bool needs { Page } { ev.get("pointerType").to_text() == "mouse" }
+
+pub fn App.stage_heard(mut a: App, move m: StageMsg, ev: web.js.Val, reply: web.api.Reply) needs { Page } {
+    match move m {
+        .Shown(part) => {
+            let i = part.at()
+            if a.player.parts[i].exists() { a.player.parts[i].release() }
+            // Of what follows the playhead, only the style is ever touched.
+            a.player.parts[i] = if part is .Played | .Thumb | .Buffered { ev.get("style").keep() } else { ev.keep() }
+            match part {
+                .Video => {
+                    a.player.video = a.player.parts[i]
+                    let _ = a.stage_seen("")
+                }
+                .Bar | .Played | .Thumb | .Buffered => {
+                    a.stage.drawn_at = -1.0
+                    a.stage.drawn_buffered = false
+                    a.stage.drawn_second = -1.0
+                    a.quiet = true
+                }
+                _ => {
+                    a.stage.drawn_clock = NO_CLOCK
+                    a.quiet = true
+                }
+            }
+        }
+        .Video => a.stage_video(ev),
+        .Frame => {
+            let n = a.stage.n
+            a.stage_frame(ev.number())
+            // Another video asks for its own.
+            if a.stage.n == n { a.stage_frame_next() }
+        }
+        .Save => {
+            a.quiet = true
+            a.stage_remember(!hidden())
+        }
+        .Watch => {
+            a.quiet = true
+            a.player_sample()
+        }
+        .Played => a.stage.needs_click = false,
+        .Refused => a.stage.needs_click = ev.get("name").to_text() == "NotAllowedError",
+        .Do(c) => a.stage_run(c),
+        .Start => a.toggle(false),
+        .Replay => {
+            a.quiet = true
+            a.seek_to(0.0)
+            a.play()
+        }
+        .Next => a.stage_next(),
+        .CountDown => if a.stage.left is .Some(left) {
+            a.stage.left = .Some(left - 1)
+            if left == 1 { a.stage_next() } else { a.stage.countdown = a.after(1000.0, a.on_stage(.CountDown)) }
+        },
+        .StayHere => {
+            a.clear(a.stage.countdown)
+            a.stage.left = .None
+        }
+        .Retry => a.stage.attempt += 1,
+        .Wake => {
+            a.quiet = true
+            if is_mouse(ev) { a.stage_wake() }
+        }
+        .OnControls => a.stage.on_controls = is_mouse(ev),
+        .OffControls => a.stage.on_controls = false,
+        .Up => {
+            a.quiet = true
+            a.stage.mouse = is_mouse(ev)
+            if !a.stage.mouse { a.stage_tap(ev) }
+        }
+        .Clicked => a.stage_click(ev.get_number("detail").to_u64()),
+        .Single => {
+            a.stage.click = .None
+            a.toggle(true)
+        }
+        .Wheel => {
+            a.quiet = true
+            a.stage.wheel += ev.get_number("deltaY")
+            let steps = std.f64.trunc(a.stage.wheel / WHEEL_STEP)
+            if steps == 0.0 { return }
+            a.stage.wheel -= steps * WHEEL_STEP
+            let v = a.player.video
+            a.set_volume((if v.get("muted").truthy() { 0.0 } else { v.get_number("volume") }) - steps * 0.05)
+        }
+        .StartOver => {
+            a.player_forget()
+            a.stage.resumed = false
+            a.seek_to(0.0)
+        }
+        .Fullscreen => a.turn_sideways(),
+        .PictureInPicture => {
+            a.quiet = true
+            let document = web.js.document()
+            let moving = if document.get("pictureInPictureElement").exists() { document.call("exitPictureInPicture", []) } else { a.player.video.call("requestPictureInPicture", []) }
+            if moving.exists() { let _ = a.slots.settle(moving, .Idle, .Idle) }
+        }
+        .AirPlay => { let _ = a.player.video.call("webkitShowPlaybackTargetPicker", []) }
+        .FlipClock => {
+            a.stage.remaining = !a.stage.remaining
+            let p = web.storage.preferences()
+            p.show_remaining = a.stage.remaining
+            web.storage.save_preferences(p)
+        }
+        .Volume => a.set_volume(value_of(ev)),
+        .Menu(page) => a.stage.menu = if !a.stage.menu.is_empty() && a.stage.menu[0] == page { [] } else { [page] },
+        .Open(page) => a.stage.menu.push(page),
+        .MenuBack => { let _ = a.stage.menu.try_pop() }
+        .MenuClose => a.menu_close(),
+        .MenuKey => a.menu_key(ev),
+        .MenuShown => {
+            a.quiet = true
+            menu_focus(ev)
+        }
+        .Pick { key } => a.stage.subtitles.choose(key),
+        .Shift(seconds) => a.stage_shift(a.stage.offset + seconds),
+        .InSync => a.stage_shift(0.0),
+        .Scale(scale) => {
+            a.stage.style.scale = scale
+            a.save_style()
+        }
+        .Backing(backing) => {
+            a.stage.style.backing = backing
+            a.save_style()
+        }
+        .Lift => {
+            a.stage.style.lift = value_of(ev)
+            a.save_style()
+        }
+        .Hear { stream } => if (a.stage.media.audio.find_index { t => t.stream == stream }) is .Some(i) { a.stage_hear(i) },
+        .Speed(speed) => a.set_speed(speed),
+        .Files => a.stage.files = !a.stage.files,
+        .PanelShown => {
+            a.quiet = true
+            let _ = ev.call("focus", [])
+        }
+        .CloseFiles => a.stage.files = false,
+        .Sources => if a.stage.sources { a.stage.sources = false } else { a.sources_open() },
+        .OpenSources => a.sources_open(),
+        .CloseSources => a.stage.sources = false,
+        .FocusSources => {
+            a.quiet = true
+            let _ = a.player.parts[Part.Frame.at()].call("querySelector", [web.js.text("[data-sources]")]).call("focus", [])
+        }
+        .CloseSheet => a.stage.sheet = false,
+        .Inside => {
+            a.quiet = true
+            let _ = ev.call("stopPropagation", [])
+        }
+        .BarDown => a.bar_down(ev),
+        .BarMove => a.bar_move(ev),
+        .BarUp => a.bar_up(ev),
+        .BarCancel => {
+            a.stage.scrub = .None
+            a.stage.pointed = .None
+        }
+        .BarLeave => if a.stage.scrub.is_none() { a.stage.pointed = .None },
+        .Pieces => a.pieces_heard(reply),
+        .PiecesAgain => {
+            a.quiet = true
+            a.pieces_ask()
+        }
+        .Online => a.stage_online_heard(reply),
+        .OnlineAgain => {
+            a.quiet = true
+            a.stage_online()
+        }
+        .Cues { turn } => {
+            a.quiet = true
+            a.cues_heard(turn, reply)
+        }
+        .Rested { key } => {
+            a.quiet = true
+            a.thumb_ask(key)
+        }
+        .Framed { key, step } => a.thumb_heard(key, step, ev),
+        .Media { action } => a.session_heard(action, ev),
+        .Locked => a.lock_heard(ev),
+    }
+}
+
+fn App.stage_next(mut a: App) needs { Page } {
+    match a.neighbor(true) { .Some(next) => navigate(mut a, next.1, true), .None => a.player_back() }
+}
+
+fn App.save_style(mut a: App) needs { Page } {
+    let p = web.storage.preferences()
+    p.style = a.stage.style
+    web.storage.save_preferences(p)
+}

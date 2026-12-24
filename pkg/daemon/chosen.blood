@@ -1,0 +1,82 @@
+/// The real services and the made-up ones of the test engine behind one layer each, chosen as the engine starts. A layer is part
+/// of the type of all that runs under it, so an engine wired to one or the other would be in the program once for each choice.
+namespace daemon
+
+/// The catalog of films and series: the real one, or without it the made-up one.
+layer ChosenTitles(real: Option<std.sync.Shared<search.Catalog>>): daemon.titles.Catalog needs { search.Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn online() -> bool {
+        match real { .Some(t) => provide { daemon.titles.Catalog.Live(t) } { daemon.titles.Catalog.online() }, .None => provide { daemon.fake.Films(true) } { daemon.titles.Catalog.online() } }
+    }
+    fn search(words: str) -> Vec<core.TitleCard> fails { core.Error } {
+        match real { .Some(t) => provide { daemon.titles.Catalog.Live(t) } { daemon.titles.Catalog.search(words)? }, .None => provide { daemon.fake.Films(true) } { daemon.titles.Catalog.search(words)? } }
+    }
+    fn title(id: core.TitleId) -> core.TitleDetails fails { core.Error } {
+        match real { .Some(t) => provide { daemon.titles.Catalog.Live(t) } { daemon.titles.Catalog.title(id)? }, .None => provide { daemon.fake.Films(true) } { daemon.titles.Catalog.title(id)? } }
+    }
+    fn kept(id: core.TitleId) -> Option<core.TitleDetails> {
+        match real { .Some(t) => provide { daemon.titles.Catalog.Live(t) } { daemon.titles.Catalog.kept(id) }, .None => provide { daemon.fake.Films(true) } { daemon.titles.Catalog.kept(id) } }
+    }
+    fn namesakes(card: core.TitleCard) -> Vec<core.TitleCard> fails { core.Error } {
+        match real { .Some(t) => provide { daemon.titles.Catalog.Live(t) } { daemon.titles.Catalog.namesakes(card)? }, .None => provide { daemon.fake.Films(true) } { daemon.titles.Catalog.namesakes(card)? } }
+    }
+    fn anime(details: core.TitleDetails) -> Option<Vec<str>> {
+        match real { .Some(t) => provide { daemon.titles.Catalog.Live(t) } { daemon.titles.Catalog.anime(details) }, .None => provide { daemon.fake.Films(true) } { daemon.titles.Catalog.anime(details) } }
+    }
+    fn languages(details: core.TitleDetails, within: u64) -> Vec<core.Language> {
+        match real { .Some(t) => provide { daemon.titles.Catalog.Live(t) } { daemon.titles.Catalog.languages(details, within) }, .None => provide { daemon.fake.Films(true) } { daemon.titles.Catalog.languages(details, within) } }
+    }
+    fn art(id: core.TitleId, kind: core.ArtKind) -> search.Picture fails { core.Error } {
+        match real { .Some(t) => provide { daemon.titles.Catalog.Live(t) } { daemon.titles.Catalog.art(id, kind)? }, .None => provide { daemon.fake.Films(true) } { daemon.titles.Catalog.art(id, kind)? } }
+    }
+}
+
+enum Searches { Real(std.sync.Shared<search.Search>), MadeUp(std.sync.Shared<daemon.fake.Search>) }
+
+fn Searches.release(move s: Searches) {
+    match move s {
+        .Real(searches) => std.sync.Shared.release_with(move searches, { move s => s.close().close() }),
+        .MadeUp(library) => std.sync.Shared.release_with(move library, { move s => s.close() }),
+    }
+}
+
+layer ChosenFinder(searches: Searches): Finder needs { search.Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn search(query: core.SearchQuery, ranks: Ranks, heard: std.sync.Shared<Feed<search.Progress>>) -> core.SearchResult fails { core.Error } {
+        match searches { .Real(s) => provide { Finder.Live(s) } { Finder.search(query, ranks, heard)? }, .MadeUp(s) => provide { daemon.fake.Scripts(s) } { Finder.search(query, ranks, heard)? } }
+    }
+    fn fetch_torrent(url: str) -> Vec<u8> fails { core.Error } {
+        match searches { .Real(s) => provide { Finder.Live(s) } { Finder.fetch_torrent(url)? }, .MadeUp(s) => provide { daemon.fake.Scripts(s) } { Finder.fetch_torrent(url)? } }
+    }
+    fn find(prefix: core.HexPrefix) -> Vec<core.Release> {
+        match searches { .Real(s) => provide { Finder.Live(s) } { Finder.find(prefix) }, .MadeUp(s) => provide { daemon.fake.Scripts(s) } { Finder.find(prefix) } }
+    }
+    fn torrent_url(release: core.Release) -> Option<str> fails { core.Error } {
+        match searches { .Real(s) => provide { Finder.Live(s) } { Finder.torrent_url(release)? }, .MadeUp(s) => provide { daemon.fake.Scripts(s) } { Finder.torrent_url(release)? } }
+    }
+    fn saved_link(id: core.ReleaseId) -> Option<search.SavedLink> {
+        match searches { .Real(s) => provide { Finder.Live(s) } { Finder.saved_link(id) }, .MadeUp(s) => provide { daemon.fake.Scripts(s) } { Finder.saved_link(id) } }
+    }
+    fn restore(saved: Vec<search.Remembered>) {
+        match searches { .Real(s) => provide { Finder.Live(s) } { Finder.restore(saved) }, .MadeUp(s) => provide { daemon.fake.Scripts(s) } { Finder.restore(saved) } }
+    }
+    fn reconfigure(config: search.SearchConfig) fails { core.Error } {
+        match searches { .Real(s) => provide { Finder.Live(s) } { Finder.reconfigure(config)? }, .MadeUp(s) => provide { daemon.fake.Scripts(s) } { Finder.reconfigure(config)? } }
+    }
+}
+
+enum Captions { Online(search.Online), MadeUp(std.sync.Shared<daemon.fake.Subtitles>) }
+
+fn Captions.release(move c: Captions) { match move c { .Online(_) => {}, .MadeUp(made) => std.sync.Shared.release_with(move made, { move s => s.close() }) } }
+
+layer ChosenSubtitles(captions: Captions): Subtitles needs { search.Web, std.sys.Clock, std.tasks.Tasks } {
+    fn find(video: search.Video) -> Option<search.FoundSubtitles> {
+        match captions { .Online(online) => provide { Subtitles.Live(online) } { Subtitles.find(video) }, .MadeUp(made) => provide { daemon.fake.Captioned(made) } { Subtitles.find(video) } }
+    }
+    fn fetch(subtitle: search.Subtitle) -> Vec<u8> fails { core.Error } {
+        match captions { .Online(online) => provide { Subtitles.Live(online) } { Subtitles.fetch(subtitle)? }, .MadeUp(made) => provide { daemon.fake.Captioned(made) } { Subtitles.fetch(subtitle)? } }
+    }
+}
+
+layer ChosenTorrents(made_up: bool): Torrents needs { Torrents } {
+    fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error } { if made_up { daemon.fake.parse(bytes)? } else { Torrents.read(bytes)? } }
+    fn list(bytes: Vec<u8>) -> Metainfo fails { core.Error } { if made_up { daemon.fake.parse(bytes)?.slim() } else { Torrents.list(bytes)? } }
+}

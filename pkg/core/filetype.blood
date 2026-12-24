@@ -1,0 +1,119 @@
+/// What a file is by its extension: one row per extension, one column per question asked of it. The
+/// columns disagree on a few rows, such as `ogv`, `divx` and `mts`, because each keeps the answer its
+/// question had before they were one table.
+namespace core
+
+/// What a file in a torrent is to a play.
+@derive(Copy, Eq, Show)
+pub enum FileKind { Video, Subtitle }
+
+/// A video container, which a TV takes or does not. Its codecs are another matter.
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "lowercase")
+pub enum Container { Mkv, Mp4, WebM, Avi, Ts, Mov, Mpeg, Wmv }
+
+/// Every container, in the order a TV's list of them is written.
+pub const CONTAINERS: [Container; 8] = [.Mkv, .Mp4, .WebM, .Avi, .Ts, .Mov, .Mpeg, .Wmv]
+
+pub fn Container.name(c: Container) -> str { core.codec.word(c) }
+
+/// The MIME types a TV may list this container by, the usual one first.
+pub fn Container.mimes(c: Container) -> Vec<str> {
+    match c {
+        .Mkv => ["video/x-matroska", "video/x-mkv", "video/mkv", "video/matroska"],
+        .Mp4 => ["video/mp4", "video/mpeg4", "video/x-m4v"],
+        .WebM => ["video/webm"],
+        .Avi => ["video/avi", "video/x-msvideo", "video/x-avi", "video/divx"],
+        .Ts => ["video/mp2t", "video/vnd.dlna.mpeg-tts", "video/x-mpegts"],
+        .Mov => ["video/quicktime"],
+        .Mpeg => ["video/mpeg"],
+        .Wmv => ["video/x-ms-wmv"],
+    }
+}
+
+/// The container of a file named `path`, by its extension.
+pub fn Container.of_path(path: str) -> Option<Container> {
+    match FileType.of(path) { .Some(t) => t.container, .None => .None }
+}
+
+/// The container a MIME type names, in any case.
+pub fn Container.of_mime(mime: str) -> Option<Container> {
+    let mime = core.text.ascii_lower(core.text.trim(mime))
+    for c in CONTAINERS { if core.text.has(c.mimes(), mime) { return .Some(c) } }
+    .None
+}
+
+/// One extension and what each part of torrential takes a file with it as.
+@derive(Copy)
+pub struct FileType {
+    /// What a play picks the file as. A release name ending in a video extension drops it.
+    pub kind: Option<FileKind> = .None
+    /// The container a TV takes it as.
+    pub container: Option<Container> = .None
+    /// The MIME type the engine serves it with.
+    pub served_as: Option<Mime> = .None
+    /// The MIME type a browser plays it as without ffmpeg.
+    pub browser: Option<Mime> = .None
+    /// ffmpeg's name for its format, where torrential names it to ffmpeg.
+    pub ffmpeg: Option<Format> = .None
+    /// Counts toward a torrent that is mostly media, where an executable file is a risk.
+    pub media: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mime { Matroska, Mp4, WebM, Subrip, Vtt }
+
+pub fn Mime.text(m: Mime) -> str {
+    match m {
+        .Matroska => "video/x-matroska",
+        .Mp4 => "video/mp4",
+        .WebM => "video/webm",
+        .Subrip => "application/x-subrip",
+        .Vtt => "text/vtt",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Format { Matroska, Mp4, WebM, Srt, Ass, WebVtt }
+
+pub fn Format.text(f: Format) -> str {
+    match f { .Matroska => "matroska", .Mp4 => "mp4", .WebM => "webm", .Srt => "srt", .Ass => "ass", .WebVtt => "webvtt" }
+}
+
+/// The extension of the file at `path`, in lower case: what follows the last dot of its name. Empty when
+/// the name has no dot.
+pub fn extension(path: str) -> str {
+    let name = match core.text.rsplit_once(path, "/") { .Some(p) => p.1, .None => path.clone() }
+    match core.text.rsplit_once(name, ".") { .Some(p) => core.text.ascii_lower(p.1), .None => "" }
+}
+
+/// The row for the file at `path`, by its extension.
+pub fn FileType.of(path: str) -> Option<FileType> { FileType.of_extension(extension(path)) }
+
+fn video(container: Container) -> FileType { FileType { kind: .Some(.Video), container: .Some(container), media: true } }
+
+/// The row for `extension`, in any case.
+pub fn FileType.of_extension(extension: str) -> Option<FileType> {
+    if extension.len() > 4 { return .None }
+    let mp4 = FileType { served_as: .Some(.Mp4), browser: .Some(.Mp4), ffmpeg: .Some(.Mp4), ..video(.Mp4) }
+    let subtitle = FileType { kind: .Some(.Subtitle), media: false }
+    match core.text.ascii_lower(extension) {
+        "mkv" => .Some(FileType { served_as: .Some(.Matroska), ffmpeg: .Some(.Matroska), ..video(.Mkv) }),
+        "mp4" | "m4v" => .Some(mp4),
+        "mov" => .Some(FileType { browser: .Some(.Mp4), ffmpeg: .Some(.Mp4), ..video(.Mov) }),
+        "webm" => .Some(FileType { served_as: .Some(.WebM), browser: .Some(.WebM), ffmpeg: .Some(.WebM), ..video(.WebM) }),
+        "avi" => .Some(video(.Avi)),
+        "divx" => .Some(FileType { container: .Some(.Avi) }),
+        "ts" | "m2ts" => .Some(video(.Ts)),
+        "mts" => .Some(FileType { container: .Some(.Ts) }),
+        "wmv" => .Some(video(.Wmv)),
+        "mpg" | "mpeg" => .Some(video(.Mpeg)),
+        "ogv" => .Some(FileType { kind: .Some(.Video) }),
+        "srt" => .Some(FileType { served_as: .Some(.Subrip), ffmpeg: .Some(.Srt), media: true, ..subtitle }),
+        "ass" => .Some(FileType { ffmpeg: .Some(.Ass), media: true, ..subtitle }),
+        "ssa" => .Some(FileType { ffmpeg: .Some(.Ass), ..subtitle }),
+        "vtt" => .Some(FileType { served_as: .Some(.Vtt), ffmpeg: .Some(.WebVtt), ..subtitle }),
+        "sub" => .Some(subtitle),
+        "flv" | "mp3" | "flac" | "aac" | "ogg" | "opus" | "wav" | "m4a" | "wma" => .Some(FileType { media: true }),
+        _ => .None,
+    }
+}

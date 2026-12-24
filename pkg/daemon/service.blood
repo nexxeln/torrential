@@ -1,0 +1,413 @@
+/// The login service: the unit that starts the engine when the person logs in, and the system's program that runs it.
+namespace daemon.service
+
+pub const LABEL: str = "dev.torrential.engine"
+
+/// The name of the Windows logon task.
+pub const TASK: str = "torrential engine"
+
+@derive(Copy, Eq, Show)
+pub enum Manager {
+    Launchd,
+    Systemd,
+    /// A per-user task that Task Scheduler runs at logon.
+    TaskScheduler,
+}
+
+pub fn Manager.current() -> Manager { match std.os.target() { .MacOs => .Launchd, .Windows => .TaskScheduler, _ => .Systemd } }
+
+pub fn Manager.name(m: Manager) -> str { match m { .Launchd => "launchd", .Systemd => "systemd", .TaskScheduler => "task scheduler" } }
+
+/// Where the unit is. Task Scheduler keeps its tasks itself, so torrential keeps the task it registered in its state
+/// folder, to know what it registered.
+pub fn Manager.unit_path(m: Manager, home: str, paths: daemon.Paths) -> str {
+    match m {
+        .Launchd => daemon.files.join(home, "Library/LaunchAgents/$LABEL.plist"),
+        .Systemd => daemon.files.join(home, ".config/systemd/user/torrential.service"),
+        .TaskScheduler => daemon.files.join(paths.state, "logon-task.xml"),
+    }
+}
+
+fn xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+fn unxml(text: str) -> str { text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&") }
+
+pub fn unit(manager: Manager, exe: str, log: str, torrential_home: Option<str>, user: str) -> str {
+    match manager { .Launchd => plist(exe, log, torrential_home), .Systemd => systemd_unit(exe, torrential_home), .TaskScheduler => logon_task(exe, log, torrential_home, user) }
+}
+
+fn plist(exe: str, log: str, torrential_home: Option<str>) -> str {
+    let env = match torrential_home {
+        .Some(home) => "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>TORRENTIAL_HOME</key>\n    <string>${xml(home)}</string>\n  </dict>\n",
+        .None => "",
+    }
+    core.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "  <key>Label</key>",
+        "  <string>$LABEL</string>",
+        "  <key>ProgramArguments</key>",
+        "  <array>",
+        "    <string>${xml(exe)}</string>",
+        "    <string>daemon</string>",
+        "    <string>run</string>",
+        "    <string>--service</string>",
+        "  </array>",
+        "$env  <key>RunAtLoad</key>",
+        "  <true/>",
+        "  <key>KeepAlive</key>",
+        "  <dict>",
+        "    <key>SuccessfulExit</key>",
+        "    <false/>",
+        "  </dict>",
+        "  <key>StandardOutPath</key>",
+        "  <string>${xml(log)}</string>",
+        "  <key>StandardErrorPath</key>",
+        "  <string>${xml(log)}</string>",
+        "</dict>",
+        "</plist>",
+        "",
+    ], "\n")
+}
+
+fn systemd_unit(exe: str, torrential_home: Option<str>) -> str {
+    let env = match torrential_home { .Some(home) => "Environment=\"TORRENTIAL_HOME=$home\"\n", .None => "" }
+    "[Unit]\nDescription=torrential engine\n\n[Service]\nExecStart=\"$exe\" daemon run --service\n${env}Restart=on-failure\n\n[Install]\nWantedBy=default.target\n"
+}
+
+fn logon_task(exe: str, log: str, torrential_home: Option<str>, user: str) -> str {
+    // A task passes no environment and keeps no output, so cmd sets TORRENTIAL_HOME and appends what the engine
+    // prints to its log. conhost gives it a console with no window.
+    let set = match torrential_home { .Some(home) => "set \"TORRENTIAL_HOME=$home\"&& ", .None => "" }
+    let command = "cmd.exe /d /s /c \"$set\"${without_verbatim(exe)}\" daemon run --service >> \"$log\" 2>&1\""
+    core.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>",
+        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">",
+        "  <RegistrationInfo>",
+        "    <Description>Starts the torrential engine when you log in.</Description>",
+        "  </RegistrationInfo>",
+        "  <Triggers>",
+        "    <LogonTrigger>",
+        "      <Enabled>true</Enabled>",
+        "      <UserId>${xml(user)}</UserId>",
+        "    </LogonTrigger>",
+        "  </Triggers>",
+        "  <Principals>",
+        "    <Principal id=\"Author\">",
+        "      <UserId>${xml(user)}</UserId>",
+        "      <LogonType>InteractiveToken</LogonType>",
+        "      <RunLevel>LeastPrivilege</RunLevel>",
+        "    </Principal>",
+        "  </Principals>",
+        "  <Settings>",
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+        "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+        "    <Priority>7</Priority>",
+        "  </Settings>",
+        "  <Actions Context=\"Author\">",
+        "    <Exec>",
+        "      <Command>conhost.exe</Command>",
+        "      <Arguments>--headless ${xml(command)}</Arguments>",
+        "    </Exec>",
+        "  </Actions>",
+        "</Task>",
+        "",
+    ], "\n")
+}
+
+/// What a login service unit starts: the torrential binary, and the `TORRENTIAL_HOME` it sets.
+@derive(Eq, Show)
+pub struct Starts { pub exe: str, pub home: Option<str> }
+
+/// What stands between the first `from` in `text` and the next `to`.
+fn between(text: str, from: str, to: str) -> Option<str> { .Some(core.text.split_once(core.text.split_once(text, from)?.1, to)?.0) }
+
+/// Reads back what `unit` wrote, or None for a unit torrential did not write.
+fn starts(manager: Manager, unit: str) -> Option<Starts> {
+    match manager {
+        .Launchd => {
+            let exe = unxml(between(core.text.split_once(unit, "<key>ProgramArguments</key>")?.1, "<string>", "</string>")?)
+            let home: Option<str> = match core.text.split_once(unit, "<key>TORRENTIAL_HOME</key>") { .Some(p) => between(p.1, "<string>", "</string>"), .None => .None }
+            .Some(Starts { exe, home: match home { .Some(h) => .Some(unxml(h)), .None => .None } })
+        }
+        .Systemd => .Some(Starts { exe: between(unit, "ExecStart=\"", "\"")?, home: between(unit, "Environment=\"TORRENTIAL_HOME=", "\"") }),
+        .TaskScheduler => {
+            let command = core.text.split_once(unit, "\" daemon run --service")?.0
+            let exe = unxml(core.text.rsplit_once(command, "\"")?.1)
+            .Some(Starts { exe, home: match between(unit, "set \"TORRENTIAL_HOME=", "\"") { .Some(h) => .Some(unxml(h)), .None => .None } })
+        }
+    }
+}
+
+/// The binary the login service starts, when torrential wrote the service for this engine's state folder and it
+/// starts another binary than this one, as an install from another path leaves it.
+pub fn starts_another(env: daemon.Env, paths: daemon.Paths) -> Option<str> needs { std.sys.Fs } {
+    let manager = Manager.current()
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(manager.unit_path(env.home()?, paths))
+    let service = starts(manager, decoded(manager, bytes?)?)?
+    let this: Option<str> = try env.installed()
+    if service.home == env.get("TORRENTIAL_HOME") && service.exe != without_verbatim(this?) { .Some(service.exe) } else { .None }
+}
+
+/// `path` without the `\\?\` a canonical Windows path starts with, which cmd cannot run.
+fn without_verbatim(path: str) -> str {
+    match core.text.after(path, "\\\\?\\") {
+        .Some(rest) => if rest.len() > 1 && std.text.byte(rest, 1) == ':' { rest } else { path.clone() },
+        .None => path.clone(),
+    }
+}
+
+/// The person the login service runs as, as Task Scheduler names them: `DOMAIN\user`.
+fn user(env: daemon.Env) -> str {
+    let name = match env.get("USERNAME") { .Some(name) => name, .None => return "" }
+    match env.get("USERDOMAIN") { .Some(domain) => "$domain\\$name", .None => name }
+}
+
+/// What `engine install` and `engine uninstall` did to the login service.
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
+pub enum Change { Installed, AlreadyInstalled, Uninstalled, NotInstalled }
+
+@derive(Eq, Show)
+pub struct Report { pub result: Change, pub manager: Manager, pub unit: str }
+
+fn home(env: daemon.Env) -> str fails { core.Error } {
+    match env.home() { .Some(home) => home, .None => fail core.Error.new(.Usage, "HOME is not set") }
+}
+
+/// A test names a folder of stand-ins for launchctl, systemctl, loginctl and sudo in `SERVICE_BIN`, so it never
+/// changes the real login services.
+fn program(env: daemon.Env, program: str) -> str {
+    match env.hook(daemon.hooks.SERVICE_BIN) { .Some(bin) => daemon.files.join(bin, program), .None => program.clone() }
+}
+
+fn run(env: daemon.Env, name: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process, host.Calls } fails { core.Error } { let _ = output(env, name, args)? }
+
+/// What `name` printed, or why it failed.
+fn output(env: daemon.Env, name: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process, host.Calls } fails { core.Error } {
+    let cmd = std.sys.command(program(env, name))
+    cmd.args = args.clone()
+    // systemctl --user finds this person's systemd through XDG_RUNTIME_DIR, which a shell from su, sudo or a remote
+    // runner leaves unset.
+    if std.os.linux() && name == "systemctl" && env.get("XDG_RUNTIME_DIR").is_none() {
+        let vars = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "XDG_RUNTIME_DIR"]
+        vars.push("XDG_RUNTIME_DIR=/run/user/${host.uid()}")
+        cmd.env = .Some(vars)
+    }
+    let ran = match (try std.sys.run_bytes(cmd, 0)) {
+        .Ok(ran) => ran,
+        .Err(e) => fail core.Error.new(.Internal, "cannot run $name: ${daemon.files.why(e)}"),
+    }
+    if ran.status == (std.sys.Exit.Code { code: 0 }) { return std.text.from_utf8_lossy(ran.stdout) }
+    fail core.Error.new(.Internal, "$name ${core.text.join(args, " ")} failed: ${core.text.trim(std.text.from_utf8_lossy(ran.stderr))}")
+}
+
+/// Whether systemd starts the services of user `uid` at boot and keeps them after the user logs out, which a
+/// server's engine needs.
+pub fn lingering(env: daemon.Env, uid: u32) -> bool needs { std.sys.Env, std.sys.Process, host.Calls } {
+    let shown: Option<str> = try output(env, "loginctl", ["show-user", "$uid", "--property=Linger", "--value"])
+    core.text.trim(shown ?? "") == "yes"
+}
+
+/// Turns lingering on or off for user `uid`. logind lets a person do that for themselves on most systems, and else
+/// `sudo` does it, asking for a password on the terminal when `terminal` says someone is there to type it.
+pub fn linger(env: daemon.Env, uid: u32, on: bool, terminal: bool) needs { std.sys.Env, std.sys.Process, host.Calls } fails { core.Error } {
+    let verb = if on { "enable-linger" } else { "disable-linger" }
+    let done: Option<()> = try run(env, "loginctl", [verb.clone(), "$uid"])
+    if done.is_some() { return }
+    let cmd = std.sys.command(program(env, "sudo"))
+    if !terminal { cmd.args.push("-n") }
+    for arg in ["loginctl", verb.clone(), "$uid"] { cmd.args.push(arg.clone()) }
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let exit: Option<std.sys.Exit> = try { std.sys.spawn_io(cmd, options)?.wait()? }
+    if (exit == Option.Some(std.sys.Exit.Code { code: 0 })) { return }
+    let (message, then) = if on {
+        ("systemd cannot keep the engine running without a login until lingering is on", "torrential server install")
+    } else {
+        ("systemd keeps starting the engine at boot until lingering is off", "torrential server uninstall")
+    }
+    fail core.Error.new(.Usage, message).hinted("run sudo loginctl $verb $uid, then $then again")
+}
+
+/// The unit as its file holds it. Task Scheduler reads a task's XML as UTF-16.
+fn encoded(manager: Manager, text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    if manager != Manager.TaskScheduler { return bytes.to_vec() }
+    let out: Vec<u8> = [0xff, 0xfe]
+    for unit in std.utf16.utf8_to_utf16(text) {
+        out.push((unit & 0xff).to_u8())
+        out.push((unit >> 8).to_u8())
+    }
+    out
+}
+
+/// The text of a unit's file, or None when it is not in the encoding its manager reads.
+fn decoded(manager: Manager, bytes: Vec<u8>) -> Option<str> {
+    if manager != Manager.TaskScheduler { return try std.text.from_utf8_slice(bytes) }
+    let units: Vec<u16> = [std.bytes.load_u16_le(bytes, 2 * i) for i in 0..bytes.len() / 2]
+    let from: u64 = if units.len() > 0 && units[0] == 0xfeff { 1 } else { 0 }
+    try std.utf16.utf16_to_utf8_strict(units[from..units.len()])
+}
+
+/// Writes whatever of the unit, and on Linux the link that starts it at login, is not already in place, without
+/// starting it. Returns whether it wrote anything.
+fn put(manager: Manager, path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+    try { put_files(manager, path, encoded(manager, text))? } catch {
+        std.sys.IoError { kind, path: at } => fail core.Error.new(.SandboxWriteBlocked, "cannot write $path: ${daemon.files.why(std.sys.IoError { kind, path: at })}")
+            .hinted("run torrential engine install from a terminal outside any sandbox"),
+    }
+}
+
+fn put_files(manager: Manager, path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let dir = daemon.files.parent(path) ?? "/"
+    let wrote = false
+    let there: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    if (match there { .Some(now) => now != bytes, .None => true }) {
+        daemon.files.make_folders(dir, 0o777)?
+        daemon.files.write_atomic(path, bytes)?
+        wrote = true
+    }
+    if manager == Manager.Systemd {
+        let wants = daemon.files.join(dir, "default.target.wants")
+        let link = daemon.files.join(wants, "torrential.service")
+        let to: Option<str> = try std.sys.Fs.read_link(link)
+        if (match to { .Some(now) => now != path, .None => true }) {
+            daemon.files.make_folders(wants, 0o777)?
+            let _: Option<()> = try std.sys.Fs.remove(link)
+            std.sys.Fs.symlink(path, link)?
+            wrote = true
+        }
+    }
+    wrote
+}
+
+/// Starts the service now and at every login, whether or not its unit just changed.
+fn activate(env: daemon.Env, manager: Manager, path: str) needs { std.sys.Env, std.sys.Process, host.Calls } fails { core.Error } {
+    match manager {
+        .Launchd => {
+            let _: Option<()> = try run(env, "launchctl", ["bootout", "${gui_domain()}/$LABEL"])
+            run(env, "launchctl", ["bootstrap", gui_domain(), path.clone()])?
+        }
+        .Systemd => {
+            run(env, "systemctl", ["--user", "daemon-reload"])?
+            run(env, "systemctl", ["--user", "enable", "--now", "torrential.service"])?
+        }
+        .TaskScheduler => {
+            run(env, "schtasks", ["/Create", "/TN", TASK, "/XML", path.clone(), "/F"])?
+            run(env, "schtasks", ["/Run", "/TN", TASK])?
+        }
+    }
+}
+
+/// launchd's domain for this person's agents.
+fn gui_domain() -> str needs { host.Calls } { "gui/${host.uid()}" }
+
+pub fn install(env: daemon.Env, paths: daemon.Paths) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, host.Calls } fails { core.Error } {
+    let manager = Manager.current()
+    let path = manager.unit_path(home(env)?, paths)
+    let _: Option<()> = try std.sys.Fs.remove(paths.login_service_declined())
+    let text = unit(manager, env.installed()?, paths.log(), env.get("TORRENTIAL_HOME"), user(env))
+    let wrote = put(manager, path, text)?
+    activate(env, manager, path)?
+    Report { result: if wrote { .Installed } else { .AlreadyInstalled }, manager, unit: path }
+}
+
+pub fn uninstall(env: daemon.Env, paths: daemon.Paths) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, host.Calls } fails { core.Error } {
+    let manager = Manager.current()
+    let path = manager.unit_path(home(env)?, paths)
+    try {
+        daemon.files.make_folders(paths.state, 0o777)?
+        std.sys.Fs.write(paths.login_service_declined(), [])?
+    } catch { std.sys.IoError { kind, path: at } => fail core.Error.new(.StorageError, "cannot write ${paths.state}: ${daemon.files.why(std.sys.IoError { kind, path: at })}") }
+    if !exists(path) { return Report { result: .NotInstalled, manager, unit: path } }
+    match manager {
+        .Launchd => { let _: Option<()> = try run(env, "launchctl", ["bootout", "${gui_domain()}/$LABEL"]) }
+        .Systemd => { let _: Option<()> = try run(env, "systemctl", ["--user", "disable", "--now", "torrential.service"]) }
+        // Deleting a task leaves its engine running, so the command stops the engine itself.
+        .TaskScheduler => { let _: Option<()> = try run(env, "schtasks", ["/Delete", "/TN", TASK, "/F"]) }
+    }
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind, path: at } => fail core.Error.new(.Internal, "cannot remove $path: ${daemon.files.why(std.sys.IoError { kind, path: at })}"),
+    }
+    if manager == Manager.Systemd { let _: Option<()> = try run(env, "systemctl", ["--user", "daemon-reload"]) }
+    Report { result: .Uninstalled, manager, unit: path }
+}
+
+/// Whether something is at `path`, through any link there.
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    found.is_some()
+}
+
+/// Adds the login service the first time the default home's engine starts, unless the person removed it with
+/// `torrential engine uninstall`. It takes effect at the next login. A test engine adds one only when its test
+/// supplies stand-ins for launchctl and systemctl. Answers where the unit is when it added one.
+pub fn add_at_start(env: daemon.Env, paths: daemon.Paths) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, host.Calls } fails { core.Error } {
+    if env.get("TORRENTIAL_HOME").is_some() || env.is_test() && env.hook(daemon.hooks.SERVICE_BIN).is_none() || exists(paths.login_service_declined()) { return .None }
+    let manager = Manager.current()
+    let path = manager.unit_path(home(env)?, paths)
+    let text = unit(manager, env.installed()?, paths.log(), .None, user(env))
+    let current = match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => bytes,
+        .Err(e) => if e.kind is .NotFound { [] } else { fail core.Error.new(.StorageError, "cannot read $path: ${daemon.files.why(e)}") },
+    }
+    // Anything other than this unit, or the start of it that a failed write left, is someone else's.
+    let whole = encoded(manager, text)
+    if current.len() > whole.len() || whole[0..current.len()].to_vec() != current || !put(manager, path, text)? { return .None }
+    // Task Scheduler runs only a task registered with it.
+    if manager == Manager.TaskScheduler { run(env, "schtasks", ["/Create", "/TN", TASK, "/XML", path.clone(), "/F"])? }
+    let _: Option<()> = try std.sys.Fs.write(paths.login_service_added(), [])
+    .Some(path)
+}
+
+/// Says once, after the engine added the login service, that it did.
+pub fn notice(paths: daemon.Paths, audience: daemon.update.Audience) -> Option<str> needs { std.sys.Fs } {
+    let removed: Option<()> = try std.sys.Fs.remove(paths.login_service_added())
+    if removed.is_none() { return .None }
+    .Some(match audience {
+        .Person => "The engine now starts when you log in. To turn that off, run torrential engine uninstall.",
+        .Agent => "# the engine now starts at login; torrential engine uninstall turns that off",
+    })
+}
+
+/// The exit status after which launchd (`KeepAlive` without `SuccessfulExit`) and systemd (`Restart=on-failure`) start
+/// the engine again, from the binary an update installed. Any other clean stop exits 0, which neither restarts.
+pub const RESTART: u8 = 75
+
+/// Starts the engine of the release an update installed, once this one has let go of its state folder and port. launchd and
+/// systemd do it themselves when the engine exits with `RESTART`. Task Scheduler does not, so on Windows the engine starts it,
+/// on the console it runs on. What it prints goes where this one's goes, for cmd holds the log and lets no one else write to it.
+pub fn start_next(env: daemon.Env) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if Manager.current() != Manager.TaskScheduler { return }
+    let started: Result<(), core.Error> = try {
+        let exe = env.installed()?
+        let cmd = std.sys.command(exe)
+        cmd.args = ["daemon", "run", "--service"]
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+        try { let _ = daemon.process.let_go(std.sys.spawn_io(cmd, options)?)? } catch { e => fail core.Error.internal("cannot start $exe: ${daemon.files.why(e)}") }
+    }
+    if started is .Err(e) { daemon.log.say("cannot start the next engine: ${e.message}") }
+}
+
+/// What an engine that exits for the login service leaves, so `engine stop` waits for the next engine to stop it too.
+/// The next engine removes it once it is up.
+@derive(core.Wire)
+struct Switching { pid: u32, at: i64 }
+
+/// How long a stop waits for the login service to start the next engine, in seconds.
+const SWITCH_WITHIN: i64 = 60
+
+pub fn leave_switching(paths: daemon.Paths, at: i64) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let text: [u8] = core.json.encode(Switching { pid: std.sys.Process.pid(), at })
+    let _: Option<()> = try daemon.files.write_atomic(paths.switching(), text)
+}
+
+/// Whether an engine exited for the login service under a minute before `now`, and no engine has started since.
+pub fn switching(paths: daemon.Paths, now: i64) -> bool needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(paths.switching())
+    let left: Option<Switching> = try core.json.decode_bytes<Switching>(bytes ?? [])
+    match left { .Some(switching) => now.wrapping_sub(switching.at) < SWITCH_WITHIN, .None => false }
+}

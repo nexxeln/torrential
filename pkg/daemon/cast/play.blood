@@ -1,0 +1,381 @@
+/// One cast, from finding its video to its end.
+namespace daemon.cast
+
+const POLL: u64 = SECOND
+/// How often a cast asks the TV its volume, in polls.
+const VOLUME_EVERY: u64 = 5
+/// How long a TV may take to start playing a source the person switched to, before the source it played goes back on.
+/// Its first bytes are in by then.
+const SWITCH_WITHIN: u64 = 45 * SECOND
+/// How long a TV that says it stopped may still be about to start the source it was switched to.
+const SWITCH_STOPPED_FOR: u64 = 8 * SECOND
+/// How long a TV plays a source it was switched to before the one it played is let go. A TV that cannot decode a file
+/// may show a second of it.
+const SWITCHED_AFTER: u64 = 5 * SECOND
+/// How long the engine waits to be reachable on the home network before it gives up on a cast.
+const REACHABLE_WITHIN: u64 = 5 * SECOND
+
+/// How the TV's play of one source ended.
+enum Left {
+    /// The cast is over.
+    Over
+    /// The person switched to this source.
+    For { found: Found }
+    /// The person gave up the switch to this source before the TV showed that it plays.
+    Back
+}
+
+/// The source a switch goes back to until the TV plays the new one. It counts as streamed until then, so its download
+/// stays in the plays folder.
+struct Before { found: Found, stream: u64 }
+
+/// What a cast's request is, and the TV it plays on.
+fn Casts.of(c: Casts, number: u64) -> (core.CastRequest, daemon.cast.upnp.Renderer) fails { core.Error } {
+    let found: Option<(core.CastRequest, daemon.cast.upnp.Renderer)> = c.state.with { mut s => match s.cast(number) { .Some(i) => .Some((s.casts[i].request.clone(), s.casts[i].tv.clone())), .None => .None } }
+    found ?? fail core.Error.internal("the cast has left the list")
+}
+
+/// Changes what the cast shows. Only its own task does, and its look while that task waits for it.
+fn Casts.change(c: Casts, number: u64, change: |mut core.Cast| -> ()) {
+    let view = c.view(number) ?? return
+    change(mut view)
+    c.state.with { mut s => if s.cast(number) is .Some(i) { s.casts[i].view = view.clone() } }
+    c.bell.ring()
+}
+
+/// Finds the video and plays it on the TV. The cast counts as playing from its start to its end, through finding a
+/// source and any pause on the TV, so an update waits for it.
+fn Casts.play_out(c: Casts, d: daemon.devices.Devices, number: u64)
+    needs { Engine, Lan, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let error: Option<core.Error> = .None
+    match (try c.of(number)) {
+        .Err(e) => error = .Some(e.clone())
+        .Ok(of) => {
+            let found = c.until_found(number)
+            c.state.with { mut s => if s.cast(number) is .Some(i) { s.casts[i].found = true } }
+            c.bell.ring()
+            let run = Run { number, tv: of.1.clone() }
+            match found {
+                .None => {}
+                .Some(.Err(e)) => error = .Some(e.clone())
+                .Some(.Ok(found)) => match (try c.play_all(d, run, found)) { .Ok(_) => {}, .Err(e) => error = .Some(e.clone()) }
+            }
+            if error is .Some(e) { daemon.log.say("the cast to ${run.tv.tv.name} ended: ${e.line()}") }
+        }
+    }
+    // A cast that takes the TV from this one waits for this end, so it must mean the cast before has ended too.
+    if c.taken_from(number) is .Some(before) { let _ = c.ended(before) }
+    Engine.done()
+    let leaves = std.sys.Clock.now() + ENDED_KEPT
+    c.state.with { mut s =>
+        if s.cast(number) is .Some(i) {
+            s.casts[i].view.state = .Ended { error: error.clone() }
+            s.casts[i].view.switching = .None
+            s.casts[i].deaf = true
+            s.casts[i].messages = []
+            s.casts[i].leaves = .Some(leaves)
+        }
+        s.over.push(number)
+    }
+    c.bell.ring()
+}
+
+fn Casts.taken_from(c: Casts, number: u64) -> Option<u64> { c.state.with { mut s => match s.cast(number) { .Some(i) => s.casts[i].before, .None => .None } } }
+
+/// Whether the cast has ended, and can send its TV nothing more.
+fn State.has_ended(s: State, number: u64) -> bool { match s.cast(number) { .Some(i) => s.casts[i].view.ended(), .None => true } }
+
+/// Waits until the cast has ended. False when the task is cancelled first.
+fn Casts.ended(c: Casts, number: u64) -> bool {
+    loop {
+        let rung = c.bell.count()
+        if (c.state.with { mut s => s.has_ended(number) }) { return true }
+        if !c.bell.wait(rung, .None) { return false }
+    }
+}
+
+/// The next message to a cast.
+fn Casts.message(c: Casts, number: u64) -> Option<(u64, Message)> {
+    c.state.with { mut s =>
+        let i = s.cast(number)?
+        if s.casts[i].messages.is_empty() { return .None }
+        let next: Option<(u64, Message)> = try s.casts[i].messages.remove(0)
+        next
+    }
+}
+
+fn Casts.reply(c: Casts, question: u64, answer: Result<core.Cast, core.Error>) {
+    c.state.with { mut s => for i in 0..s.asked.len() { if s.asked[i].0 == question { s.asked[i] = (question, .Some(answer.clone())) } } }
+    c.bell.ring()
+}
+
+/// Answers what was asked of a cast that has not reached its TV. True once it was told to stop, or left its TV.
+fn Casts.told_to_stop(c: Casts, number: u64) -> bool {
+    loop {
+        let (question, message) = c.message(number) ?? return false
+        match message {
+            .Leave => return true
+            .Act { action } => if action is .Stop {
+                c.reply(question, .Err(core.Error.new(.Interrupted, "the cast stopped before it started")))
+                return true
+            }
+            .Switch { .. } => {}
+        }
+        c.reply(question, .Err(core.Error.new(.Usage, "the cast has not reached the TV yet").hinted("wait until it plays, or stop it")))
+    }
+}
+
+/// What the cast plays, or None when it is stopped first.
+fn Casts.until_found(c: Casts, number: u64) -> Option<Result<Found, core.Error>> {
+    let look = c.look_for(number, .Asked)
+    loop {
+        let rung = c.bell.count()
+        if c.told_to_stop(number) { break }
+        if c.looked(look) is .Some(found) { return .Some(found) }
+        if !c.bell.wait(rung, .None) { break }
+    }
+    c.give_up(look)
+    c.look_over(look)
+    .None
+}
+
+/// A cast that plays, and its TV.
+struct Run { number: u64, tv: daemon.cast.upnp.Renderer }
+
+/// Where the cast is, for a source that takes over from another.
+fn Casts.place(c: Casts, number: u64) -> Option<f64> {
+    let at = c.view(number)?.position?
+    if at >= 1.0 { .Some(at) } else { .None }
+}
+
+/// The source a cast plays, what it goes back to, and the streams that keep their downloads.
+struct Sources {
+    found: Found
+    before: Option<Before> = .None
+    /// The stream of the source gone back to, which never ends in between.
+    resumed: Option<u64> = .None
+}
+
+/// Plays `found` on the TV, and then each source the person switches to, until the cast ends. A source the TV does not
+/// play gives way to the one it played before.
+fn Casts.play_all(c: Casts, d: daemon.devices.Devices, run: Run, found: Found)
+    needs { Engine, Lan, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { core.Error } {
+    let sources = Sources { found: found.clone() }
+    let error: Option<core.Error> = .None
+    loop {
+        match (try c.play_one(d, run, mut sources)) {
+            .Ok(goes_on) => if !goes_on { break }
+            .Err(e) => {
+                error = .Some(e.clone())
+                break
+            }
+        }
+    }
+    if sources.before is .Some(before) { Engine.release(before.stream) }
+    if error is .Some(e) { fail e.clone() }
+}
+
+/// Plays the source of `sources` until it is over, and chooses the next. False once the cast is over.
+fn Casts.play_one(c: Casts, d: daemon.devices.Devices, run: Run, mut sources: Sources) -> bool
+    needs { Engine, Lan, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { core.Error } {
+    let found = sources.found.clone()
+    c.change(run.number, { mut cast =>
+        cast.name = found.name.clone()
+        cast.video = found.video.clone()
+        cast.download = .Some(found.id.hex())
+        cast.file = .Some(found.file)
+        cast.subtitle = match found.subtitle { .Some(s) => .Some(s.1.clone()), .None => .None }
+        cast.state = .Loading
+    })
+    // A TV asks for the file a range at a time and holds nothing open while it pauses, so the cast streams the file
+    // until it ends, which keeps its download in the plays folder.
+    let streaming: Result<u64, core.Error> = match std.mem.replace<Option<u64>>(mut sources.resumed, .None) {
+        .Some(stream) => .Ok(stream),
+        .None => try Engine.stream(found.id, found.file),
+    }
+    let stream: Option<u64> = match streaming { .Ok(stream) => .Some(stream), .Err(_) => .None }
+    let played: Result<Left, core.Error> = match streaming { .Ok(_) => try c.play(d, run, found, mut sources.before), .Err(e) => .Err(e.clone()) }
+    let goes_on = match played {
+        .Ok(.Over) => false,
+        .Ok(.For { found: next }) => {
+            let place = c.place(run.number)
+            sources.found = Found { start_at: place, ..next.clone() }
+            if sources.before is .Some(before) {
+                // The TV never showed that it plays the source left, so the one before it stays the one to go back to.
+                sources.before = .Some(Before { found: Found { start_at: place, ..before.found.clone() }, stream: before.stream })
+                Engine.let_go(found.id)
+            } else if stream is .Some(kept) {
+                sources.before = .Some(Before { found: Found { start_at: place, ..found.clone() }, stream: kept })
+                stream = .None
+            }
+            true
+        }
+        .Ok(.Back) => match std.mem.replace<Option<Before>>(mut sources.before, .None) {
+            .None => false,
+            .Some(back) => {
+                Engine.let_go(found.id)
+                sources.found = Found { start_at: c.place(run.number), ..back.found.clone() }
+                sources.resumed = .Some(back.stream)
+                true
+            }
+        },
+        .Err(error) => match std.mem.replace<Option<Before>>(mut sources.before, .None) {
+            .None => {
+                if stream is .Some(stream) { Engine.release(stream) }
+                fail error.clone()
+            }
+            .Some(back) => {
+                daemon.log.say("${run.tv.tv.name} goes back to the source before, for ${error.line()}")
+                Engine.let_go(found.id)
+                c.change(run.number, { mut cast =>
+                    cast.switching = .None
+                    cast.switch_error = .Some(error.clone())
+                })
+                sources.found = back.found.clone()
+                sources.resumed = .Some(back.stream)
+                true
+            }
+        },
+    }
+    if stream is .Some(stream) { Engine.release(stream) }
+    goes_on
+}
+
+/// Sends the file to the TV and follows it until the cast ends, or the person switches to another source. `before` is
+/// the source this one took over from, until the TV plays this one.
+fn Casts.play(c: Casts, d: daemon.devices.Devices, run: Run, found: Found, mut before: Option<Before>) -> Left
+    needs { Engine, Lan, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { core.Error } {
+    if c.taken_from(run.number) is .Some(cast) {
+        loop {
+            let rung = c.bell.count()
+            if (c.state.with { mut s => s.has_ended(cast) }) { break }
+            if c.told_to_stop(run.number) || !c.bell.wait(rung, .None) { return .Over }
+        }
+    }
+    let host = facing(run.tv.tv.address)?
+    let grant = d.grant(found.id, found.file, found.path)?
+    defer d.release(move grant)
+    let (path, token) = (grant.path(), grant.token())
+    let subtitle = found.subtitle.clone() ?? return c.play_at(d, run, found, mut before, host, path, token, .None)?
+    let caption = d.grant(found.id, subtitle.0, subtitle.1)?
+    defer d.release(move caption)
+    c.play_at(d, run, found, mut before, host, path, token, .Some((caption.path(), core.extension(subtitle.1))))?
+}
+
+/// `play` with the file at `path` on this machine, by its grant's `token`, and its subtitle's path and kind.
+fn Casts.play_at(c: Casts, d: daemon.devices.Devices, run: Run, found: Found, mut before: Option<Before>, host: std.sys.Ipv4Addr, path: str, token: str, caption: Option<(str, str)>) -> Left
+    needs { Engine, Lan, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { core.Error } {
+    c.reachable(d, host)?
+    let here = "http://${host.text()}:${c.port}"
+    let url = "$here$path"
+    let container = core.Container.of_path(found.path) ?? fail refused(run.tv.tv, found.path)
+    let mime = run.tv.mime(container)
+    let caption_url: Option<str> = match caption { .Some(one) => .Some("$here${one.0}"), .None => .None }
+    let served: Vec<(str, Dlna)> = [(path.clone(), Dlna { mime: mime.clone(), caption: caption_url.clone(), video: true })]
+    if caption is .Some(one) { served.push((one.0.clone(), Dlna { mime: "text/${one.1}", caption: .None, video: false })) }
+    c.state.with { mut s => for one in served { s.served.push(one.clone()) } }
+    defer c.serve_no_more(served)
+    if found.video is .Some(video) { Engine.keep(run.number, video) }
+    defer leave(run.number, found.video)
+    let duration = Engine.duration(found.id, found.file)
+    let metadata = daemon.cast.didl.didl(daemon.cast.didl.Item {
+        title: found.name.clone(), url: url.clone(), mime, size: found.size, duration,
+        film: match found.video { .Some(video) => video.episode.is_none(), .None => false },
+        caption: match caption { .Some(one) => .Some(daemon.cast.didl.Caption { url: caption_url ?? "", kind: one.1.clone() }), .None => .None },
+    })
+    run.send(url, metadata)?
+    c.follow(run, found, mut before, token, duration)?
+}
+
+fn Casts.serve_no_more(c: Casts, served: Vec<(str, Dlna)>) {
+    c.state.with { mut s => s.serve_no_more(served) }
+}
+
+fn State.serve_no_more(mut s: State, served: Vec<(str, Dlna)>) {
+    for gone in served { s.served.retain { one => one.0 != gone.0 } }
+}
+
+/// The cast stops playing the video, so another screen that plays it keeps the place from its next save.
+fn leave(cast: u64, video: Option<core.VideoRef>) needs { Engine } { if video is .Some(video) { Engine.leave(cast, video) } }
+
+/// This machine's address on the network the TV at `address` is on.
+fn facing(address: str) -> std.sys.Ipv4Addr needs { Lan } fails { core.Error } {
+    let tv = std.sys.Ipv4Addr.parse(address) ?? fail core.Error.internal("$address is not an IP address")
+    match (try Lan.facing(tv)) {
+        .Ok(ip) => ip,
+        .Err(e) => fail core.Error.new(.NetworkUnavailable, "torrential has no way to the TV at $address (${daemon.files.why(e)})"),
+    }
+}
+
+/// Waits until this engine answers at `host`, where the TV will ask for the video. The engine listens on the home
+/// network once a grant is live, and until then, or while another program holds the port there, something else may
+/// answer, so only the engine's own word counts.
+fn Casts.reachable(c: Casts, d: daemon.devices.Devices, host: std.sys.Ipv4Addr) needs { Lan, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let url = "http://${host.text()}:${c.port}$HELLO"
+    let until = std.sys.Clock.now() + REACHABLE_WITHIN
+    while !c.ours(url) {
+        let slept: Option<()> = if std.sys.Clock.now() < until { try std.tasks.sleep(std.time.millis(100)) } else { .None }
+        if slept.is_none() { fail core.Error.new(.NetworkUnavailable, d.list(c.port).unreachable ?? "the TV cannot reach torrential at ${host.text()}:${c.port}") }
+    }
+}
+
+/// Whether what answers at `url` is this engine, by the word it gives.
+fn Casts.ours(c: Casts, url: str) -> bool needs { Lan, std.sys.Clock } {
+    let got: Option<Answer> = try Lan.ask(Ask { url: url.clone(), until: std.sys.Clock.now() + SECOND })
+    match got { .Some(answer) => answer.length == Option.Some(c.hello.len()) && answer.body == std.bytes.of_str(c.hello), .None => false }
+}
+
+fn Run.call(r: Run, service: daemon.cast.upnp.Service, action: str, args: [daemon.cast.upnp.Arg]) -> str needs { Lan, std.sys.Clock } fails { daemon.cast.upnp.Failed } {
+    daemon.cast.upnp.call(service, action, args, r.tv.tv.name)?
+}
+
+fn Run.transport(r: Run, action: str, args: [(str, str)]) -> str needs { Lan, std.sys.Clock } fails { daemon.cast.upnp.Failed } {
+    let all: Vec<daemon.cast.upnp.Arg> = [daemon.cast.upnp.arg("InstanceID", "0")]
+    for a in args { all.push(daemon.cast.upnp.arg(a.0, a.1)) }
+    r.call(r.tv.transport, action, all)?
+}
+
+/// Tells the TV to play `url`. A TV that refuses a new video while it plays one gets a Stop first. One that does not
+/// answer may still hold what it played before, which a Play would bring back, so the cast fails there.
+fn Run.send(r: Run, url: str, metadata: str) needs { Lan, std.sys.Clock } fails { core.Error } {
+    let args = [("CurrentURI", url.clone()), ("CurrentURIMetaData", metadata.clone())]
+    match (try r.transport("SetAVTransportURI", args)) {
+        .Ok(_) => {}
+        .Err(.Gone { error }) => fail error.clone()
+        .Err(.Refused { .. }) => {
+            let _: Option<str> = try r.transport("Stop", [])
+            r.did("SetAVTransportURI", args)?
+        }
+    }
+    r.did("Play", [("Speed", "1")])?
+}
+
+/// An action whose failure ends what asked for it.
+fn Run.did(r: Run, action: str, args: [(str, str)]) needs { Lan, std.sys.Clock } fails { core.Error } {
+    match (try r.transport(action, args)) { .Ok(_) => {}, .Err(e) => fail e.error() }
+}
+
+/// Seeks by the time into the video, or by the absolute time on a TV that has only that.
+fn Run.seek(r: Run, position: f64) needs { Lan, std.sys.Clock } fails { core.Error } {
+    let target = daemon.cast.upnp.clock(position)
+    match (try r.transport("Seek", [("Unit", "REL_TIME"), ("Target", target.clone())])) {
+        .Ok(_) => {}
+        .Err(.Refused { code, error }) => if code == 710 { r.did("Seek", [("Unit", "ABS_TIME"), ("Target", target)])? } else { fail error.clone() }
+        .Err(.Gone { error }) => fail error.clone()
+    }
+}
+
+/// What the TV does, and where it is when it says. A TV that faults on where it is still says whether it plays.
+fn Run.poll(r: Run, volume: bool) -> Polled needs { Lan, std.sys.Clock } fails { daemon.cast.upnp.Failed } {
+    let transport = r.transport("GetTransportInfo", [])?
+    let position: Option<str> = try r.transport("GetPositionInfo", [])
+    let level: Option<u8> = .None
+    if volume && r.tv.rendering is .Some(rendering) {
+        let answer: Option<str> = try r.call(rendering, "GetVolume", [daemon.cast.upnp.arg("InstanceID", "0"), daemon.cast.upnp.arg("Channel", "Master")])
+        if answer is .Some(answer) {
+            let said = core.text.parse_u32(daemon.cast.xml.text(answer, "CurrentVolume") ?? "") ?? 256
+            if said < 256 { level = .Some(std.num.min<u32>(said, 100).to_u8()) }
+        }
+    }
+    Polled.read(transport, position ?? "", level)
+}

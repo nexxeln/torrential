@@ -1,0 +1,968 @@
+/// The engine: it does the owner's orders to the torrents of one session, and tells what happens to them.
+namespace torrents
+
+const BOOTSTRAP_NODES: str = "router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.libtorrent.org:25401"
+const LISTEN_PORT_FILE: str = "listen.port"
+/// The system's number for a network interface that is not there.
+const NO_DEVICE: i32 = 19
+const DHT_STATE_FILE: str = "dht.state"
+const STATS_EVERY: u64 = SECOND / 2
+const SAVE_DHT_EVERY: u64 = 15 * MINUTE
+/// How often the engine counts the nodes in its DHT routing table.
+const CHECK_DHT_EVERY: u64 = MINUTE
+/// How long the engine sleeps without an order or an event. It reports progress at least this often.
+const IDLE: u64 = SECOND / 2
+/// How long the session's task sleeps at most while no torrent moves. An order wakes it, and so does the session.
+const SLEEP: u64 = 60 * MINUTE
+/// How far past what a player asks for its next bytes are wanted, so that every peer sends those and none starts further on. Where
+/// it has just begun that is this many pieces, for with many small ones due at once slow peers would hold those it needs first.
+const LEAD: u64 = 4
+/// How much further that is for each byte it has read there since.
+const GROWS: u64 = 4
+const LEAST_LEAD: u64 = 1_048_576
+const MOST_LEAD: u64 = 8 * 1_048_576
+/// A player that waits asks every 100 ms. One that has not for this long has gone elsewhere, or has what it needs for now.
+const GONE: u64 = SECOND / 4
+/// How much later than a waiting player's bytes those are due that are only fetched ahead.
+const LATER: u64 = 10 * SECOND
+/// How many places in a torrent it remembers.
+const READERS: u64 = 16
+
+@derive(Eq, Show)
+pub enum Network {
+    Public,
+    /// Peers on this machine only. Every torrent is given these.
+    Loopback { peers: Vec<std.sys.SocketAddr> },
+}
+
+/// What the engine asks of the system.
+pub bundle Running = {
+    std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks,
+    btorrent.device.Device, host.NetworkCalls,
+}
+
+/// A started engine. `run` or `close` ends it.
+pub linear struct Engine { keeper: Keeper, lanes: btorrent.Lanes }
+
+/// The task that owns the session, and what it knows of the torrents.
+linear struct Keeper {
+    session: btorrent.Session
+    bound: Option<Bound>
+    /// Ask every torrent's trackers and the DHT for peers at the next stats tick.
+    reannounce: bool
+    /// In the order of their IDs.
+    torrents: Vec<Torrent>
+    /// The library forgets removed torrents at once, then confirms after their files close.
+    removing: Vec<(core.TorrentId, u32)>
+    events: Vec<daemon.EngineEvent>
+    dht_state: Option<str>
+    /// The library reports a bootstrap for each listen socket.
+    dht_bootstrapped: bool
+    peers: Vec<std.sys.SocketAddr>
+    stats_at: u64
+    dht_saved_at: u64
+    dht_checked_at: u64
+    dht_watch: DhtWatch
+    /// A torrent was not paused at the last statistics, or something has happened since.
+    moving: bool = true
+}
+
+/// The network interface every torrent socket is bound to, as last seen.
+struct Bound {
+    name: str
+    /// None before the first look.
+    up: Option<bool>
+}
+
+struct Torrent {
+    id: core.TorrentId
+    /// The numbers of its files, once the file list is known.
+    files: Option<Vec<u32>>
+    /// The library counts metadata-only torrents as finished.
+    wanted: Option<Vec<bool>>
+    /// The folder on record, while the session has another one because of `AddTorrent.places`.
+    save_path: Option<str> = .None
+    /// Priority changes the library has not confirmed. Until it does, `TorrentFinished` can describe the previous selection.
+    unconfirmed: u32 = 0
+    check: Check = .Idle
+    own_pause_pending: bool = false
+    failed: bool = false
+    /// Some of it is verified, and was told of.
+    begun: bool = false
+    readers: Vec<Reader> = []
+}
+
+/// A player's place in a file: where it began, and what it asked for last, with what follows. It can go on up to `can`, and further on only by a jump.
+/// One that has `left` may yet go on there as another reader.
+@derive(Copy)
+struct Reader { who: u64, left: bool, file: u32, size: u64, began: u64, lead: u64, from: u64, can: u64, to: u64, at: u64 }
+
+/// The library hashes only running torrents. `hold` is for one that is to be paused again after.
+@derive(Copy, Eq, Show)
+enum Check {
+    Idle,
+    /// The library was checking resume data, and hashes once it is done.
+    Queued { hold: bool },
+    /// A recheck moves the torrent to `CheckingResumeData`, so a `TorrentChecked` before that move belongs to an earlier check.
+    Hashing { hold: bool, started: bool },
+}
+
+/// Starts the engine, which keeps its port and the DHT's nodes in the folder `state`. With `interface`, torrents reach peers
+/// only through that network interface. `plain_names` is `daemon.plain_names`.
+pub fn start(state: str, network: Network, interface: Option<str>, plain_names: bool) -> Engine needs { Running } fails { core.Error } {
+    let ip: std.sys.Ipv4Addr = match network { .Public => std.sys.Ipv4Addr.UNSPECIFIED, .Loopback { .. } => std.sys.Ipv4Addr.LOCALHOST }
+    let port = listen_port(daemon.files.join(state, LISTEN_PORT_FILE), .V4(ip))?
+    let settings = settings_for(network, port, interface)
+    settings.ascii_names = plain_names
+    let dht_state: Option<str> = if network == Network.Public { .Some(daemon.files.join(state, DHT_STATE_FILE)) } else { .None }
+    open(settings, dht_state, match network { .Public => [], .Loopback { peers } => peers.clone() }, interface)?
+}
+
+/// The most lanes, each of which is two threads. The library starts one for each processor, far more than a home's line fills.
+const MOST_LANES: u32 = 4
+
+/// Starts an engine with `settings`, which goes on with the DHT nodes saved at `dht_state` and keeps them there.
+fn open(settings: btorrent.Settings, dht_state: Option<str>, peers: Vec<std.sys.SocketAddr>, interface: Option<str>) -> Engine needs { Running } fails { core.Error } {
+    let saved: Vec<u8> = match dht_state { .Some(path) => saved_nodes(path), .None => [] }
+    let lanes = std.num.min<u32>(std.tasks.Tasks.width().to_u32(), MOST_LANES)
+    let (session, lanes) = try { btorrent.start(btorrent.Config { settings: settings.clone(), state: saved, lanes })? } catch { e => fail core.Error.internal("libtorrent did not start: ${Trouble.of(e).line()}") }
+    session.set_peer_class_filter(every_peer_global())
+    let now = std.sys.Clock.now()
+    let keeper = Keeper {
+        session: move session, bound: match interface { .Some(name) => .Some(Bound { name: name.clone(), up: .None }), .None => .None }, reannounce: false, torrents: [], removing: [],
+        events: [], dht_state: dht_state.clone(), dht_bootstrapped: false, peers: peers.clone(),
+        stats_at: now, dht_saved_at: now, dht_checked_at: now, dht_watch: DhtWatch {},
+    }
+    // Said on the first poll, so a play asked for at once already knows the interface is down.
+    keeper.watch_interface()
+    Engine { keeper: move keeper, lanes: move lanes }
+}
+
+/// By default peers on this machine and the home network join the local peer class, which ignores rate limits and unchoke
+/// slots, so they would be uploaded to. With every address in the global class the limits apply to all peers.
+fn every_peer_global() -> btorrent.policy.IpFilter {
+    let global = 1u32 << btorrent.policy.GLOBAL_CLASS.number
+    let f = btorrent.policy.IpFilter.new()
+    let _ = f.add_rule(.V4(std.sys.Ipv4Addr { addr: 0 }), .V4(std.sys.Ipv4Addr { addr: std.u32.MAX }), global)
+    let _ = f.add_rule(.V6(std.sys.Ipv6Addr { hi: 0, lo: 0 }), .V6(std.sys.Ipv6Addr { hi: std.u64.MAX, lo: std.u64.MAX }), global)
+    f
+}
+
+/// What of the session's state is kept.
+const NODES: btorrent.StateParts = btorrent.StateParts { settings: false, dht: true, filter: false, extensions: false }
+
+/// The session state saved at `path`, or nothing when it is not there or cannot be read.
+fn saved_nodes(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let bytes = match (try std.sys.Fs.read(path)) { .Ok(b) => b, .Err(_) => return [] }
+    match (try btorrent.SessionState.read(bytes, NODES)) {
+        .Ok(_) => bytes,
+        .Err(f) => {
+            daemon.log.say("starting with an empty DHT table, because the saved one is unreadable: ${unreadable_state(f).line()}")
+            []
+        },
+    }
+}
+
+/// Does the orders `hub` takes and tells it what happens, until it takes no more.
+pub fn Engine.run(move e: Engine, hub: daemon.Hub) needs { Running } {
+    let Engine { keeper, lanes } = move e
+    defer lanes.close()
+    let inbox: std.sync.Channel<daemon.EngineLetter> = std.sync.Channel.unbounded<daemon.EngineLetter>()
+    let waker = keeper.session.waker()
+    scope {
+        let work = fork { lanes.run() }
+        let post = fork { forward(hub, inbox, waker) }
+        keeper.serve(hub, inbox)
+        keeper.close()
+        post.join_ok()
+        work.join_ok()
+    }
+    waker.release()
+    inbox.close_drain({ move l => l.drop() })
+}
+
+/// Ends an engine that never ran.
+pub fn Engine.close(move e: Engine) needs { Running } {
+    let Engine { keeper, lanes } = move e
+    keeper.close()
+    lanes.close()
+}
+
+/// Passes orders on to the task that owns the session, and wakes it.
+fn forward(hub: daemon.Hub, inbox: std.sync.Channel<daemon.EngineLetter>, waker: btorrent.Waker) {
+    loop {
+        match move (try hub.engine.recv()) {
+            .Ok(letter) => match move inbox.try_send(move letter) { .Ok(_) => {}, .Err(.Closed(back) | .Full(back)) => back.drop() },
+            .Err(_) => {
+                inbox.close()
+                waker.wake()
+                return
+            },
+        }
+        waker.wake()
+    }
+}
+
+fn Keeper.close(move k: Keeper) needs { Running } {
+    k.save_dht_state()
+    let Keeper { session, .. } = move k
+    session.stop()
+}
+
+fn Keeper.serve(mut k: Keeper, hub: daemon.Hub, inbox: std.sync.Channel<daemon.EngineLetter>) needs { Running } {
+    loop {
+        loop {
+            match move inbox.try_recv() {
+                .Ok(l) => {
+                    k.moving = true
+                    let said: Result<daemon.Said, core.Error> = try k.act(l.order, l.reply.is_some())
+                    l.done(said, hub)
+                },
+                .Err(.Empty) => break,
+                .Err(.Closed) => return,
+            }
+        }
+        for event in k.poll(k.free_for(std.sys.Clock.now())) { hub.happened(event) }
+    }
+}
+
+fn Keeper.at(k: Keeper, id: core.TorrentId) -> Option<u64> {
+    for i in 0..k.torrents.len() { if k.torrents[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Keeper.torrent(k: Keeper, id: core.TorrentId) -> u64 fails { core.Error } {
+    match k.at(id) { .Some(i) => i, .None => fail core.Error.internal("the engine has no torrent ${id.hex()}") }
+}
+
+/// The session's number for the download.
+fn Keeper.known(k: Keeper, id: core.TorrentId) -> btorrent.TorrentId fails { Trouble } {
+    match k.session.find(btorrent.Sha1Hash { bytes: id.bytes }) { .Some(t) => t, .None => fail Trouble.of(btorrent.Error.unknown_torrent()).about(id) }
+}
+
+fn Keeper.status(k: Keeper, id: core.TorrentId) -> btorrent.TorrentStatus fails { Trouble } {
+    let t = k.known(id)?
+    try { k.session.status(t)? } catch { e => fail Trouble.of(e).about(id) }
+}
+
+/// The download an alert names. A v2-only magnet is keyed by its truncated v2 hash and learns its v1 hash with the
+/// metadata, so both keys are tried.
+fn both_keys(hash: btorrent.InfoHash) -> Vec<core.TorrentId> {
+    let h = hash_of(hash)
+    let out = [h.id()]
+    if h.v2() is .Some(v2) { out.push((core.InfoHash.V2(v2)).id()) }
+    out
+}
+
+fn Keeper.do_pause(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { Trouble } {
+    let t = k.known(id)?
+    try { k.session.pause(t)? } catch { e => fail Trouble.of(e).about(id) }
+}
+
+fn Keeper.do_resume(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { Trouble } {
+    let t = k.known(id)?
+    try { k.session.resume(t)? } catch { e => fail Trouble.of(e).about(id) }
+}
+
+/// Has the library pause the torrent as soon as its files are checked. Pausing it only once we hear of the check is too late:
+/// the library has then connected to its peers, and waits 60 seconds before it connects to them again.
+fn Keeper.pause_once_checked(mut k: Keeper, id: core.TorrentId, on: bool) needs { std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    let s = k.status(id)?
+    if s.flags.stop_when_ready == on { return }
+    s.flags.stop_when_ready = on
+    try { k.session.set_flags(s.torrent, s.flags)? } catch { e => fail Trouble.of(e).about(id) }
+}
+
+fn Keeper.do_recheck(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { Trouble } {
+    let t = k.known(id)?
+    try { k.session.recheck(t)? } catch { e => fail Trouble.of(e).about(id) }
+}
+
+fn Keeper.apply_selection(mut k: Keeper, id: core.TorrentId) needs { std.sys.Clock } fails { core.Error } {
+    let i = k.torrent(id)?
+    let (files, wanted) = match (k.torrents[i].files, k.torrents[i].wanted) { (.Some(files), .Some(wanted)) => (files.clone(), wanted.clone()), _ => return }
+    try { k.prioritize(id, files, wanted)? } catch { e => fail e.error() }
+    k.torrents[i].unconfirmed += 1
+}
+
+/// Sets the listed files and leaves the rest as they are.
+fn Keeper.prioritize(mut k: Keeper, id: core.TorrentId, files: Vec<u32>, wanted: Vec<bool>) needs { std.sys.Clock } fails { Trouble } {
+    let t = k.known(id)?
+    let had = try { k.session.layout(t)? } catch { e => fail Trouble.of(e).about(id) }
+    let all = try { k.session.file_priorities(t)? } catch { e => fail Trouble.of(e).about(id) }
+    while all.len() < had.files.len() { all.push(btorrent.Priority.NORMAL) }
+    for n in 0..std.num.min<u64>(files.len(), wanted.len()) { all[files[n].to_u64()] = if wanted[n] { btorrent.Priority.NORMAL } else { btorrent.Priority.SKIP } }
+    try { k.session.set_file_priorities(t, all)? } catch { e => fail Trouble.of(e).about(id) }
+}
+
+fn Keeper.report_if_finished(mut k: Keeper, id: core.TorrentId) {
+    let i = match k.at(id) { .Some(i) => i, .None => return }
+    if k.torrents[i].wanted.is_none() || k.torrents[i].unconfirmed > 0 || k.torrents[i].check != Check.Idle || k.torrents[i].failed { return }
+    if (try k.status(id)) is .Ok(s) && s.state is .Finished | .Seeding { k.events.push(.Finished { id }) }
+}
+
+fn Keeper.start_hashing(mut k: Keeper, id: core.TorrentId, hold: bool) needs { std.sys.Fs } fails { core.Error } {
+    try { k.do_recheck(id)? } catch { e => fail e.error() }
+    if hold { try { k.do_resume(id)? } catch { e => fail e.error() } }
+    k.torrents[k.torrent(id)?].check = .Hashing { hold, started: false }
+}
+
+fn Keeper.stop_with(mut k: Keeper, id: core.TorrentId, error: core.Error) {
+    if k.at(id) is .Some(i) && !k.torrents[i].failed {
+        k.torrents[i].failed = true
+        k.events.push(.Failed { id, error: error.clone() })
+    }
+}
+
+/// Hears what the session says.
+fn Keeper.hear(mut k: Keeper, p: btorrent.Posted) needs { Running } {
+    if p.alert is .TorrentRemoved { info_hash, .. } {
+        for id in both_keys(info_hash) { if k.removing.any({ r => r.0 == id }) { k.removed(id); return } }
+        return
+    }
+    let id: Option<core.TorrentId> = .None
+    if p.alert.torrent().is_some() && p.info_hash is .Some(hash) { for key in both_keys(hash) { if id.is_none() && k.at(key).is_some() { id = .Some(key) } } }
+    match p.alert {
+        .ListenSucceeded { address, transport } => {
+            daemon.log.say("listening on ${address.text()} (${transport_name(transport)})")
+            // The library announces only on listen sockets, so torrents added while the bound interface was missing have
+            // announced nowhere yet.
+            k.reannounce = k.reannounce || k.bound.is_some()
+        },
+        // `watch_interface` says when the bound interface is missing.
+        .ListenFailed { operation: .SockBindToDevice, error, .. } if k.bound is .Some(_) && error.code == NO_DEVICE => {},
+        .ListenFailed { interface, address, transport, operation, error } => {
+            daemon.log.say("cannot listen on ${without_port(interface)} port ${address.port()} (${transport_name(transport)}): ${operation.name()}: ${told(error)}")
+        },
+        .DhtBootstrap => {
+            if !k.dht_bootstrapped {
+                k.dht_bootstrapped = true
+                daemon.log.say("the DHT is bootstrapped")
+            }
+            // A torrent added before the bootstrap announced to an empty routing table, and the library would wait 15
+            // minutes to announce it again.
+            for t in k.ids() { k.announce_to_dht(t) }
+        },
+        _ => if id is .Some(id) { k.hear_of(id, p.alert) },
+    }
+}
+
+fn Keeper.hear_of(mut k: Keeper, id: core.TorrentId, alert: btorrent.Alert) needs { Running } {
+    let i = match k.at(id) { .Some(i) => i, .None => return }
+    match alert {
+        .MetadataReceived { .. } => k.metadata(id),
+        .MetadataFailed { error, .. } => daemon.log.say("${short(id)} sent metadata that failed its hash check: ${told(error)}"),
+        // Whoever waits for a film to start hears of its first piece at once, and of the others with the next report.
+        .PieceFinished { .. } => if !k.torrents[i].begun { let _ = k.stats_of(i) },
+        .TorrentFinished { .. } => k.report_if_finished(id),
+        .TorrentPaused { .. } => if k.torrents[i].own_pause_pending { k.torrents[i].own_pause_pending = false } else {
+            k.report_paused(id)
+            // The library says no more of a check that an error stopped, and whoever asked for it still waits.
+            if k.torrents[i].check is .Hashing { started: true, .. } && (try k.status(id)) is .Ok(s) && s.error is .Some(_) {
+                k.torrents[i].check = .Hashing { hold: false, started: true }
+                k.events.push(.Activity { id, activity: .Downloading })
+                k.checked(id)
+            }
+        },
+        .TorrentChecked { .. } => k.checked(id),
+        .StateChanged { to, .. } => k.state_changed(id, to),
+        .SaveResumeData { data, .. } => {
+            let counts: Option<(u64, Vec<u64>)> = match (try k.verified_bytes(id)) { .Ok(c) => .Some(c), .Err(_) => .None }
+            let (verified, files): (Option<u64>, Option<Vec<u64>>) = match counts { .Some(c) => (.Some(c.0), .Some(c.1.clone())), .None => (.None, .None) }
+            let data = match k.torrents[i].save_path { .Some(dir) => as_recorded(data, dir), .None => data.clone() }
+            k.events.push(.ResumeData { id, data, verified, piece_map: k.piece_map(i), files })
+        },
+        .SaveResumeDataFailed { error, .. } => if error != btorrent.Fault.of(.ResumeDataNotModified) {
+            let retry = "torrential resume ${short(id)}"
+            k.events.push(.Failed { id, error: core.Error.new(.StorageError, "could not save the resume data: ${told(error)}").hinted(retry).then(retry) })
+        },
+        .TorrentError { path, error, .. } => k.stop_with(id, storage_error(id, k.place(id, path), error)),
+        .FileError { path, operation, error, .. } => {
+            daemon.log.say("${short(id)} ${operation.name()} failed on $path: ${told(error)}")
+            k.stop_with(id, storage_error(id, .Some(path.clone()), error))
+        },
+        .FilePrio { .. } => {
+            k.torrents[i].unconfirmed -= std.num.min<u32>(k.torrents[i].unconfirmed, 1)
+            k.report_if_finished(id)
+        },
+        _ => {},
+    }
+}
+
+/// Where the error that stopped a torrent happened, for an alert that names `path` inside the torrent.
+fn Keeper.place(k: Keeper, id: core.TorrentId, path: Option<str>) -> Option<str> {
+    let s = match (try k.status(id)) { .Ok(s) => s, .Err(_) => return path.clone() }
+    match s.error_file {
+        .Some(.File(n)) => {
+            for r in s.renamed_files { if r.0 == n { return .Some(daemon.files.join(s.save_path, r.1)) } }
+            .Some(daemon.files.join(s.save_path, path ?? ""))
+        },
+        .Some(.PartFile) => .Some("partfile"),
+        .Some(.Metadata) => .Some("metadata"),
+        .Some(.SslContext) => .Some("SSL Context"),
+        .Some(.Exception) => .Some("exception"),
+        .None => match path { .Some(p) => .Some(daemon.files.join(s.save_path, p)), .None => .None },
+    }
+}
+
+fn Keeper.removed(mut k: Keeper, id: core.TorrentId) {
+    for r in mut k.removing { if r.0 == id { r.1 -= 1 } }
+    k.removing.retain({ r => r.1 > 0 })
+    k.events.push(.Removed { id })
+}
+
+/// The torrent as a `.torrent` file. The library asks peers for v2 piece hashes only after the metadata is here, so until
+/// then the file has none.
+fn Keeper.torrent_file(k: Keeper, id: core.TorrentId) -> Vec<u8> fails { Trouble } {
+    let t = k.known(id)?
+    let info = try { k.session.info_dictionary(t)? } catch { e => fail Trouble.of(e).about(id) }
+    let whole = match (try k.session.metainfo(t)) { .Ok(bytes) => bytes, .Err(_) => return made_file(info, .None) }
+    let m = try { btorrent.Metainfo.parse(whole)? } catch { f => fail Trouble.invalid("metainfo: ${f.message}").about(id) }
+    made_file(info, layers_of(m))
+}
+
+fn Keeper.metadata(mut k: Keeper, id: core.TorrentId) needs { std.sys.Clock } {
+    match (try k.listed(id)) {
+        .Ok(l) => {
+            if k.at(id) is .Some(i) { k.torrents[i].files = .Some(l.0.clone()) }
+            k.events.push(.Metadata { id, metainfo: l.1.clone() })
+            if (try k.apply_selection(id)) is .Err(error) { k.events.push(.Failed { id, error: error.clone() }) }
+        },
+        .Err(error) => k.events.push(.Failed { id, error: error.clone() }),
+    }
+}
+
+/// The numbers of the torrent's files, and its file list.
+fn Keeper.listed(k: Keeper, id: core.TorrentId) -> (Vec<u32>, daemon.Metainfo) fails { core.Error } {
+    let bytes = try { k.torrent_file(id)? } catch { e => fail e.error() }
+    let p = try { read_file(bytes)? } catch { e => fail e.about(id).error() }
+    (indices(p), listing(p, bytes)?)
+}
+
+fn Keeper.state_changed(mut k: Keeper, id: core.TorrentId, to: btorrent.State) needs { std.sys.Clock, std.sys.Fs } {
+    let i = match k.at(id) { .Some(i) => i, .None => return }
+    match (k.torrents[i].check, to) {
+        (.Hashing { hold, started: false }, .CheckingResumeData) => k.torrents[i].check = .Hashing { hold, started: true },
+        (.Queued { hold }, .CheckingFiles) => {
+            k.torrents[i].check = .Hashing { hold, started: true }
+            if hold && (try k.do_resume(id)) is .Err(e) { k.events.push(.Failed { id, error: e.error() }) }
+        },
+        _ => {},
+    }
+    if k.torrents[i].check is .Hashing { hold: true, started: true } && (try k.pause_once_checked(id, true)) is .Err(e) { k.events.push(.Failed { id, error: e.error() }) }
+    let activity: Option<daemon.Activity> = match to {
+        .CheckingFiles | .CheckingResumeData => .Some(.Checking),
+        .DownloadingMetadata => .Some(.Metadata),
+        .Downloading => .Some(.Downloading),
+        .Finished | .Seeding => .None,
+    }
+    if activity is .Some(activity) { k.events.push(.Activity { id, activity }) }
+}
+
+fn Keeper.checked(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } {
+    let i = match k.at(id) { .Some(i) => i, .None => return }
+    match k.torrents[i].check {
+        .Idle | .Hashing { started: false, .. } => {},
+        .Queued { hold } => if (try k.start_hashing(id, hold)) is .Err(error) { k.events.push(.Failed { id, error: error.clone() }) },
+        .Hashing { hold, started: true } => {
+            k.torrents[i].check = .Idle
+            match (try k.counts(id)) {
+                .Ok(c) => k.events.push(.Checked { id, damaged_pieces: c.0, verified: c.1, piece_map: k.piece_map(i), files: c.2.clone() }),
+                .Err(error) => k.events.push(.Failed { id, error: error.clone() }),
+            }
+            if !hold { k.report_if_finished(id) } else {
+                match (try k.do_pause(id)) { .Err(e) => k.events.push(.Failed { id, error: e.error() }), .Ok(_) => k.torrents[i].own_pause_pending = true }
+            }
+        },
+    }
+}
+
+/// After a check: how many selected pieces failed it, and what is verified in all and in each file.
+fn Keeper.counts(k: Keeper, id: core.TorrentId) -> (u32, u64, Vec<u64>) fails { core.Error } {
+    let t = try { k.known(id)? } catch { e => fail e.error() }
+    let whole = try { k.session.piece_slices(t, 1)? } catch { e => fail Trouble.of(e).about(id).error() }
+    if whole.is_empty() { fail Trouble { kind: .Native, torrent: .Some(id), message: "the torrent has no pieces" }.error() }
+    let (verified, files) = k.verified_bytes(id)?
+    (whole[0].selected - whole[0].verified, verified, files)
+}
+
+/// What is verified of the wanted files, and in each file whether wanted or not.
+fn Keeper.verified_bytes(k: Keeper, id: core.TorrentId) -> (u64, Vec<u64>) fails { core.Error } {
+    let i = k.torrent(id)?
+    let s = try { k.status(id)? } catch { e => fail e.error() }
+    let all: Option<Vec<bool>> = match k.torrents[i].files { .Some(files) => .Some(Vec.filled(files.len(), true)), .None => .None }
+    (sample(s, k.torrents[i]).verified, verified(s, k.torrents[i].files, all))
+}
+
+/// Wants a range of file `index` for a player, and what follows it right after. Answers how much of the range is written.
+fn Keeper.read_on(mut k: Keeper, id: core.TorrentId, t: btorrent.TorrentId, who: u64, index: u32, offset: u64, length: u64) -> u64 needs { Running } fails { btorrent.Error } {
+    let i = match k.at(id) { .Some(i) => i, .None => fail btorrent.Error.unknown_torrent() }
+    let now = std.sys.Clock.now()
+    let at = k.torrents[i].readers.find_index({ r => (r.who == who || r.left) && r.file == index && r.from <= offset && offset <= r.can })
+    let (size, lead, began): (u64, u64, u64) = match at {
+        .Some(n) => (k.torrents[i].readers[n].size, k.torrents[i].readers[n].lead, k.torrents[i].readers[n].began),
+        .None => { let l = k.session.layout(t)?; (l.files[index.to_u64()].size, lead_of(l.piece_length.to_u64()), offset) },
+    }
+    if offset >= size || length > size - offset { return k.session.want_range(t, index, offset, length)? }
+    let to = std.num.min<u64>(offset + length + std.num.clamp(GROWS * (offset - std.num.min<u64>(began, offset)), lead, MOST_LEAD), size)
+    let ready = std.num.min<u64>(k.session.want_range(t, index, offset, to - offset)?, length)
+    let reader = Reader { who, left: false, file: index, size, began, lead, from: offset, can: offset + ready, to, at: now }
+    match at { .Some(n) => k.torrents[i].readers[n] = reader, .None => {
+        if k.torrents[i].readers.len() >= READERS { let _ = try k.torrents[i].readers.remove(0) }
+        k.torrents[i].readers.push(reader)
+    } }
+    if ready == 0 { k.forget_gone(i, t, now, reader)? }
+    ready
+}
+
+/// How far ahead bytes are wanted for a player that has just begun.
+fn lead_of(piece: u64) -> u64 { std.num.clamp(LEAD * piece, LEAST_LEAD, MOST_LEAD) }
+
+/// Player `who` reads no longer. What it wanted gives way at once to one that stands still, or else to the next that does.
+fn Keeper.reader_gone(mut k: Keeper, i: u64, t: btorrent.TorrentId, who: u64) needs { Running } fails { btorrent.Error } {
+    let n = match k.torrents[i].readers.find_index({ r => r.who == who }) { .Some(n) => n, .None => return }
+    k.torrents[i].readers[n].left = true
+    let now = std.sys.Clock.now()
+    let waits = k.torrents[i].readers.find_index({ r => !r.left && r.can == r.from && now - std.num.min<u64>(r.at, now) <= GONE })
+    match waits { .Some(w) => k.forget_gone(i, t, now, k.torrents[i].readers[w])?, .None => {} }
+}
+
+/// Takes back what players want who no longer ask, for `waits`, who stands still.
+fn Keeper.forget_gone(mut k: Keeper, i: u64, t: btorrent.TorrentId, now: u64, waits: Reader) needs { Running } fails { btorrent.Error } {
+    let (stay, gone): (Vec<Reader>, Vec<Reader>) = ([], [])
+    for r in k.torrents[i].readers { if r.left || now - std.num.min<u64>(r.at, now) > GONE { gone.push(r) } else { stay.push(r) } }
+    if gone.is_empty() { return }
+    k.torrents[i].readers = stay.clone()
+    let layout = k.session.layout(t)?
+    let kept = [layout.piece_range(r.file, r.from, r.to - r.from) for r in stay]
+    let left: Vec<(u32, btorrent.Priority)> = []
+    for r in gone {
+        let (first, stop) = layout.piece_range(r.file, r.from, r.to - r.from)
+        for p in first..stop {
+            if kept.any({ x => x.0 <= p && p < x.1 }) { continue }
+            k.session.clear_piece_deadline(t, p)?
+            left.push((p, btorrent.Priority.NORMAL))
+        }
+    }
+    k.session.set_piece_priorities(t, left)?
+    // The library takes back what peers still owe of these only once a piece is newly wanted.
+    k.session.clear_piece_deadline(t, layout.piece_range(waits.file, waits.from, 1).0)?
+    let _ = k.session.want_range(t, waits.file, waits.from, waits.to - waits.from)?
+}
+
+/// Fetches a range of file `index` early, but after whatever a player waits for.
+fn Keeper.fetch_ahead(mut k: Keeper, id: core.TorrentId, t: btorrent.TorrentId, index: u32, offset: u64, length: u64) -> daemon.Said needs { Running } fails { core.Error } {
+    try {
+        let (first, stop) = k.session.layout(t)?.piece_range(index, offset, length)
+        for p in first..stop { k.session.set_piece_deadline(t, p, LATER + (p - first).to_u64() * (SECOND / 10))? }
+    } catch { e => fail k.outside(id, t, index, offset, length, e).error() }
+    .Done
+}
+
+fn Keeper.stats(mut k: Keeper) {
+    k.moving = false
+    for i in 0..k.torrents.len() { if k.stats_of(i) { k.moving = true } }
+}
+
+/// Tells how far torrent `i` is, unless it is paused, and whether it is not.
+fn Keeper.stats_of(mut k: Keeper, i: u64) -> bool {
+    let id = k.torrents[i].id
+    let s = match (try k.status(id)) { .Ok(s) => s, .Err(_) => return false }
+    if s.paused { return false }
+    let stats = sample(s, k.torrents[i])
+    stats.piece_map = k.piece_map(i)
+    stats.missing = k.missing(i, s)
+    if stats.verified > 0 { k.torrents[i].begun = true }
+    k.events.push(.Stats { id, stats })
+    true
+}
+
+fn Keeper.report_paused(mut k: Keeper, id: core.TorrentId) {
+    if k.at(id) is .Some(i) && (try k.status(id)) is .Ok(s) {
+        let stats = sample(s, k.torrents[i])
+        stats.piece_map = k.piece_map(i)
+        k.events.push(.Stats { id, stats })
+    }
+    k.events.push(.Paused { id })
+}
+
+fn Keeper.piece_map(k: Keeper, i: u64) -> Option<core.PieceMap> {
+    if k.torrents[i].files.is_none() || k.torrents[i].wanted.is_none() { return .None }
+    let t = match (try k.known(k.torrents[i].id)) { .Ok(t) => t, .Err(_) => return .None }
+    let counts = match (try k.session.piece_slices(t, core.SLICES.to_u32())) { .Ok(c) => c, .Err(_) => return .None }
+    if counts.len() != core.SLICES { return .None }
+    let slices: [core.Slice; 64] = [core.Slice.Unwanted; 64]
+    for n in 0..64u64 { slices[n] = core.Slice.of(counts[n].verified, counts[n].selected) }
+    .Some(core.PieceMap { slices })
+}
+
+/// The wanted pieces that are not here, and how many of those no connected peer has.
+fn Keeper.missing(k: Keeper, i: u64, s: btorrent.TorrentStatus) -> Option<daemon.Missing> {
+    if k.torrents[i].files.is_none() || k.torrents[i].wanted.is_none() || !s.has_metadata { return .None }
+    let priorities = match (try k.session.piece_priorities(s.torrent)) { .Ok(p) => p, .Err(_) => return .None }
+    // The library's own count takes every missing piece for one that no peer has.
+    let copies = match (try k.session.piece_availability(s.torrent)) { .Ok(c) => c, .Err(_) => return .None }
+    let out = daemon.Missing { pieces: 0, unavailable: 0 }
+    for p in 0..s.pieces.len() {
+        if s.pieces.has(p) || p < priorities.len() && priorities[p] == btorrent.Priority.SKIP { continue }
+        out.pieces += 1
+        if p >= copies.len() || copies[p] == 0 { out.unavailable += 1 }
+    }
+    .Some(out)
+}
+
+/// Says when the bound interface goes down or comes back. Trackers that failed meanwhile can wait up to an hour to be
+/// asked again, so its return asks them at once.
+fn Keeper.watch_interface(mut k: Keeper) needs { host.NetworkCalls, std.sys.Clock, std.sys.Stdio } {
+    let (name, was) = match k.bound { .Some(b) => (b.name.clone(), b.up), .None => return }
+    let up = interface_up(name)
+    if was == Option.Some(up) { return }
+    k.reannounce = k.reannounce || up && was.is_some()
+    k.bound = .Some(Bound { name: name.clone(), up: .Some(up) })
+    daemon.log.say(if up { "$name is up; torrents use it" } else { "torrents wait for $name" })
+    k.events.push(.Interface { name, up })
+}
+
+fn Keeper.watch_dht(mut k: Keeper) needs { std.sys.Clock, std.sys.Stdio } {
+    if !k.dht_watch.restart(k.session.dht_nodes(), std.sys.Clock.now()) { return }
+    match (try k.session.restart_dht()) {
+        .Ok(_) => {
+            daemon.log.say("the DHT has no nodes, so it starts over from its bootstrap nodes")
+            k.dht_bootstrapped = false
+        },
+        .Err(e) => daemon.log.say("cannot restart the DHT: ${Trouble.of(e).line()}"),
+    }
+}
+
+fn Keeper.save_dht_state(mut k: Keeper) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    k.dht_saved_at = std.sys.Clock.now()
+    let path = match k.dht_state { .Some(path) => path.clone(), .None => return }
+    let why: Option<str> = match (try k.session.save_state()) {
+        .Ok(all) => {
+            let nodes: Result<btorrent.SessionState, btorrent.Fault> = try btorrent.SessionState.read(all, NODES)
+            match nodes {
+                .Ok(state) => match (try daemon.files.write_atomic(path, state.write(NODES))) { .Ok(_) => .None, .Err(e) => .Some(daemon.files.why(e)) },
+                .Err(f) => .Some(unreadable_state(f).line()),
+            }
+        },
+        .Err(e) => .Some(Trouble.of(e).line()),
+    }
+    if why is .Some(why) { daemon.log.say("cannot save the DHT table to $path: $why") }
+}
+
+fn Keeper.ids(k: Keeper) -> Vec<core.TorrentId> { [t.id for t in k.torrents] }
+
+fn Keeper.announce_to_dht(mut k: Keeper, id: core.TorrentId) { if (try k.known(id)) is .Ok(t) { let _ = try k.session.announce_to_dht(t) } }
+
+/// Does what the owner asks. `waited` says whether anyone waits for the answer.
+fn Keeper.act(mut k: Keeper, order: daemon.Order, waited: bool = true) -> daemon.Said needs { Running } fails { core.Error } {
+    match order {
+        .Add(t) => k.add(t)?,
+        .Select { id, wanted } => {
+            k.torrents[k.torrent(id)?].wanted = .Some(wanted.clone())
+            k.apply_selection(id)?
+        },
+        .Pause(id) => k.pause(id)?,
+        .Resume(id) => k.resume(id)?,
+        .Recheck(id) => k.recheck(id)?,
+        .SaveResume(id) => k.save(id, .Always)?,
+        .SaveIfProgressed(id) => k.save(id, .Progressed)?,
+        .Remove(id) => k.remove(id)?,
+        .Stream(id) => {
+            let s = try { k.status(id)? } catch { e => fail e.error() }
+            s.flags.sequential_download = true
+            try { k.session.set_flags(s.torrent, s.flags)? } catch { e => fail Trouble.of(e).about(id).error() }
+        },
+        .Limit { id, rate } => if (try k.limit(id, rate)) is .Err(e) {
+            daemon.log.say("cannot change how fast ${id.hex()} downloads: ${e.message}")
+            fail e
+        },
+        .AddWebSeeds { id, seeds } => k.add_web_seeds(id, seeds),
+        .FileProgress(id) => return .Progress(k.verified_bytes(id)?.1),
+        .WantRange { id, file, offset, length, reader } => {
+            let index = k.file_index(id, file)?
+            let t = try { k.known(id)? } catch { e => fail e.error() }
+            if !waited { return k.fetch_ahead(id, t, index, offset, length)? }
+            return .Have(try { k.read_on(id, t, reader, index, offset, length)? } catch { e => fail k.outside(id, t, index, offset, length, e).error() })
+        },
+        .ReaderGone { id, reader } => if k.at(id) is .Some(i) && (try k.known(id)) is .Ok(t) {
+            let _: Option<()> = try k.reader_gone(i, t, reader)
+        },
+        .Written { id, file, offset, length, runs } => {
+            let index = k.file_index(id, file)?
+            let t = try { k.known(id)? } catch { e => fail e.error() }
+            let counts = try { k.session.written_pieces(t, index, offset, length, runs)? } catch { e => fail k.outside(id, t, index, offset, length, e).error() }
+            return .Runs([core.Slice.of(c.verified, c.selected) for c in counts])
+        },
+    }
+    .Done
+}
+
+/// The session's number for file `file` of the list torrential shows, which leaves pad files out.
+fn Keeper.file_index(k: Keeper, id: core.TorrentId, file: u32) -> u32 fails { core.Error } {
+    if k.at(id) is .Some(i) && k.torrents[i].files is .Some(files) && file.to_u64() < files.len() { return files[file.to_u64()] }
+    fail core.Error.internal("the engine has no file $file in torrent ${id.hex()}")
+}
+
+/// Why a question about a byte range of a file was refused, with the range and the file's size.
+fn Keeper.outside(k: Keeper, id: core.TorrentId, t: btorrent.TorrentId, index: u32, offset: u64, length: u64, e: btorrent.Error) -> Trouble {
+    if e.kind != .InvalidInput { return Trouble.of(e).about(id) }
+    let size: u64 = match (try k.session.layout(t)) { .Ok(l) => l.files[index.to_u64()].size, .Err(_) => 0 }
+    Trouble.invalid("byte range $offset+$length is outside the $size-byte file").about(id)
+}
+
+fn Keeper.add(mut k: Keeper, t: daemon.AddTorrent) needs { std.sys.Clock, std.sys.Stdio } fails { core.Error } {
+    let id = t.id
+    let p = match (match t.source { .Magnet(uri) => try read_magnet(uri), .Torrent(bytes) => try read_file(bytes) }) { .Ok(p) => p, .Err(e) => fail e.error() }
+    let files: Option<Vec<u32>> = match t.source { .Torrent(_) => .Some(indices(p)), .Magnet(_) => .None }
+    if t.resume_data is .Some(data) {
+        match (try read_resume(data)) {
+            .Ok(saved) => p = saved,
+            .Err(e) => daemon.log.say("${short(id)} has unreadable resume data, so libtorrent hashes its files: ${e.line()}"),
+        }
+    }
+    p.save_path = t.save_path.clone()
+    if t.places is .Some(at) && files is .Some(files) {
+        p.save_path = at.folder.clone()
+        p.part_file_dir = at.parts.clone()
+        p.renamed_files = [(files[n], at.files[n].clone()) for n in 0..std.num.min<u64>(files.len(), at.files.len())]
+    }
+    // Resume data carries the download limit a torrent had when it was saved. A limit lasts only as long as the session
+    // that set it.
+    p.download_limit = -1
+    p.flags.auto_managed = false
+    p.flags.duplicate_is_error = false
+    p.flags.default_dont_download = false
+    p.flags.paused = t.paused
+    // Set in resume data saved during such a check.
+    p.flags.stop_when_ready = false
+    p.file_priorities = []
+    let all = files.is_some() && t.wanted is .Some(wanted) && !wanted.contains(false)
+    if !all {
+        // Every other file is skipped, also those that a magnet's metadata reveals later.
+        p.flags.default_dont_download = true
+        if files is .Some(files) && t.wanted is .Some(wanted) {
+            for n in 0..std.num.min<u64>(files.len(), wanted.len()) {
+                if !wanted[n] { continue }
+                while p.file_priorities.len() <= files[n].to_u64() { p.file_priorities.push(btorrent.Priority.SKIP) }
+                p.file_priorities[files[n].to_u64()] = btorrent.Priority.NORMAL
+            }
+        }
+    }
+    for peer in k.peers { p.peers.push(peer) }
+    let added = try { k.session.add(move p)? } catch { e => fail Trouble.of(e).error() }
+    if added.existed { fail core.Error.internal("the engine already has torrent ${id.hex()}") }
+    k.torrents.retain({ x => x.id != id })
+    k.torrents.push(Torrent { id, files, wanted: t.wanted.clone(), save_path: if t.places.is_some() { .Some(t.save_path.clone()) } else { .None } })
+    k.torrents.sort_by({ a, b => a.id.cmp(b.id) })
+}
+
+fn Keeper.pause(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
+    let paused = (try { k.status(id)? } catch { e => fail e.error() }).paused
+    let i = k.torrent(id)?
+    if k.torrents[i].check is .Hashing { started, .. } { k.torrents[i].check = .Hashing { hold: false, started } }
+    if !paused {
+        try { k.do_pause(id)? } catch { e => fail e.error() }
+    } else if k.torrents[i].own_pause_pending { k.torrents[i].own_pause_pending = false } else { k.report_paused(id) }
+}
+
+fn Keeper.resume(mut k: Keeper, id: core.TorrentId) needs { std.sys.Clock, std.sys.Fs } fails { core.Error } {
+    let i = k.torrent(id)?
+    match k.torrents[i].check {
+        .Queued { .. } => k.torrents[i].check = .Queued { hold: false },
+        .Hashing { started, .. } => k.torrents[i].check = .Hashing { hold: false, started },
+        .Idle => {},
+    }
+    try { k.pause_once_checked(id, false)? } catch { e => fail e.error() }
+    try { k.do_resume(id)? } catch { e => fail e.error() }
+    k.report_if_finished(id)
+}
+
+fn Keeper.recheck(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
+    let s = try { k.status(id)? } catch { e => fail e.error() }
+    let hold = s.paused
+    match s.state {
+        .CheckingResumeData => k.torrents[k.torrent(id)?].check = .Queued { hold },
+        // The library is already hashing every piece and ignores a recheck.
+        .CheckingFiles if !hold => k.torrents[k.torrent(id)?].check = .Hashing { hold, started: true },
+        _ => k.start_hashing(id, hold)?,
+    }
+}
+
+fn Keeper.save(mut k: Keeper, id: core.TorrentId, when: btorrent.SaveIf) needs { std.sys.Fs } fails { core.Error } {
+    let t = try { k.known(id)? } catch { e => fail e.error() }
+    // With the file list in it, the torrent starts again without a peer.
+    try { k.session.save_resume_data(t, when, true)? } catch { e => fail Trouble.of(e).about(id).error() }
+}
+
+fn Keeper.remove(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
+    let t = try k.known(id)
+    k.torrents.retain({ x => x.id != id })
+    match t {
+        .Ok(t) => {
+            try { k.session.remove(t, false)? } catch { e => fail Trouble.of(e).about(id).error() }
+            for r in mut k.removing { if r.0 == id { r.1 += 1; return } }
+            k.removing.push((id, 1))
+        },
+        .Err(_) => k.events.push(.Removed { id }),
+    }
+}
+
+/// Caps how fast the torrent downloads. The library reads 0 and the largest number as no limit.
+fn Keeper.limit(mut k: Keeper, id: core.TorrentId, rate: Option<u32>) fails { core.Error } {
+    let s = try { k.status(id)? } catch { e => fail e.error() }
+    let most = std.num.min<u32>(rate ?? 0, 2147483646)
+    try { k.session.set_limits(s.torrent, most.to_u64(), s.upload_limit)? } catch { e => fail Trouble.of(e).about(id).error() }
+}
+
+fn Keeper.add_web_seeds(mut k: Keeper, id: core.TorrentId, seeds: Vec<str>) needs { std.sys.Clock, std.sys.Stdio } {
+    if k.at(id).is_none() { return }
+    for seed in seeds { if (try k.add_web_seed(id, seed)) is .Err(e) { daemon.log.say("${short(id)} cannot add the web seed $seed: ${e.line()}") } }
+    daemon.log.say("${short(id)} also downloads from ${core.text.join(seeds, ", ")}")
+}
+
+fn Keeper.add_web_seed(mut k: Keeper, id: core.TorrentId, seed: str) needs { std.sys.Clock } fails { Trouble } {
+    let t = k.known(id)?
+    try { k.session.add_web_seed(t, seed)? } catch { e => fail Trouble.of(e).about(id) }
+}
+
+/// How long nothing but an order or the session needs this task.
+fn Keeper.free_for(k: Keeper, now: u64) -> u64 {
+    if k.moving || k.bound.is_some() { return IDLE }
+    if k.dht_state.is_none() { return SLEEP }
+    std.num.min(k.dht_saved_at + SAVE_DHT_EVERY, k.dht_checked_at + CHECK_DHT_EVERY).saturating_sub(now)
+}
+
+/// Waits up to `most` for something to happen, and answers what did.
+fn Keeper.poll(mut k: Keeper, most: u64) -> Vec<daemon.EngineEvent> needs { Running } {
+    match (try k.session.wait_alerts(if k.events.is_empty() { most } else { 0 })) {
+        .Ok(all) => for p in all { k.moving = true; k.hear(p) },
+        .Err(e) => daemon.log.say("cannot read libtorrent alerts: ${Trouble.of(e).line()}"),
+    }
+    if std.sys.Clock.now() - k.stats_at >= STATS_EVERY {
+        k.stats_at = std.sys.Clock.now()
+        k.watch_interface()
+        if std.mem.replace<bool>(mut k.reannounce, false) {
+            for id in k.ids() {
+                if (try k.known(id)) is .Ok(t) { let _ = try k.session.reannounce(t, .None) }
+                k.announce_to_dht(id)
+            }
+        }
+        k.stats()
+    }
+    if std.sys.Clock.now() - k.dht_saved_at >= SAVE_DHT_EVERY { k.save_dht_state() }
+    if k.dht_state.is_some() && std.sys.Clock.now() - k.dht_checked_at >= CHECK_DHT_EVERY {
+        k.dht_checked_at = std.sys.Clock.now()
+        k.watch_dht()
+    }
+    std.mem.replace<Vec<daemon.EngineEvent>>(mut k.events, [])
+}
+
+/// What the session is set to.
+fn settings_for(network: Network, port: u16, interface: Option<str>) -> btorrent.Settings {
+    let public = network == Network.Public
+    let s = btorrent.Settings {
+        // Finding peers and asking the router for a port happen on the home network, which a bound session stays off.
+        enable_lsd: public && interface.is_none(), enable_upnp: public && interface.is_none(), enable_natpmp: public && interface.is_none(),
+        enable_dht: public, dht_bootstrap_nodes: if public { BOOTSTRAP_NODES } else { "" },
+        connections_limit: 200, allow_multiple_connections_per_ip: !public,
+        peer_fingerprint: peer_id_prefix("TO", daemon.VERSION), user_agent: "torrential/${daemon.VERSION}",
+        // A finished torrent otherwise disconnects every seed, and a metadata-only torrent is finished as soon as its
+        // metadata arrives. Selecting files then waits until those seeds are tried again, 60 seconds or more later.
+        close_redundant_connections: false,
+        // Interesting web seeds are counted in order, including connected ones, so redirected seeds can fill the slots. 0
+        // raises the limit from 3 to 100.
+        max_web_seed_connections: 0,
+        // A web seed picks its next pieces only when its queued requests run low, and by default it picks 16 MiB at a time,
+        // so a piece a reader waits for waits behind up to 16 MiB of others.
+        urlseed_max_request_bytes: 1048576,
+        // A piece a reader waits for goes only to a peer whose queued requests take under 2 s, and by default 3 s are kept
+        // queued with every peer.
+        request_queue_time: 1,
+        disk_io_write_mode: .OsCache, alert_queue_size: 10000,
+        // Status, errors, storage, the DHT and finished pieces.
+        alert_mask: 64 | 1 | 8 | 1024 | 4194304,
+        // Nothing is uploaded: peers stay choked, and what a choked peer asks for is refused.
+        choking_algorithm: .FixedSlots, unchoke_slots_limit: 0, allowed_fast_set_size: 0,
+        // A port that is taken is given up for one the system picks, not for the next one.
+        max_retry_port_bind: 0,
+        // A peer that never answers over uTP is called over TCP as well after this many milliseconds. libtorrent has no such
+        // setting and waits 3 s, which every download from peers behind such a router would.
+        utp_fallback_delay: 250,
+        // The library has these of its own. This way it does what libtorrent does.
+        tracker_race_delay: 0, follow_links: true,
+    }
+    match interface {
+        .Some(name) => {
+            s.listen_interfaces = "$name:$port"
+            s.outgoing_interfaces = name.clone()
+        },
+        .None => s.listen_interfaces = if public { "0.0.0.0:$port,[::]:$port" } else { "127.0.0.1:$port" },
+    }
+    s
+}
+
+/// The start of our peer IDs: `-TO0810-` for version 0.8.1.
+fn peer_id_prefix(code: str, version: str) -> str {
+    let out = "-$code"
+    let parts: Vec<str> = []
+    for a in core.text.split(version, ".") { for b in core.text.split(a, "-") { for c in core.text.split(b, "+") { parts.push(c.clone()) } } }
+    for i in 0..4u64 {
+        let n = if i < parts.len() { core.text.parse_u32(parts[i]) ?? 0 } else { 0 }
+        std.text.push_byte(mut out, (if n <= 9 { '0' + n.to_u8() } else { 'A' + (std.num.min<u32>(n, 35) - 10).to_u8() }) & 127)
+    }
+    "$out-"
+}
+
+/// The port the engine listens on: the one it had last time, or one the system picks and it then keeps.
+fn listen_port(path: str, ip: std.sys.IpAddr) -> u16 needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+    if daemon.files.text(path) is .Some(saved) && core.text.parse_u32(core.text.trim(saved)) is .Some(port) && port > 0 && port <= 65535 { return port.to_u16() }
+    let port = match (try free_port(ip)) { .Ok(port) => port, .Err(e) => fail core.Error.internal("cannot choose a listen port: ${daemon.files.why(e)}") }
+    if (try daemon.files.write_atomic(path, "$port\n")) is .Err(e) { fail core.Error.new(.StateCorrupt, "cannot write $path: ${daemon.files.why(e)}") }
+    port
+}
+
+fn free_port(ip: std.sys.IpAddr) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+/// How much of each file is verified, and 0 for one that is not wanted.
+fn verified(s: btorrent.TorrentStatus, files: Option<Vec<u32>>, wanted: Option<Vec<bool>>) -> Vec<u64> {
+    if !s.has_metadata { return [] }
+    let (numbers, chosen) = match (files, wanted) { (.Some(f), .Some(w)) => (f.clone(), w.clone()), _ => return [] }
+    let out: Vec<u64> = []
+    for n in 0..std.num.min<u64>(numbers.len(), chosen.len()) {
+        let at = numbers[n].to_u64()
+        out.push(if chosen[n] && at < s.files.len() { s.files[at].verified } else { 0 })
+    }
+    out
+}
+
+fn sample(s: btorrent.TorrentStatus, t: Torrent) -> daemon.Stats {
+    let sum: u64 = 0
+    for n in verified(s, t.files, t.wanted) { sum += n }
+    daemon.Stats { verified: sum, down_rate: s.payload_download_rate, up_rate: s.payload_upload_rate, peers: s.peers, seeds: s.seeds }
+}
+
+/// The address of a listen socket's name, without the port it was asked for.
+fn without_port(interface: str) -> str {
+    let read: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(interface)
+    match read { .Some(a) => a.ip().text(), .None => match core.text.rsplit_once(interface, ":") { .Some(p) => p.0, .None => interface.clone() } }
+}
+
+fn transport_name(t: btorrent.Transport) -> str {
+    match t {
+        .Tcp => "tcp",
+        .TcpSsl => "tcpssl",
+        .Utp => "utp",
+        .UtpSsl => "utpssl",
+        .Socks5 => "socks5",
+        .Socks5Ssl => "socks5ssl",
+        .Http => "http",
+        .HttpSsl => "httpssl",
+        .I2p => "i2p",
+        .Rtc => "rtc",
+    }
+}

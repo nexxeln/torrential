@@ -1,0 +1,18 @@
+namespace daemon.web
+
+fn refused(reference: str) -> core.Error needs { std.sys.Fs } { match (try target(reference)) { .Ok(_) => core.Error.internal("it was taken"), .Err(e) => e.clone() } }
+
+test "a page cannot name a file on this machine" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("named")?
+        defer dir.close()?
+        let path = "${dir.path()}/film.torrent"
+        std.sys.Fs.write(path, std.bytes.of_str("d4:infod4:name1:aee"))?
+        assert refused(path).code == core.ErrorCode.InvalidRef
+        assert target("9b5212")? == .Prefix("9b5212")
+        assert target("magnet:?xt=urn:btih:9b5212")? is .Magnet(_)
+        assert target("https://example.org/a.torrent")? is .TorrentUrl(_)
+        assert refused("film").code == core.ErrorCode.InvalidRef
+        assert refused("tt0063350") == core.Error.new(.InvalidRef, "tt0063350 is a film or a series, not a torrent").hinted("play a film or a series with POST /api/title/play")
+    }
+}

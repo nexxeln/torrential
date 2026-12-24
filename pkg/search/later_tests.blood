@@ -1,0 +1,336 @@
+/// The original tests of what is kept on disk and done behind a search, and of web seeds.
+namespace search
+
+const LIVE_SERVER: str = "/ubuntu/24.04/ubuntu-24.04.5-live-server-amd64.iso.torrent"
+const UBUNTU_PAGES: [(str, str); 6] = [
+    ("/ubuntu/26.10/", "ubuntu/26.10.html"), ("/ubuntu/26.04/", "ubuntu/26.04.html"), ("/ubuntu/25.10/", "ubuntu/25.10.html"),
+    ("/ubuntu/24.04/", "ubuntu/24.04.html"), ("/ubuntu/22.04/", "ubuntu/22.04.html"), ("/ubuntu/", "ubuntu/index.html"),
+]
+
+fn named_torrent(name: str) -> Vec<u8> {
+    std.bytes.of_str("d4:infod6:lengthi1048576e4:name${name.len()}:${name}12:piece lengthi262144e6:pieces80:${std.text.repeat("z", 80)}ee")
+}
+
+fn ubuntu_site() -> Site needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let routes: Vec<Route> = [at_path(LIVE_SERVER, file(IMAGE_FILE)?)]
+    for i in 0..5u64 {
+        for name in listing.hrefs(fixture_text(UBUNTU_PAGES[i].1)?) {
+            let path = "${UBUNTU_PAGES[i].0}$name"
+            if name.ends_with(".torrent") && !routes.any({ r => r.prefix == path }) { routes.push(at_path(path, ok(named_torrent(name)))) }
+        }
+    }
+    for i in 0..6u64 { routes.push(at_path(UBUNTU_PAGES[i].0, file(UBUNTU_PAGES[i].1)?)) }
+    Site.open(routes)?
+}
+
+fn page_hits(s: Site) -> Vec<u64> { [s.hits(UBUNTU_PAGES[i].0) for i in 0..6u64] }
+
+fn is_live_server(r: Result<core.SearchResult, core.Error>) -> bool {
+    match r {
+        .Ok(found) => found.releases.len() == 1 && found.releases[0].id.text() == IMAGE_HASH && found.releases[0].name == "ubuntu-24.04.5-live-server-amd64.iso" && found.releases[0].size == .Some(735_358_976),
+        .Err(_) => false,
+    }
+}
+
+fn live_server_query() -> core.SearchQuery { asking("ubuntu 24.04.5 live server", ["ubuntu"]) }
+
+test "a hashed torrent is not fetched again by a later process" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch("hashes")
+        defer remove_scratch(dir)
+        let site = ubuntu_site()?
+        defer site.close()
+        let config = kept_in(dir, site.config(["ubuntu"]))
+        let search = Search.new(config, ResultCache.new())?
+        let first = site.search(search, live_server_query())
+        shut(move search)
+        let later = Search.new(config, ResultCache.new())?
+        defer shut(move later)
+        assert is_live_server(first)
+        assert is_live_server(site.search(later, live_server_query()))
+        assert site.hits(LIVE_SERVER) == 1
+    }
+}
+
+test "a later process answers from the listing pages on disk unless fresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch("pages")
+        defer remove_scratch(dir)
+        let site = ubuntu_site()?
+        defer site.close()
+        let config = kept_in(dir, site.config(["ubuntu"]))
+        let search = Search.new(config, ResultCache.new())?
+        defer shut(move search)
+        let _ = site.search(search, live_server_query())?
+
+        let later = Search.new(config, ResultCache.new())?
+        defer shut(move later)
+        let from_disk = site.search(later, live_server_query())
+        let hits_from_disk = page_hits(site)
+        let anew = site.search(later, core.SearchQuery { fresh: true, ..live_server_query() })
+
+        assert is_live_server(from_disk)
+        assert outcomes(from_disk?) == [("ubuntu", .Ok { results: 1 })]
+        // Only the first process asked for the pages.
+        assert hits_from_disk == [1, 1, 1, 1, 1, 1]
+        assert is_live_server(anew)
+        assert page_hits(site) == [2, 2, 2, 2, 2, 2]
+    }
+}
+
+fn newer_than(path: str, ns: i64) -> bool needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    match stat { .Some(s) => s.modified.ns > ns, .None => false }
+}
+
+fn hashes_saved(dir: str) -> u64 needs { std.sys.Fs } {
+    let body = std.sys.Fs.read("$dir/$HASHES") ?? []
+    read_hashes(body).len()
+}
+
+test "a search hashes the other listed releases for the next one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Web.Live(tls.TrustStore.new(), fetch.Proxies.none()), Watch.Nobody } {
+        let dir = scratch("hash-later")
+        defer remove_scratch(dir)
+        let site = ubuntu_site()?
+        defer site.close()
+        let config = kept_in(dir, site.config(["ubuntu"]))
+        let search = Search.new(config, ResultCache.new())?
+        defer shut(move search)
+        let hashed_all = false
+        scope {
+            let serving = fork { site.serve() }
+            let working = fork { search.work() }
+            let first: Result<core.SearchResult, core.Error> = try { search.search(live_server_query())? }
+            let until = std.sys.Clock.now() + 5 * SECOND
+            while !hashed_all && std.sys.Clock.now() < until {
+                std.sys.Clock.sleep(std.time.millis(10))
+                hashed_all = hashes_saved(dir) >= 10
+            }
+            search.stop()
+            std.tasks.Task.join_ok(move working)
+            site.stop()
+            std.tasks.Task.join_ok(move serving)
+            assert is_live_server(first)
+        }
+        assert hashed_all
+
+        let later = Search.new(config, ResultCache.new())?
+        defer shut(move later)
+        let result = site.search(later, asking("ubuntu 22.04", ["ubuntu"]))?
+        let listed: Vec<str> = names(result)
+        listed.sort()
+        // Both are hashed, neither is a locator, and each was fetched once, behind the first search.
+        assert listed == ["ubuntu-22.04.5-desktop-amd64.iso", "ubuntu-22.04.5-live-server-amd64.iso"]
+        assert !result.releases.any({ r => r.id.text().starts_with("u") })
+        for name in listed { assert site.hits("/ubuntu/22.04/$name.torrent") == 1 }
+    }
+}
+
+test "a stale listing page answers at once and is fetched again behind the search" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Web.Live(tls.TrustStore.new(), fetch.Proxies.none()), Watch.Nobody } {
+        let dir = scratch("stale-pages")
+        defer remove_scratch(dir)
+        let site = ubuntu_site()?
+        defer site.close()
+        let config = kept_in(dir, site.config(["ubuntu"]))
+        let search = Search.new(config, ResultCache.new())?
+        defer shut(move search)
+        let _ = site.search(search, live_server_query())?
+        let pages: Vec<str> = ["$dir/pages/${e.name}" for e in std.sys.Fs.list("$dir/pages")?]
+        for page in pages { aged(page)? }
+        let day_ago = std.sys.Clock.wall().ns - DAY.to_i64()
+
+        let later = Search.new(config, ResultCache.new())?
+        defer shut(move later)
+        let got: Vec<Result<core.SearchResult, core.Error>> = []
+        let renewed = false
+        site.stopped.store(false, .SeqCst)
+        scope {
+            let serving = fork { site.serve() }
+            let working = fork { later.work() }
+            got.push(try { later.search(live_server_query())? })
+            let until = std.sys.Clock.now() + 5 * SECOND
+            while !renewed && std.sys.Clock.now() < until {
+                std.sys.Clock.sleep(std.time.millis(10))
+                renewed = true
+                for page in pages { if !newer_than(page, day_ago) { renewed = false } }
+            }
+            got.push(try { later.search(live_server_query())? })
+            got.push(try { later.search(live_server_query())? })
+            later.stop()
+            std.tasks.Task.join_ok(move working)
+            site.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+        assert renewed
+        assert pages.len() == 6
+        assert is_live_server(got[0])
+        // Each stale page was fetched once more.
+        assert page_hits(site) == [2, 2, 2, 2, 2, 2]
+        // The stale answer was not cached.
+        assert outcomes(got[1].clone()?) == [("ubuntu", .Ok { results: 1 })]
+        assert outcomes(got[2].clone()?) == [("ubuntu", .Cached { results: 1 })]
+    }
+}
+
+fn trimmed(store: Store) -> Vec<bool> needs { std.sys.Fs, std.sys.Clock } {
+    let all: Vec<str> = ["pictures/old", "pictures/used", "pictures/new", "titles/old"]
+    for name in all {
+        let _ = store.put(name, [0u8; 10])
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    store.touch("pictures/used")
+    store.trim("pictures", 10)
+    [store.get(name).is_some() for name in all]
+}
+
+test "trimming drops the least recently used until under budget" {
+    provide { std.sys.Host } {
+        let dir = scratch("store")
+        defer remove_scratch(dir)
+        let on_disk = Store.new(.Some(dir.clone()))
+        defer Store.close(move on_disk)
+        let in_memory = Store.new(.None)
+        defer Store.close(move in_memory)
+        assert trimmed(on_disk) == [false, true, false, true]
+        assert trimmed(in_memory) == [false, true, false, true]
+    }
+}
+
+// ---- web seeds ----
+
+/// The seeds `search` finds, while `site` serves and `search`'s worker works. None when there is nothing to ask.
+fn Site.seeds(s: Site, search: Search, name: str, path: Option<str>, web_seeds: Vec<str>) -> Option<Result<Vec<str>, core.Error>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let lookup: SeedLookup = search.seeds_for(name, path, web_seeds) ?? return .None
+    let out: Result<Vec<str>, core.Error> = .Ok([])
+    s.stopped.store(false, .SeqCst)
+    provide { Web.Live(tls.TrustStore.new(), fetch.Proxies.none()) } {
+        scope {
+            let serving = fork { s.serve() }
+            out = try { search.find_seeds(lookup)? }
+            s.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+    .Some(out)
+}
+
+/// Redirects what is under `download/` to `/0/items/`, redirects `/signed/` to one signed file, names the servers
+/// of an archive.org item, and answers every other path with one byte.
+fn seed_site() -> Site needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let item = ok(std.bytes.of_str("{\"d1\":\"ia1.example\",\"dir\":\"/3/items/sintel\"}"))
+    let byte = Canned { status: 206, body: std.bytes.of_str("x"), also: "Content-Range: bytes 0-0/9\r\n" }
+    Site.open([
+        at_path("/download/", moved("/0/items/*")), at_path("/archive/download/", moved("/0/items/*")), at_path("/archive/metadata/", item),
+        at_path("/signed/", moved("/blob/1f3a?signature=abc")), at_path("/", byte),
+    ])?
+}
+
+const DISC: str = "Big Set/disc 1.mkv"
+
+test "a web seed that redirects a file adds the folder it redirects to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = seed_site()?
+        defer site.close()
+        let search = Search.new(SearchConfig {}, ResultCache.new())?
+        defer shut(move search)
+        let found = (the(site.seeds(search, "Big Set", .Some(DISC), ["${site.base()}/download/", "/7/items/"]))?)?
+        assert found == ["${site.base()}/0/items/"]
+        let heads: Vec<str> = site.heard.with { mut heard => heard.clone() }
+        assert heads[0].starts_with("GET /download/Big%20Set/disc%201.mkv HTTP/1.1\r\nrange: bytes=0-0\r\naccept: */*\r\nuser-agent: torrential/0.9.0\r\naccept-encoding: gzip,br\r\n")
+    }
+}
+
+test "web seeds that serve the file or redirect to one file add none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = seed_site()?
+        defer site.close()
+        let search = Search.new(SearchConfig {}, ResultCache.new())?
+        defer shut(move search)
+        let found = (the(site.seeds(search, "Big Set", .Some(DISC), ["${site.base()}/direct/", "${site.base()}/signed/", "http://127.0.0.1:1/"]))?)?
+        assert found.is_empty()
+    }
+}
+
+test "a web seed cannot redirect the lookup to this machine or the home network" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let inside = Site.open([at_path("/", Canned { status: 206, body: std.bytes.of_str("x") })])?
+        defer inside.close()
+        let site = Site.open([at_path("/address", moved("${inside.base()}/set*")), at_path("/name", moved("http://localhost:${inside.port}/set*"))])?
+        defer site.close()
+        let search = Search.new(SearchConfig {}, ResultCache.new())?
+        defer shut(move search)
+        let found: Option<Result<Vec<str>, core.Error>> = .None
+        scope {
+            let serving = fork { inside.serve() }
+            found = site.seeds(search, "Big Set", .Some(DISC), ["${site.base()}/address/set/", "${site.base()}/name/set/"])
+            inside.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+        assert (the(found)?)? == []
+        assert site.asked().len() == 2
+        // Nothing reached the server inside.
+        assert inside.asked().is_empty()
+    }
+}
+
+test "a torrent with no web seed to ask has no lookup" {
+    provide { std.sys.Host } {
+        let search = Search.new(SearchConfig {}, ResultCache.new())?
+        defer shut(move search)
+        assert search.seeds_for("Big Set", .Some(DISC), []) is .None
+        assert search.seeds_for("Big Set", .Some(DISC), ["/7/items/"]) is .None
+        assert search.seeds_for("one.iso", .None, ["http://seed.example/"]) is .None
+    }
+}
+
+test "archive.org names the servers of its torrent unless its source is disabled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let site = seed_site()?
+        defer site.close()
+        let endpoints: Map<str, str> = Map.new()
+        let _ = endpoints.insert("archive.org", "${site.base()}/archive/")
+        let seeds: Vec<str> = ["${site.base()}/archive/download/"]
+        let enabled = Search.new(SearchConfig { endpoints: endpoints.clone() }, ResultCache.new())?
+        defer shut(move enabled)
+        let disabled = Search.new(SearchConfig { endpoints: endpoints.clone(), disabled: ["archive.org"] }, ResultCache.new())?
+        defer shut(move disabled)
+        assert (the(site.seeds(enabled, "sintel", .Some("sintel/Sintel.mkv"), seeds))?)? == ["http://ia1.example/3/items/"]
+        assert (the(site.seeds(disabled, "sintel", .Some("sintel/Sintel.mkv"), seeds))?)? == ["${site.base()}/0/items/"]
+    }
+}
+
+test "the servers asked for with a torrent serve its download, and are asked for once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Web.Live(tls.TrustStore.new(), fetch.Proxies.none()) } {
+        let item = after(200, ok(std.bytes.of_str("{\"d1\":\"ia1.example\",\"dir\":\"/3/items/sintel\"}")))
+        let site = Site.open([at_path("/archive/metadata/", item), at_path("/archive/download/", file(IMAGE_FILE)?)])?
+        defer site.close()
+        let endpoints: Map<str, str> = Map.new()
+        let _ = endpoints.insert("archive.org", "${site.base()}/archive/")
+        for works in [true, false] {
+            let search = Search.new(SearchConfig { endpoints: endpoints.clone() }, ResultCache.new())?
+            defer shut(move search)
+            let before = site.hits("/archive/metadata/")
+            let found: Vec<Result<Vec<str>, core.Error>> = []
+            site.stopped.store(false, .SeqCst)
+            scope {
+                let serving = fork { site.serve() }
+                let working = fork { if works { search.work() } }
+                let _: Option<Vec<u8>> = try search.fetch_torrent("${site.base()}/archive/download/sintel/sintel_archive.torrent")
+                for i in 0..2u64 {
+                    if search.seeds_for("sintel", .None, ["${site.base()}/archive/download/"]) is .Some(lookup) { found.push(try { search.find_seeds(lookup)? }) }
+                }
+                search.stop()
+                std.tasks.Task.join_ok(move working)
+                site.stop()
+                std.tasks.Task.join_ok(move serving)
+            }
+            assert found.len() == 2
+            for f in found { assert f == .Ok(["http://ia1.example/3/items/"]) }
+            // Once with the torrent, and once for the second download.
+            assert site.hits("/archive/metadata/") - before == 2
+        }
+    }
+}

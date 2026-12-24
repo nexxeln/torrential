@@ -1,0 +1,9 @@
+/// Paths joined as Rust joins them.
+namespace daemon.files
+
+test "a path Windows takes as it stands gets no / from the name joined to it" {
+    assert joined_on_windows("\\\\?\\C:\\Downloads", "Set/a.mkv") == "\\\\?\\C:\\Downloads\\Set\\a.mkv"
+    assert joined_on_windows("\\\\?\\C:\\Downloads", "Set/./x/../b.srt") == "\\\\?\\C:\\Downloads\\Set\\b.srt"
+    // Any other path keeps the name as the torrent has it.
+    assert joined_on_windows("C:\\Downloads", "Set/a.mkv") == "C:\\Downloads\\Set/a.mkv"
+}

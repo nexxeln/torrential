@@ -1,0 +1,340 @@
+/// Everything the terminal UI knows, and what it shows. `State.update` changes it, and `tui.view.render` draws it.
+///
+/// Times are nanoseconds on a clock that only goes forward, except `clock`, which is Unix time.
+namespace tui
+
+pub const MS: u64 = 1000000
+pub const SECOND: u64 = 1000000000
+
+/// Which screen shows: films and shows, or the downloads with their torrent search.
+@derive(Copy, Eq, Show)
+pub enum Page { Titles, Downloads }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Item { Download(core.TorrentId), Result(core.ReleaseId) }
+
+/// The reference the engine resolves to this item.
+pub fn Item.reference(i: Item) -> str { match i { .Download(id) => id.hex(), .Result(id) => id.text() } }
+
+@derive(Copy, Eq, Show)
+pub enum Focus { Query, List, Files }
+
+@derive(Eq, Show)
+pub enum Engine { Starting, Ready, Unreachable(core.Error) }
+
+@derive(Eq, Show)
+pub enum SearchPhase {
+    /// The sources that have not answered.
+    Running(Vec<str>),
+    Done,
+    Failed(core.Error),
+}
+
+@derive(Eq, Show)
+pub struct Search {
+    pub id: u64
+    pub text: str
+    pub releases: Vec<core.Release> = []
+    pub sources: Vec<core.SourceReport> = []
+    pub elapsed_ms: u32 = 0
+    pub phase: SearchPhase
+    pub ranked_for: Option<RankedFor> = .None
+}
+
+@derive(Eq, Show)
+pub struct RankedFor { pub profile: str, pub overrides: Option<str> }
+
+@derive(Copy, Eq, Show)
+pub enum Sort { BestMatch, Seeds, Size, Age }
+
+pub fn Sort.label(s: Sort) -> str { match s { .BestMatch => "best match", .Seeds => "seeds", .Size => "size", .Age => "age" } }
+
+pub fn Sort.next(s: Sort) -> Sort { match s { .BestMatch => .Seeds, .Seeds => .Size, .Size => .Age, .Age => .BestMatch } }
+
+/// A line of text being typed. The caret counts characters.
+@derive(Eq, Show)
+pub struct Input { pub text: str = "", pub caret: u64 = 0 }
+
+pub fn Input.of(text: str) -> Input { Input { text: text.clone(), caret: std.text.char_count(text) } }
+
+/// The files of a search result.
+@derive(Eq, Show)
+pub enum Files {
+    Loading { since: u64, then_download: bool },
+    Ready(Tree),
+    Failed(core.Error),
+}
+
+/// The files of a download, and where the cursor is in those being downloaded.
+@derive(Eq, Show)
+pub struct DownloadFiles {
+    pub files: Vec<core.TorrentFile> = []
+    pub asked: u64
+    pub cursor: u64 = 0
+    pub scroll: u64 = 0
+}
+
+/// The files being downloaded, by their place in `files`.
+pub fn DownloadFiles.picked(f: DownloadFiles) -> Vec<u64> { [i for i in 0..f.files.len() if f.files[i].selected] }
+
+pub fn DownloadFiles.move_by(mut f: DownloadFiles, delta: i64) { f.cursor = moved(f.cursor, delta) }
+
+/// Keeps the cursor on a file, and scrolls so that it and a row on each side are among the `rows` that show.
+pub fn DownloadFiles.settle(mut f: DownloadFiles, rows: u64) {
+    let count = f.picked().len()
+    f.cursor = std.num.min(f.cursor, count.saturating_sub(1))
+    let context: u64 = if rows > 2 { 1 } else { 0 }
+    if f.cursor < f.scroll + context {
+        f.scroll = f.cursor.saturating_sub(context)
+    } else if rows > 0 && f.cursor + context >= f.scroll + rows {
+        f.scroll = f.cursor + context + 1 - rows
+    }
+    f.scroll = std.num.min(f.scroll, count.saturating_sub(std.num.max(rows, 1)))
+}
+
+/// What a row says while `action` waits for the engine.
+pub fn progressive(action: core.JobAction) -> str {
+    match action { .Pause => "pausing", .Resume => "resuming", .Verify => "verifying", .Remove => "removing" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Info, Success, Warning, Error }
+
+@derive(Eq, Show)
+pub struct Toast { pub text: str, pub tone: Tone, pub until: u64 }
+
+/// A newer torrential, by its version.
+@derive(Eq, Show)
+pub enum Upgrade { Available(str), Installing(str), Installed }
+
+/// Where a download sorts: running, failed, paused, done.
+pub fn group(status: core.JobStatus) -> u8 {
+    match status {
+        .Downloading | .Checking | .Metadata | .Queued => 0,
+        .Error { .. } => 1,
+        .Paused => 2,
+        .Done { .. } => 3,
+    }
+}
+
+pub fn label(status: core.JobStatus) -> str {
+    match status {
+        .Downloading | .Metadata => "downloading",
+        .Checking => "checking",
+        .Queued => "waiting",
+        .Error { .. } => "error",
+        .Paused => "paused",
+        .Done { .. } => "done",
+    }
+}
+
+/// Whether a download hides behind a count until the cursor is among the downloads.
+pub fn folds(status: core.JobStatus) -> bool { status is .Paused | .Done { .. } }
+
+pub struct State {
+    pub now: u64
+    pub clock: i64
+    pub started: u64
+    /// The terminal's columns and rows.
+    pub size: (u16, u16)
+    pub home: Option<str>
+    pub engine: Engine = .Starting
+    pub page: Page = .Titles
+    pub titles: tui.titles.Titles = tui.titles.Titles {}
+    pub downloads: Vec<core.Job> = []
+    pub download_files: Map<core.TorrentId, DownloadFiles>
+    /// What was asked of a download and not answered.
+    pub pending: Map<core.TorrentId, core.JobAction>
+    /// When data last came in for a download.
+    pub arrived: Map<core.TorrentId, u64>
+    pub free_space: Option<u64> = .None
+    pub free_space_at: Option<u64> = .None
+    pub query: Input = Input {}
+    pub search: Option<Search> = .None
+    pub sort: Sort = .BestMatch
+    pub files: Map<core.ReleaseId, Files>
+    pub focus: Focus = .Query
+    pub cursor: Option<Item> = .None
+    pub collapsed: bool = false
+    /// The cursor stays on the best result while more come in.
+    pub follow_top: bool = false
+    /// A key was pressed.
+    pub touched: bool = false
+    /// The result whose files are fetched when the cursor stays on it, and when.
+    pub prefetch: Option<(core.ReleaseId, u64)> = .None
+    pub scroll: u16 = 0
+    pub help: bool = false
+    pub confirm: Option<core.TorrentId> = .None
+    pub ranking: Option<Ranking> = .None
+    pub preferences: Option<core.Preferences> = .None
+    pub machine: Option<core.Machine> = .None
+    pub toast: Option<Toast> = .None
+    pub upgrade: Option<Upgrade> = .None
+    pub quit: bool = false
+    pub next_search: u64 = 1
+}
+
+const SPINNER: [str; 4] = ["   ", ".  ", ".. ", "..."]
+const SPIN_EVERY: u64 = 250 * MS
+pub const STALL_AFTER: u64 = 30 * SECOND
+pub const PREFETCH_AFTER: u64 = 300 * MS
+
+pub fn State.new(now: u64, clock: i64, size: (u16, u16), home: Option<str>) -> State {
+    State {
+        now, clock, started: now, size, home: home.clone(), download_files: Map.new(), pending: Map.new(), arrived: Map.new(), files: Map.new(),
+    }
+}
+
+fn State.frames(s: State) -> u64 { s.now.saturating_sub(s.started) / SPIN_EVERY }
+
+pub fn State.spinner(s: State) -> str { SPINNER[s.frames() % 4].clone() }
+
+pub fn State.next_frame(s: State) -> u64 { s.started + SPIN_EVERY * (s.frames() + 1) }
+
+/// Where a download is in `downloads`.
+pub fn State.job(s: State, id: core.TorrentId) -> Option<u64> {
+    for i in 0..s.downloads.len() { if s.downloads[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn State.stalled(s: State, job: core.Job) -> bool { match s.quiet(job) { .Some(at) => at + STALL_AFTER <= s.now, .None => false } }
+
+pub fn State.getting(s: State, job: core.Job) -> bool { job.status is .Downloading && !s.stalled(job) }
+
+/// When the next download counts as stalled.
+pub fn State.next_stall(s: State) -> Option<u64> {
+    let next: Option<u64> = .None
+    for job in s.downloads {
+        if s.quiet(job) is .Some(at) {
+            let stalls = at + STALL_AFTER
+            if stalls > s.now && (next ?? std.u64.MAX) > stalls { next = .Some(stalls) }
+        }
+    }
+    next
+}
+
+/// Since when a download has received nothing, if it waits for data.
+fn State.quiet(s: State, job: core.Job) -> Option<u64> {
+    if job.status is .Downloading && job.progress.down_rate == 0 { s.arrived.lookup(job.id) } else { .None }
+}
+
+pub fn State.note_arrival(mut s: State, job: core.Job) {
+    let was_downloading = match s.job(job.id) { .Some(i) => s.downloads[i].status is .Downloading, .None => false }
+    if job.progress.down_rate > 0 || !was_downloading { s.arrived.insert(job.id, s.now) }
+}
+
+/// The same for all the downloads at once.
+pub fn State.note_arrivals(mut s: State, jobs: Vec<core.Job>) {
+    let were: Set<core.TorrentId> = Set.new()
+    for j in s.downloads { if j.status is .Downloading { were.insert(j.id) } }
+    for j in jobs { if j.progress.down_rate > 0 || !were.contains(j.id) { s.arrived.insert(j.id, s.now) } }
+}
+
+/// Where a search result is in the search's `releases`.
+pub fn Search.release(s: Search, id: core.ReleaseId) -> Option<u64> { s.releases.find_index({ r => r.id == id }) }
+
+pub fn State.release(s: State, id: core.ReleaseId) -> Option<core.Release> {
+    if s.search is .Some(search) { if search.release(id) is .Some(i) { return .Some(search.releases[i].clone()) } }
+    .None
+}
+
+/// Whether the words typed since the last search filter its results.
+pub fn State.filtering(s: State) -> bool {
+    let typed = core.text.trim(s.query.text)
+    if typed.is_empty() { return false }
+    match s.search { .Some(search) => search.text != typed, .None => false }
+}
+
+/// The results that show, in order, by their place in the search's `releases`.
+pub fn State.results(s: State) -> Vec<u64> {
+    let .Some(search) = s.search else { return [] }
+    let words: Vec<str> = if s.filtering() { [core.text.lower(w) for w in core.text.split_space(s.query.text)] } else { [] }
+    let shown: Vec<u64> = []
+    for i in 0..search.releases.len() {
+        let name = if words.is_empty() { "" } else { core.text.lower(search.releases[i].name) }
+        let all = true
+        for w in words {
+            if !name.contains(w) {
+                all = false
+                break
+            }
+        }
+        if all { shown.push(i) }
+    }
+    match s.sort {
+        .BestMatch => {}
+        .Seeds => core.sort_by(mut shown, { a, b => most(search.releases[a].seeders, search.releases[b].seeders) }),
+        .Size => core.sort_by(mut shown, { a, b => most(search.releases[a].size, search.releases[b].size) }),
+        .Age => core.sort_by(mut shown, { a, b => most(search.releases[a].published, search.releases[b].published) }),
+    }
+    shown
+}
+
+/// The largest first, and what is not known last.
+fn most<T: std.Ord>(a: Option<T>, b: Option<T>) -> Ordering {
+    match a {
+        .Some(x) => match b { .Some(y) => y.cmp(x), .None => .Less },
+        .None => match b { .Some(_) => .Greater, .None => .Equal },
+    }
+}
+
+/// The IDs of the results that show, in order.
+pub fn State.result_ids(s: State) -> Vec<core.ReleaseId> {
+    let .Some(search) = s.search else { return [] }
+    [search.releases[i].id for i in s.results()]
+}
+
+pub fn State.in_downloads(s: State) -> bool { s.cursor is .Some(.Download(_)) && s.focus != .Query }
+
+/// The downloads that have a row of their own, by their place in `downloads`.
+pub fn State.download_rows(s: State) -> Vec<u64> {
+    let unfold = s.in_downloads()
+    [i for i in 0..s.downloads.len() if unfold || !folds(s.downloads[i].status)]
+}
+
+pub fn State.items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = [.Download(j.id) for j in s.downloads]
+    for id in s.result_ids() { out.push(.Result(id)) }
+    out
+}
+
+/// How many downloads go on once the UI is gone.
+pub fn State.active(s: State) -> u64 {
+    let n: u64 = 0
+    for j in s.downloads { if j.status is .Downloading | .Metadata | .Checking { n += 1 } }
+    n
+}
+
+pub fn State.rate(s: State) -> u64 {
+    let sum: u64 = 0
+    for j in s.downloads { sum = sum.wrapping_add(j.progress.down_rate) }
+    sum
+}
+
+/// Puts the downloads in order: by group, and in each group the newest first.
+pub fn State.resort(mut s: State) {
+    for i in 1..s.downloads.len() {
+        if ordered(s.downloads[i - 1], s.downloads[i]) == .Greater {
+            core.sort_by(mut s.downloads, { a, b => ordered(a, b) })
+            return
+        }
+    }
+}
+
+fn ordered(a: core.Job, b: core.Job) -> Ordering {
+    let groups = group(a.status).cmp(group(b.status))
+    if groups == .Equal { b.added_at.cmp(a.added_at) } else { groups }
+}
+
+pub fn State.spinning(s: State) -> bool {
+    if s.engine is .Starting || s.titles.spinning() || !s.pending.is_empty() || s.upgrade is .Some(.Installing(_)) { return true }
+    if s.search is .Some(search) { if search.phase is .Running(_) { return true } }
+    for f in s.files.values_view() { if f is .Loading { .. } { return true } }
+    for j in s.downloads { if j.status is .Metadata | .Checking { return true } }
+    false
+}
+
+pub fn State.say(mut s: State, tone: Tone, text: str) {
+    let lasts = if tone == .Error { 8 * SECOND } else { 5 * SECOND }
+    s.toast = .Some(Toast { text: text.clone(), tone, until: s.now + lasts })
+}

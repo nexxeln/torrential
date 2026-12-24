@@ -1,0 +1,203 @@
+/// What torrential knows about its own releases: their versions, when it last looked for one, and which one an
+/// update installed.
+namespace daemon.update
+
+pub const DAY: i64 = 86400
+pub const HOUR: i64 = 3600
+pub const CHECKED: str = "update.json"
+pub const UPDATED: str = "updated.json"
+
+@derive(Copy, Eq, Show)
+pub struct Version { priv major: u64, priv minor: u64, priv patch: u64, priv release: bool }
+
+pub fn Version.parse(text: str) -> Option<Version> {
+    let text = core.text.trim(text)
+    if text.starts_with("v") { text = text[1..text.len()].clone() }
+    let (numbers, release) = match core.text.split_once(text, "-") { .Some(p) => (p.0, false), .None => (text, true) }
+    let n: Vec<u64> = []
+    for part in core.text.split(numbers, ".") { n.push(core.text.parse_u64(part)?) }
+    if n.len() == 3 { .Some(Version { major: n[0], minor: n[1], patch: n[2], release }) } else { .None }
+}
+
+pub fn Version.text(v: Version) -> str { "${v.major}.${v.minor}.${v.patch}" }
+
+/// Whether `v` comes after `than`. A release comes after what was tried before it, as `0.2.0` after `0.2.0-rc1`.
+pub fn Version.after(v: Version, than: Version) -> bool {
+    if v.major != than.major { return v.major > than.major }
+    if v.minor != than.minor { return v.minor > than.minor }
+    if v.patch != than.patch { return v.patch > than.patch }
+    v.release && !than.release
+}
+
+pub fn Version.newer_than(v: Version, current: str) -> bool { match Version.parse(current) { .Some(current) => v.after(current), .None => false } }
+
+/// Whether `version` names a release newer than `than`. An engine never stops for a client older than itself, and a
+/// client never uses or stops an engine newer than itself.
+pub fn newer(version: str, than: str) -> bool { match Version.parse(version) { .Some(version) => version.newer_than(than), .None => false } }
+
+/// Whether `version` is newer than `than` in its major or minor number, not only its patch.
+pub fn newer_minor(version: str, than: str) -> bool {
+    match (Version.parse(version), Version.parse(than)) {
+        (.Some(a), .Some(b)) => a.major > b.major || a.major == b.major && a.minor > b.minor,
+        _ => false,
+    }
+}
+
+/// GitHub answers `/releases/latest` with a redirect to `/releases/tag/<tag>`. Reading the redirect avoids the REST
+/// API, which allows 60 requests an hour.
+pub fn tag_version(location: str) -> Option<Version> {
+    let end = location.len()
+    while end > 0 && std.text.byte(location, end - 1) == '/' { end -= 1 }
+    Version.parse(core.text.rsplit_once(location[0..end], "/tag/")?.1)
+}
+
+/// The release target for the system `os` on the processor `arch`, as Rust names them.
+pub fn target(os: str, arch: str) -> Option<str> {
+    match "$os $arch" {
+        "macos aarch64" => .Some("aarch64-apple-darwin"),
+        "linux x86_64" => .Some("x86_64-unknown-linux-musl"),
+        "linux aarch64" => .Some("aarch64-unknown-linux-musl"),
+        "windows x86_64" => .Some("x86_64-pc-windows-msvc"),
+        _ => .None,
+    }
+}
+
+/// This system and processor, as Rust names them.
+pub fn host_names() -> (str, str) {
+    let os = match std.os.target() { .MacOs => "macos", .Linux => "linux", .Windows => "windows", _ => "unknown" }
+    (os, match std.os.host_cpu() { .Aarch64 => "aarch64", .X86_64 => "x86_64" })
+}
+
+/// How a release packs its binary for one target.
+@derive(Copy, Eq, Show)
+pub enum Archive {
+    /// `torrential` in a gzipped tarball.
+    TarGz,
+    /// `torrential.exe` in a zip, as Windows opens.
+    Zip,
+}
+
+pub fn Archive.of(target: str) -> Archive { if target.ends_with("-windows-msvc") { .Zip } else { .TarGz } }
+
+/// The release asset that holds the binary for `target`.
+pub fn Archive.asset(a: Archive, target: str) -> str { match a { .TarGz => "torrential-$target.tar.gz", .Zip => "torrential-$target.zip" } }
+
+/// The binary's name in the archive.
+pub fn Archive.binary(a: Archive) -> str { match a { .TarGz => "torrential", .Zip => "torrential.exe" } }
+
+@derive(Eq, Show, core.Wire)
+pub struct Checked {
+    pub latest: Option<str> = .None
+    pub checked_at: Option<i64> = .None
+    pub failed_at: Option<i64> = .None
+    pub install_failed_at: Option<i64> = .None
+    /// A release whose binary failed its checks here, which the engine never fetches again.
+    pub refused: Option<str> = .None
+}
+
+const CHECKED_FIELDS: [str; 5] = ["latest=", "checked_at=", "failed_at=", "install_failed_at=", "refused="]
+
+impl daemon.record.Record for Checked {
+    fn read(mut r: search.json.Reader) -> Checked fails { search.Unread } {
+        let c = Checked {}
+        r.object("Checked")?
+        loop {
+            match r.field("Checked", CHECKED_FIELDS)? {
+                .Some(0) => c.latest = r.maybe_text()?,
+                .Some(1) => c.checked_at = r.maybe_i64()?,
+                .Some(2) => c.failed_at = r.maybe_i64()?,
+                .Some(3) => c.install_failed_at = r.maybe_i64()?,
+                .Some(_) => c.refused = r.maybe_text()?,
+                .None => return c,
+            }
+        }
+    }
+}
+
+pub fn Checked.read(paths: daemon.Paths) -> Checked needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    read_json<Checked>(daemon.files.join(paths.state, CHECKED)) ?? Checked {}
+}
+
+pub fn Checked.write(c: Checked, paths: daemon.Paths) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    write_json(daemon.files.join(paths.state, CHECKED), c)
+}
+
+pub fn Checked.next_check(c: Checked) -> i64 {
+    let answered = match c.checked_at { .Some(at) => at.wrapping_add(DAY), .None => std.i64.MIN }
+    let failed = match c.failed_at { .Some(at) => at.wrapping_add(HOUR), .None => std.i64.MIN }
+    if answered > failed { answered } else { failed }
+}
+
+/// The latest release, when it is newer than `current` and has not been refused here.
+pub fn Checked.newer(c: Checked, current: str) -> Option<Version> {
+    let latest = Version.parse(c.latest?)?
+    let refused = match c.refused { .Some(text) => Version.parse(text) == Option.Some(latest), .None => false }
+    if latest.newer_than(current) && !refused { .Some(latest) } else { .None }
+}
+
+pub fn Checked.install_due(c: Checked, current: str, now: i64) -> bool { c.newer(current).is_some() && due(c.install_failed_at, now) }
+
+pub fn due(last: Option<i64>, now: i64) -> bool { match last { .Some(at) => now < at || now >= at.wrapping_add(DAY), .None => true } }
+
+/// What an update installed, for the next command to say.
+@derive(Eq, Show, core.Wire)
+pub struct Updated { pub from: str, pub to: str }
+
+const UPDATED_FIELDS: [str; 2] = ["from", "to"]
+
+impl daemon.record.Record for Updated {
+    fn read(mut r: search.json.Reader) -> Updated fails { search.Unread } {
+        let u = Updated { from: "", to: "" }
+        r.object("Updated")?
+        loop {
+            match r.field("Updated", UPDATED_FIELDS)? {
+                .Some(0) => u.from = r.text()?,
+                .Some(_) => u.to = r.text()?,
+                .None => return u,
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Audience { Person, Agent }
+
+pub fn Audience.out(a: Audience, current: str, latest: Version) -> str {
+    let news = "torrential ${latest.text()} is available (you have $current). Run torrential update to install it."
+    match a { .Person => news, .Agent => "# update: $news" }
+}
+
+pub fn Audience.updated(a: Audience, from: str, to: str) -> str {
+    match a { .Person => "Updated torrential to $to.", .Agent => "# updated torrential from $from to $to" }
+}
+
+pub fn Audience.notice_file(a: Audience, paths: daemon.Paths) -> str {
+    daemon.files.join(paths.state, match a { .Person => "update-notice-person", .Agent => "update-notice-agent" })
+}
+
+/// The record at `path`, or None when there is none. One that cannot be read is logged and read as none, so the next
+/// write replaces it.
+pub fn read_json<T: daemon.record.Record>(path: str) -> Option<T> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let bytes = match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => bytes,
+        .Err(e) => {
+            if !(e.kind is .NotFound) { daemon.log.say("cannot read $path: ${daemon.files.why(e)}") }
+            return .None
+        }
+    }
+    match (try daemon.record.of<T>(bytes)) {
+        .Ok(value) => .Some(value),
+        .Err(e) => {
+            daemon.log.say("cannot read $path: ${e.why}")
+            .None
+        }
+    }
+}
+
+pub fn write_json<T: core.Wire>(path: str, value: T) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let text: [u8] = core.json.encode(value)
+    try {
+        if daemon.files.parent(path) is .Some(dir) { if dir != "" { daemon.files.make_folders(dir, 0o777)? } }
+        daemon.files.write_atomic(path, text)?
+    } catch { std.sys.IoError { kind, path: at } => daemon.log.lost("write $path", daemon.files.why(std.sys.IoError { kind, path: at })) }
+}

@@ -1,0 +1,24 @@
+/// What commands print: for a person, for a program that reads lines, and as JSON.
+namespace cli.output
+
+/// What a piece of text is, which gives it its colour in a terminal.
+@derive(Copy, Eq, Show)
+pub enum Token { Text, Muted, Accent, Mint, Error, Heading }
+
+fn Token.rgb(t: Token) -> Option<(u8, u8, u8)> {
+    match t {
+        .Text => .None,
+        .Muted | .Heading => .Some((0xA0, 0xA0, 0xA0)),
+        .Accent => .Some((0xFF, 0xC7, 0x99)),
+        .Mint => .Some((0x99, 0xFF, 0xE4)),
+        .Error => .Some((0xFF, 0x80, 0x80)),
+    }
+}
+
+/// `text` in the colour of `token`.
+pub fn paint(token: Token, text: str) -> str {
+    match token.rgb() {
+        .Some(c) => "${if token is .Heading { "\u{1b}[1m" } else { "" }}\u{1b}[38;2;${c.0};${c.1};${c.2}m$text\u{1b}[0m",
+        .None => text.clone(),
+    }
+}

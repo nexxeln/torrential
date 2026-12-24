@@ -1,0 +1,360 @@
+/// What `torrential play` prints: the files it plays, and why playback waits.
+namespace cli.client
+
+@derive(Eq, Show, core.Wire)
+pub struct Playing {
+    pub name: str
+    @core.Wire(flatten: true) pub reply: core.PlayReply
+    /// For a film or an episode, the source that plays and those that did not.
+    @core.Wire(omit_empty: true) pub title: Option<core.TitlePlayed> = .None
+}
+
+/// Why the player has not started yet. Waits are in nanoseconds.
+@derive(Copy, Eq, Show)
+pub enum Hold {
+    /// The first bytes of the video are on their way.
+    Reading,
+    /// The download outruns playback, and the first seconds of video are on their way.
+    Buffering(u64),
+    /// Playback would catch up with the download if it started before this.
+    Countdown(u64),
+    Stalled,
+}
+
+pub fn hold_line(h: Hold) -> str {
+    match h {
+        .Reading => "Buffering…",
+        .Buffering(ns) => "Buffering… ready in ${core.units.clock(ns / 1_000_000_000)}",
+        .Countdown(ns) => "Starts in ${core.units.clock(ns / 1_000_000_000)} so playback does not pause. Press Enter to start now",
+        .Stalled => "Waiting for peers",
+    }
+}
+
+pub fn playing_line(player: str, job: core.Job) -> str {
+    "${cli.output.paint(.Mint, "▶")} Playing in ${core.text.sanitize(player)}. The download continues: torrential status ${short_ids([job.id])[0]}\n"
+}
+
+/// The line before a player starts partway into a video.
+pub fn resuming(seconds: f64) -> str { "Resuming at ${clock(seconds)}" }
+
+/// The release, the files it plays, and how long the video runs once that is known, in nanoseconds. A title play also
+/// names the source it chose.
+pub fn play_doc(p: Playing, runtime: Option<u64>) -> cli.output.Doc {
+    let id = short_ids([p.reply.job.id])[0].clone()
+    let fields: Vec<(str, cli.output.Cell)> = []
+    if p.title is .Some(title) { fields.push(("source", cli.output.cell(title.release.name))) }
+    let streams = p.reply.streams.clone()
+    if !streams.is_empty() { fields.push(("video", cli.output.cell("${streams[0].path} (${core.units.size(streams[0].size)})"))) }
+    if streams.len() > 1 { fields.push(("subtitles", cli.output.cell(core.text.join([streams[i].path.clone() for i in 1..streams.len()], ", ")))) }
+    if runtime is .Some(ns) { fields.push(("runtime", cli.output.cell(core.units.clock(ns / 1_000_000_000)))) }
+    cli.output.Doc { body: .Fields { title: [cli.output.styled(id, .Accent), cli.output.cell(p.name)], fields }, summary: [], next: .Some("torrential status $id") }
+}
+
+pub const UNKNOWN_RUNTIME: str = "could not read the video's runtime, so playback may pause while it downloads"
+
+/// The countdown plans with the mean rate over this long, in nanoseconds, since the rate a moment reports swings as pieces
+/// and peers come and go.
+const RATE_WINDOW: u64 = 20 * SECOND
+
+const LOOK_AGAIN: u64 = 500 * MS
+
+/// What the countdown knows about how long the video runs, in nanoseconds.
+@derive(Copy, Eq, Show)
+pub enum Runtime { Reading, Known(u64), Unknown }
+
+fn Runtime.known(r: Runtime) -> Option<u64> { match r { .Known(ns) => .Some(ns), .Reading | .Unknown => .None } }
+
+/// The download rates seen over the last `RATE_WINDOW`, each with when it was.
+struct Rates { seen: Vec<(u64, u64)> = [] }
+
+/// Adds the rate seen at `at` and returns the mean over the window that ends there.
+fn Rates.mean(mut r: Rates, at: u64, rate: u64) -> u64 {
+    r.seen.push((at, rate))
+    r.seen = [s for s in r.seen if at - s.0 <= RATE_WINDOW]
+    let sum: u64 = 0
+    for i in 0..r.seen.len() { sum += r.seen[i].1 }
+    sum / r.seen.len()
+}
+
+/// Why the player should wait, or None once it can start and never catch up with the download.
+pub fn hold(runtime: Runtime, size: u64, have: u64, rate: u64) -> Option<Hold> {
+    if have >= size { return .None }
+    let ns = match runtime {
+        .Unknown => return .None,
+        .Reading => return .Some(if rate == 0 { .Stalled } else { .Reading }),
+        .Known(ns) => ns,
+    }
+    match daemon.playback.start(size, std.time.Duration { ns: ns.to_i64() }, have, rate) {
+        .Now => .None,
+        .Stalled => .Some(.Stalled),
+        .Wait(secs) => {
+            let seconds = (ns / SECOND).to_f64() + (ns % SECOND).to_f64() / 1e9
+            .Some(if rate.to_f64() * seconds >= (size - have).to_f64() { .Buffering(secs * SECOND) } else { .Countdown(secs * SECOND) })
+        }
+    }
+}
+
+pub fn play_run(m: cli.args.Matches, mut s: Session, interrupts: Interrupts) -> u8
+    needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
+    let words = m.texts("words")
+    let video = named_video(words)?
+    match video {
+        .Some(video) => if m.has("dir") { fail core.not_a_torrent(video, "--dir") },
+        .None => if m.has("source") { fail for_a_title("--source") },
+    }
+    let paths = daemon.Paths.from_process(s.env)?
+    let config = daemon.config.Config.load(paths, s.env)?
+    let conn = s.engine()?
+    let playing = match video {
+        .Some(video) => title_play(conn, core.TitleRequest { video: video.clone(), source: m.text("source") }, s.mode)?,
+        .None => {
+            let dir: Option<str> = match m.text("dir") { .Some(d) => .Some(absolute(d, s.cwd, s.env)), .None => .None }
+            torrent_play(conn, words, dir, s.mode, s.cwd)?
+        }
+    }
+    present(conn, playing, s, paths, config, interrupts)?
+}
+
+/// What the words name: the torrent, the name a search gave it, and its files.
+struct Found { target: core.Target, name: Option<str>, files: core.FilesReply }
+
+/// Starts the video of the torrent the words name, or of the top search result for them.
+fn torrent_play(conn: Conn, words: Vec<str>, dir: Option<str>, mode: cli.output.Mode, cwd: str) -> Playing
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { core.Error } {
+    let found: Result<Found, core.Error> = cli.output.spinning(mode == .Human, "Finding the video and its file list", { _ => try named_torrent(conn, words, cwd) })
+    let found = found?
+    let reply = start_torrent(conn, found.target, found.files, dir)?
+    Playing { name: found.name ?? found.files.name ?? short_ref(found.files.id), reply }
+}
+
+/// The torrent the words name, with its files and, when a search found it, the result's name. A single word that names a
+/// download, a search result, or anything else `get` takes wins over a search for the words, which takes the top video
+/// result.
+fn named_torrent(conn: Conn, words: Vec<str>, cwd: str) -> Found
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } fails { core.Error } {
+    if words.len() == 1 {
+        let target: Option<core.Target> = try read_target(words[0], cwd)
+        if target is .Some(target) {
+            match (try file_list(conn, target)) {
+                .Ok(files) => return Found { target: target.clone(), name: .None, files },
+                .Err(e) => if e.code != .NotFound || !(target is .Prefix(_)) { fail e },
+            }
+        }
+    }
+    let text = core.text.join(words, " ")
+    let result = match conn.ask(.Search { query: core.SearchQuery { category: .Some(.Video), ..core.SearchQuery.new(text) }, stream: false })? {
+        .Search { result } => result,
+        other => fail unexpected(other),
+    }
+    if result.releases.is_empty() {
+        let search = "torrential search ${shell_words(words)}"
+        fail core.Error.new(.NotFound, "no video result matches ${core.text.quoted(text)}").hinted("run $search to see all results").then(search)
+    }
+    let first = result.releases[0].clone()
+    let target = core.Target.Prefix(first.id.text())
+    let files = file_list(conn, target)?
+    Found { target, name: .Some(first.name.clone()), files }
+}
+
+/// Picks the video and its subtitles from `files` and asks the engine to stream them.
+pub fn start_torrent(conn: Conn, target: core.Target, files: core.FilesReply, dir: Option<str>) -> core.PlayReply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+    let playable = match daemon.playback.pick(files.files, core.Plays.any()) {
+        .Some(p) => p,
+        .None => {
+            let id = short_ref(files.id)
+            fail core.Error.new(.NoSelection, "${files.name ?? id} has no video file").hinted("run torrential files $id to list its files").then("torrential files $id")
+        }
+    }
+    let picked: Vec<u32> = [playable.video]
+    for i in playable.subtitles { picked.push(i) }
+    match conn.ask(.Play { play: core.PlayRequest { target: target.clone(), dir: dir.clone(), files: picked } })? {
+        .Play { reply } => reply,
+        other => fail unexpected(other),
+    }
+}
+
+/// Hands the video to the person's player, or with `--json` prints where it is served.
+fn present(conn: Conn, move playing: Playing, s: Session, paths: daemon.Paths, config: daemon.config.Config, interrupts: Interrupts) -> u8
+    needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { core.Error } {
+    let doc = play_doc(playing, .None)
+    if s.mode == .Json { return cli.output.emit(s.mode, doc, cli.output.typed("play", playing)) }
+    let player = player_for(config, paths, s.env, playing.reply.streams[0].url)?
+    if s.mode == .Plain {
+        say_resuming(playing)
+        open_player(conn, player, playing, s.env, paths, 0)?
+        doc.summary = ["playing in ${player.name()} · the download continues"]
+        return cli.output.emit(s.mode, doc, cli.output.typed("play", playing))
+    }
+    interrupts.say("The download continues in the background: torrential status ${short_ids([playing.reply.job.id])[0]}")
+    let runtime = countdown(conn, playing)?
+    // While the countdown ran, a TV or a browser that plays the same video kept saving its place.
+    if playing.title is .Some(title) {
+        let at: Result<Option<f64>, core.Error> = try start_at(conn, title.video)
+        if at is .Ok(at) { playing.title = .Some(core.TitlePlayed { resume_at: at, ..title.clone() }) }
+    }
+    say_resuming(playing)
+    open_player(conn, player, playing, s.env, paths, 0)?
+    let out = cli.output.Doc { next: .None, ..play_doc(playing, runtime.known()) }.human()
+    if runtime == .Unknown { out.push("${cli.output.paint(.Muted, UNKNOWN_RUNTIME)}\n") }
+    out.push(playing_line(player.name(), playing.reply.job))
+    cli.output.print(out)
+    0
+}
+
+/// The player config.yaml names, or the first one installed. Without one, the error names `url` for any other player.
+pub fn player_for(config: daemon.config.Config, paths: daemon.Paths, env: daemon.Env, url: str) -> daemon.player.Player needs { std.sys.Fs } fails { core.Error } {
+    match daemon.player.find(config.player, env) { .Some(player) => player, .None => fail daemon.player.missing(config.player, url, daemon.config.file(paths)?) }
+}
+
+/// Where a title play resumes the video, unless it starts from the beginning.
+fn Playing.resumes_at(p: Playing) -> Option<f64> {
+    let at = match p.title { .Some(title) => title.resume_at?, .None => return .None }
+    if at >= 0.0 && at < 18446744073709551616.0 { .Some(at) } else { .None }
+}
+
+fn say_resuming(p: Playing) needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } { if p.resumes_at() is .Some(at) { cli.output.print_err("${resuming(at)}\n") } }
+
+/// Where the person stopped `video` now, unless they finished it.
+pub fn start_at(conn: Conn, video: core.VideoRef) -> Option<f64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+    match conn.ask(.Title { id: video.title.clone() })? { .Title { title } => core.resume_at(title.watched, video), other => fail unexpected(other) }
+}
+
+/// Opens the video and its subtitles in `player`, titled with the release name, showing subtitles in the system language
+/// first, and starting where a title play resumes. The engine follows a film or an episode in a player that says where it
+/// is, and keeps its place as it keeps a browser's. `opened` counts the players this process opened before.
+pub fn open_player(conn: Conn, player: daemon.player.Player, playing: Playing, env: daemon.Env, paths: daemon.Paths, opened: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process } fails { core.Error } {
+    let streams = playing.reply.streams.clone()
+    if streams.is_empty() { fail core.Error.internal("the engine streams no file to play") }
+    let language = daemon.machine.system_language(env)
+    let audio: Vec<str> = []
+    let socket: Option<str> = .None
+    if playing.title is .Some(title) {
+        for l in title.hears { for code in l.track_codes() { audio.push(code.clone()) } }
+        if player.says_where() {
+            let path = paths.player_socket(std.sys.Process.pid(), opened)
+            if path.len() <= daemon.max_socket_path() { socket = .Some(path) }
+        }
+    }
+    player.launch(daemon.player.Launch {
+        video: streams[0].url.clone(),
+        subtitles: [streams[i].url.clone() for i in 1..streams.len()],
+        audio,
+        language: match language { .Some(l) => .Some(l.code()), .None => .None },
+        title: core.text.sanitize(playing.name),
+        start: match playing.resumes_at() { .Some(at) => .Some(std.time.Duration { ns: (at * 1e9).to_i64() }), .None => .None },
+        socket: socket.clone(),
+    })?
+    if playing.title is .Some(title) {
+        // An engine that cannot follow the player leaves the place to the browser and the TV.
+        if socket is .Some(socket) { let _: Option<core.Response> = try conn.ask(.Follow { video: title.video.clone(), release: .Some(title.release.id), socket: socket.clone() }) }
+    }
+}
+
+enum Wake { Runtime(Option<u64>), Enter }
+
+/// Shows why playback waits until it can start, or until the person presses Enter.
+fn countdown(conn: Conn, playing: Playing) -> Runtime needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { core.Error } {
+    let live = cli.output.Live.new(true)
+    let wakes = std.sync.Channel.unbounded<Wake>()
+    defer std.sync.Channel.release(move wakes)
+    let open = std.sync.Atomic.new<u32>(2)
+    let url = playing.reply.streams[0].url.clone()
+    scope {
+        let probe = fork { probe_runtime(url, wakes, open) }
+        defer probe.cancel()
+        let keys = fork { wait_for_enter(wakes, open) }
+        defer keys.cancel()
+        let runtime: Result<Runtime, core.Error> = try { count_down(conn, playing, wakes, mut live)? }
+        live.paint([], [])
+        runtime?
+    }
+}
+
+fn count_down(conn: Conn, playing: Playing, wakes: std.sync.Channel<Wake>, mut live: cli.output.Live) -> Runtime
+    needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    let video = playing.reply.streams[0].clone()
+    let runtime: Runtime = .Reading
+    let rates = Rates {}
+    let id = playing.reply.job.id.hex()
+    loop {
+        let have: u64 = 0
+        for f in file_list(conn, .Prefix(id.clone()))?.files { if f.index == video.index { have = f.verified; break } }
+        let jobs = match conn.ask(.Status { refs: [id.clone()] })? { .Jobs { jobs } => jobs, other => fail unexpected(other) }
+        let rate = rates.mean(std.sys.Clock.now(), if jobs.is_empty() { 0 } else { jobs[0].progress.down_rate })
+        let why = match hold(runtime, video.size, have, rate) { .Some(why) => why, .None => return runtime }
+        let header = cli.output.Doc { next: .None, ..play_doc(playing, runtime.known()) }.human()
+        live.draw(cli.output.status_lines("$header${cli.output.paint(.Accent, hold_line(why))}"))
+        match move wakes.recv_timeout(LOOK_AGAIN) {
+            .Ok(.Enter) => return runtime,
+            .Ok(.Runtime(read)) => runtime = match read { .Some(ns) => .Known(ns), .None => .Unknown },
+            .Err(_) => {}
+        }
+    }
+}
+
+/// The last of the tasks that wake the countdown closes `wakes`.
+fn done_waking(wakes: std.sync.Channel<Wake>, open: std.sync.Atomic<u32>) { if open.fetch_sub(1, .AcqRel) == 1 { wakes.close() } }
+
+fn wait_for_enter(wakes: std.sync.Channel<Wake>, open: std.sync.Atomic<u32>) needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } {
+    let _: Result<(), std.sys.IoError> = try { read_enters(wakes)? }
+    done_waking(wakes, open)
+}
+
+/// Says each line that comes on standard input, until it ends or the countdown does.
+fn read_enters(wakes: std.sync.Channel<Wake>) needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) catch { _ => {} }
+    // A file is always ready, so the system does not wait for one.
+    let waits = (try std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))) is .Ok(_)
+    let events: Vec<std.sys.PollEvent> = []
+    let begun = false
+    while !std.tasks.scope_cancelled() {
+        if waits && std.sys.Poll.wait(mut poll, mut events, .Some(LOOK))? == 0 { continue }
+        let typed = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut typed, 4096)? == 0 {
+            if begun { let _ = wakes.try_send(.Enter) }
+            return
+        }
+        for b in typed.view_of() {
+            begun = b != '\n'
+            if !begun { let _ = wakes.try_send(.Enter) }
+        }
+    }
+}
+
+fn probe_runtime(url: str, wakes: std.sync.Channel<Wake>, open: std.sync.Atomic<u32>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let _ = wakes.try_send(.Runtime(read_runtime(url)))
+    done_waking(wakes, open)
+}
+
+/// Reads the runtime from the ends of the video. Asking for those bytes also makes the engine fetch them first, and the
+/// player needs them before anything else.
+fn read_runtime(url: str) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let head = part_of(url, "bytes=0-${daemon.playback.RUNTIME_BYTES - 1}")?
+    let runtime = daemon.playback.duration(head, [])
+    if runtime.is_none() {
+        let tail = part_of(url, "bytes=-${daemon.playback.RUNTIME_BYTES}")?
+        runtime = daemon.playback.duration(head, tail)
+    }
+    match runtime { .Some(d) => .Some(d.ns.to_u64()), .None => .None }
+}
+
+/// The bytes of the video at `url` that `range` names.
+fn part_of(url: str, range: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let rest = core.text.after(url, "http://")?
+    let (authority, path) = core.text.split_once(rest, "/")?
+    let port = core.text.parse_u32(core.text.rsplit_once(authority, ":")?.1)?
+    let got = std.bytes.Bytes.new()
+    let status: Option<u16> = try {
+        let (head, reader) = daemon.wire.exchange(daemon.wire.Address.local(port.to_u16()), "GET", "/$path", [("Range", range.clone())], [], 86400 * SECOND)?
+        let read: Result<(), daemon.wire.Failed> = try { while reader.read(mut got)? {} }
+        reader.close()
+        if read is .Err(e) { fail e.clone() }
+        head.status
+    }
+    if status == Option.Some(200u16) || status == Option.Some(206u16) { .Some(got.into_vec()) } else { .None }
+}

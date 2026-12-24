@@ -1,0 +1,43 @@
+/// Sorting with one copy of the code. The library's sorts are generic, and each list and order they sort by adds some
+/// 10 KB to the program. This one is for lists of up to some thousands.
+namespace core
+
+/// Sorts `list` by `order`, and keeps equal items in their order.
+pub fn sort_by<T: std.Storable>(mut list: Vec<T>, order: |T, T| -> Ordering) {
+    let places = sorted_places(list.len(), { a, b => order(list[a], list[b]) })
+    // Each round of moves puts the items of one cycle where they go.
+    for start in 0..places.len() {
+        let at = start
+        while places[at] != start {
+            let from = places[at]
+            list.swap(at, from)
+            places[at] = at
+            at = from
+        }
+        places[at] = at
+    }
+}
+
+/// The numbers below `count` as `order` sorts them. Equal ones stay in their order.
+pub fn sorted_places(count: u64, order: |u64, u64| -> Ordering) -> Vec<u64> {
+    let from: Vec<u64> = [i for i in 0..count]
+    let to: Vec<u64> = from.clone()
+    let width: u64 = 1
+    while width < count {
+        let lo: u64 = 0
+        while lo < count {
+            let mid = std.num.min(lo + width, count)
+            let hi = std.num.min(mid + width, count)
+            let (a, b) = (lo, mid)
+            for k in lo..hi {
+                let first = a < mid && (b == hi || order(from[a], from[b]) != .Greater)
+                to[k] = if first { from[a] } else { from[b] }
+                if first { a += 1 } else { b += 1 }
+            }
+            lo = hi
+        }
+        std.mem.swap(mut from, mut to)
+        width *= 2
+    }
+    from
+}

@@ -1,0 +1,512 @@
+/// The client: requests, redirects, and the connections kept for the next one.
+namespace fetch
+
+/// How a client introduces itself and where it may go.
+pub struct Options {
+    /// User-Agent. An empty one is not sent.
+    pub agent: str
+    pub roots: tls.TrustStore
+    pub proxies: Proxies = Proxies.none()
+    /// Whether a host name leads only to its addresses on the public internet. A redirect to an
+    /// address written out that is not public then ends there, unless it stays at the same origin.
+    pub only_public: bool = false
+    /// Whether any request may go out on a kept connection, not only a GET or a HEAD. One that is lost there
+    /// because the server closes it as the request arrives fails, since it may have been carried out.
+    pub reuse_for_all: bool = false
+}
+
+/// Many tasks may use one client at once.
+pub struct Client {
+    /// Without its roots, which are in `roots`.
+    priv options: Options
+    /// One store for every client that was made beside this one.
+    priv roots: std.sync.Shared<tls.TrustStore>
+    priv idle: std.sync.Mutex<Vec<Idle>>
+    /// Requests that would take a connection of `idle`, the longest waiting first.
+    priv waiting: std.sync.Mutex<Vec<Waiter>>
+    priv tickets: std.sync.Atomic<u64>
+}
+
+/// A connection that waits for its next request.
+priv struct Idle { priv key: str, priv stream: Stream, priv since: u64 }
+
+priv const MAX_IDLE: u64 = 32
+priv const MAX_IDLE_NS: u64 = 60_000_000_000
+
+pub fn Client.new(move options: Options) -> Client {
+    let roots: tls.TrustStore = std.mem.replace<tls.TrustStore>(mut options.roots, tls.TrustStore.new())
+    client_with(move options, std.sync.Shared.new<tls.TrustStore>(move roots))
+}
+
+/// Another client like `client` that trusts the same certificates, of which there is one copy for both. It shares no
+/// connection with it. Either may be closed first.
+pub fn Client.beside(client: Client, only_public: bool) -> Client {
+    client_with(Options { only_public, ..client.options.clone() }, std.sync.Shared.share<tls.TrustStore>(client.roots))
+}
+
+priv fn client_with(move options: Options, move roots: std.sync.Shared<tls.TrustStore>) -> Client {
+    Client {
+        options, roots, idle: std.sync.Mutex.new<Vec<Idle>>([])
+        waiting: std.sync.Mutex.new<Vec<Waiter>>([]), tickets: std.sync.Atomic.new<u64>(0)
+    }
+}
+
+/// Closes the connections that were kept.
+pub fn Client.close(move client: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { roots, idle, waiting, .. } = client
+    std.sync.Shared.release<tls.TrustStore>(move roots)
+    release_all(move std.sync.Mutex.into_inner(move waiting))
+    let kept: Vec<Idle> = std.sync.Mutex.into_inner(move idle)
+    for one in move kept {
+        let Idle { stream, .. } = one
+        stream.close()
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum Redirects {
+    /// A redirect is the answer. `Reply.next` says where it leads.
+    Stop
+    /// Goes along with `most` of them, and one more is an error.
+    Follow { most: u32 }
+}
+
+pub struct Request {
+    pub method: str = "GET"
+    pub url: str
+    /// Sent first, with their names in lower case. A Host, User-Agent or Accept here takes the place of the client's.
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+    pub redirects: Redirects = Redirects.Follow { most: 10 }
+}
+
+/// What a fetch may take. Times are nanoseconds, as `std.sys.Clock.now` counts them.
+@derive(Eq, Show, Copy)
+pub struct Limits {
+    /// When all of it must be over.
+    pub until: u64 = NEVER
+    /// How long one connection may take, from looking up the name to the end of the TLS handshake.
+    pub connect: u64 = 5_000_000_000
+    /// How long the server may say nothing.
+    pub quiet: u64 = NEVER
+    /// Bytes the body may have once it is unpacked.
+    pub cap: u64
+}
+
+/// An answer, whatever its status.
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: u16
+    /// Where it came from, once redirects were followed, without a user or a fragment.
+    pub url: std.url.Url
+    pub headers: Vec<Header>
+    /// Empty from `Client.stream`.
+    pub body: Vec<u8> = []
+}
+
+pub fn Reply.is_success(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
+
+/// Where this answer redirects to, or `None` when it does not or that is not a URL.
+pub fn Reply.next(r: Reply) -> Option<std.url.Url> {
+    if r.status != 301 && r.status != 302 && r.status != 303 && r.status != 307 && r.status != 308 { return .None }
+    let place: str = header(r.headers, "location") ?? return .None
+    try r.url.resolve(place)
+}
+
+/// The answer to `request` with its whole body, unpacked if the server packed it.
+pub fn Client.fetch(client: Client, request: Request, limits: Limits) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { Error } {
+    let answer: Answer = ask(client, request, limits, true)?
+    let read: Result<Vec<u8>, Error> = try { read_all(mut answer, limits)? }
+    let reply: Reply = answer.reply.clone()
+    finish(client, move answer)
+    match move read {
+        .Ok(body) => {
+            reply.body = body
+            reply
+        }
+        .Err(e) => fail e
+    }
+}
+
+/// Hands the body to `on` as it arrives, never more than about 64 KiB at a time, and answers with an
+/// empty body. The first call comes with no bytes, when only the head is there. When `on` answers
+/// false the rest is not read, which is also how it stops for a failure of its own. The server is not asked to pack the body.
+pub fn Client.stream(client: Client, request: Request, limits: Limits, on: (Reply, [u8]) -> bool) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { Error } {
+    let answer: Answer = ask(client, request, limits, false)?
+    let read: Result<(), Error> = .Ok(())
+    let took: u64 = 0
+    let part: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        if !on(answer.reply, part.view_of()) { break }
+        part.clear()
+        let got: Result<bool, Error> = try { next_part(mut answer, mut part, limits)? }
+        match move got {
+            .Ok(true) => took += part.len()
+            .Ok(false) => break
+            .Err(e) => {
+                read = .Err(e.clone())
+                break
+            }
+        }
+        if took > limits.cap {
+            read = .Err(Error.TooLarge { cap: limits.cap })
+            break
+        }
+    }
+    let reply: Reply = answer.reply.clone()
+    finish(client, move answer)
+    match move read { .Ok(_) => reply, .Err(e) => fail e }
+}
+
+/// A connection to `host`, for a protocol that is not HTTP. With `secure` it is encrypted and the
+/// certificate is checked for `host`. It never goes through a proxy.
+pub fn Client.connect(client: Client, host: str, port: u16, secure: bool, until: u64) -> Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { Error } {
+    let Opened { stream, .. } = open_stream(client, Place { host: host.clone(), port, secure, proxy: .None }, .None, [], until)?
+    stream
+}
+
+/// An answer whose body is still to be read.
+priv struct Answer {
+    priv stream: Stream
+    priv key: str
+    priv reply: Reply
+    priv body: Body
+    /// Arrived and not yet looked at.
+    priv wire: std.bytes.Bytes
+    /// Whether the connection may take another request after this.
+    priv reusable: bool
+}
+
+/// Where a connection goes.
+priv struct Place { priv host: str, priv port: u16, priv secure: bool, priv proxy: Option<Proxy> }
+
+priv fn place_key(p: Place) -> str {
+    let through: str = match p.proxy { .Some(x) => " by ${x.host}:${x.port}", .None => "" }
+    let scheme: str = if p.secure { "https" } else { "http" }
+    "$scheme://${p.host}:${p.port}$through"
+}
+
+/// Keeps the connection for another request when it can take one, and closes it otherwise.
+priv fn finish(client: Client, move a: Answer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Answer { stream, key, body, wire, reusable, .. } = a
+    if !reusable || !is_whole(body) || wire.len() > 0 || !is_quiet(mut stream) {
+        stream.close()
+        return
+    }
+    keep(client, key, move stream, std.sys.Clock.now())
+}
+
+/// Puts a connection by, and closes the oldest when there are too many.
+priv fn keep(client: Client, key: str, move stream: Stream, since: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fresh: Vec<Idle> = [Idle { key: key.clone(), stream, since }]
+    let over: Vec<Idle> = client.idle.with { mut idle =>
+        for one in move std.mem.replace<Vec<Idle>>(mut fresh, []) { idle.push(one) }
+        if idle.len() > MAX_IDLE { one_of(try idle.remove(0)) } else { [] }
+    }
+    close_idle(move over)
+    close_idle(move fresh)
+    tell_waiting(client, key)
+}
+
+/// What was taken out of the list, if it was there.
+priv fn one_of(move taken: Option<Idle>) -> Vec<Idle> { match move taken { .Some(x) => [x], .None => [] } }
+
+priv fn close_idle(move old: Vec<Idle>) needs { std.sys.Net, std.sys.Poll } {
+    for one in move old {
+        let Idle { stream, .. } = one
+        stream.close()
+    }
+}
+
+/// A connection to `key` that is still good, if one was kept.
+priv fn reuse(client: Client, key: str) -> Option<Stream> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let at_hand: Option<Idle> = client.idle.with { mut idle =>
+            let i: Option<u64> = idle.find_index { x => x.key == key }
+            match i { .Some(at) => try idle.remove(at), .None => .None }
+        }
+        match move at_hand {
+            .None => return .None
+            .Some(Idle { stream, since, .. }) => {
+                if std.sys.Clock.now() - since < MAX_IDLE_NS && is_quiet(mut stream) { return .Some(stream) }
+                stream.close()
+            }
+        }
+    }
+}
+
+priv fn builder_error(why: str) -> Error { Error.Connect { fault: fault_of("builder error", why) } }
+
+/// Asks, follows redirects, and answers once the last head is read.
+priv fn ask(client: Client, request: Request, limits: Limits, packed: bool) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { Error } {
+    let asked: std.url.Url = std.url.parse(request.url) ?? fail builder_error("not a URL")
+    let url: std.url.Url = bare_url(asked)
+    let method: str = request.method.clone()
+    let headers: Vec<Header> = request.headers.clone()
+    if header(headers, "authorization") is .None && login_of(asked) is .Some(login) {
+        headers = [Header { name: "authorization", value: login }]
+        for h in request.headers { headers.push(h.clone()) }
+    }
+    let body: Vec<u8> = request.body.clone()
+    let followed: u32 = 0
+    loop {
+        if url.scheme != "http" && url.scheme != "https" { fail builder_error("URL scheme is not allowed") }
+        let answer: Answer = ask_one(client, url, method, headers, body, limits, packed)?
+        let next: Option<std.url.Url> = answer.reply.next()
+        let most: u32 = match request.redirects { .Stop => return answer, .Follow { most } => most }
+        let to: std.url.Url = match next { .Some(to) => to, .None => return answer }
+        if client.options.only_public && leads_inside(to) && !same_origin(url, to) { return answer }
+        let status: u16 = answer.reply.status
+        finish(client, move answer)
+        if followed >= most { fail Error.Connect { fault: fault_of(REDIRECTING, "too many redirects") } }
+        followed += 1
+        if (status == 303 && method != "HEAD") || ((status == 301 || status == 302) && method == "POST") {
+            method = "GET"
+            body = []
+            headers = [h.clone() for h in headers if !h.name.lower().starts_with("content-")]
+        }
+        if !same_origin(url, to) { headers = [h.clone() for h in headers if !is_secret(h.name)] }
+        headers = [h.clone() for h in headers if !h.name.eq_ignore_ascii_case("referer")]
+        if url.scheme == "http" || to.scheme == "https" { headers.push(Header { name: "referer", value: address_of(url) }) }
+        url = bare_url(to)
+    }
+}
+
+/// The headers that are for one origin alone.
+priv fn is_secret(name: str) -> bool {
+    match name.lower() { "authorization" | "cookie" | "cookie2" | "proxy-authorization" | "www-authenticate" => true, _ => false }
+}
+
+priv fn same_origin(a: std.url.Url, b: std.url.Url) -> bool {
+    a.scheme == b.scheme && a.host == b.host && port_of(a) == port_of(b)
+}
+
+priv fn port_of(url: std.url.Url) -> u16 { url.port ?? (if url.scheme == "https" { 443 } else { 80 }) }
+
+/// Whether the host is an address written out that is not on the public internet.
+priv fn leads_inside(url: std.url.Url) -> bool {
+    let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(bare_host(url.host))
+    match ip { .Some(at) => !is_public(at), .None => false }
+}
+
+/// `host`, or `host:port` when the port is not the scheme's own.
+priv fn authority(url: std.url.Url) -> str {
+    match url.port { .Some(port) => "${url.host}:$port", .None => url.host.clone() }
+}
+
+/// The path and the query, as a request asks for them.
+priv fn path_of(url: std.url.Url) -> str {
+    match url.query { .Some(query) => "${url.path}?$query", .None => url.path.clone() }
+}
+
+/// `url` as a request names it: without its user and its fragment.
+priv fn address_of(url: std.url.Url) -> str { "${url.scheme}://${authority(url)}${path_of(url)}" }
+
+/// A clear connection to `place`, or through its proxy as far as `place`.
+priv fn reach(client: Client, place: Place, until: u64) -> Stream needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let proxy: Proxy = match place.proxy {
+        .None => return stream_of(dial(look_up(client, place.host, place.port, until)?, until)?)?
+        .Some(proxy) => proxy.clone()
+    }
+    if proxy.scheme != "http" {
+        let within: str = if place.secure { "tunnel error: failed to create underlying connection: " } else { "" }
+        fail unreachable("${within}unsupported scheme ${proxy.scheme}")
+    }
+    let stream: Stream = stream_of(dial(look_up(client, proxy.host, proxy.port, until)?, until)?)?
+    if !place.secure { return stream }
+    let opened: Result<(), Error> = try { tunnel(mut stream, client.options.agent, place, proxy, until)? }
+    match move opened {
+        .Ok(_) => stream
+        .Err(e) => {
+            stream.close()
+            fail e.clone()
+        }
+    }
+}
+
+/// The addresses of `host`. The system's lookup cannot be interrupted, so one that outlasts `until`
+/// or a cancel is waited for, and then counts as that.
+priv fn look_up(client: Client, host: str, port: u16, until: u64) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns, std.sys.Clock } fails { Error } {
+    let found: Result<Vec<std.sys.SocketAddr>, Error> = try { addresses(host, port, client.options.only_public)? }
+    if std.tasks.scope_cancelled() { fail Error.Cancelled }
+    if std.sys.Clock.now() >= until { fail Error.Timeout }
+    found?
+}
+
+/// Asks the proxy for a way through to `place` (RFC 9110 §9.3.6).
+priv fn tunnel(mut stream: Stream, agent: str, place: Place, proxy: Proxy, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let target: str = "${place.host}:${place.port}"
+    let headers: Vec<Header> = [Header { name: "Host", value: target.clone() }]
+    if !agent.is_empty() { headers.push(Header { name: "user-agent", value: agent.clone() }) }
+    if proxy.login is .Some(login) { headers.push(Header { name: "proxy-authorization", value: login.clone() }) }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_head("CONNECT", target, headers, mut bytes)?
+    let got: Result<Head, Stop> = try_exchange(mut stream, bytes, true, Limits { until, cap: 0 })
+    match move got {
+        .Err(.Failed { error }) => fail error
+        .Err(.Unheard { .. }) => fail unreachable("tunnel error: unexpected end of file")
+        .Ok(head) => {
+            if head.reader.status == 407 { fail unreachable("tunnel error: proxy authorization required") }
+            if head.reader.status > 299 || head.wire.len() > 0 { fail unreachable("tunnel error: unsuccessful") }
+        }
+    }
+}
+
+/// `url` without what stays on this machine. A URL with another scheme is refused later as it is.
+priv fn bare_url(url: std.url.Url) -> std.url.Url {
+    if url.scheme != "http" && url.scheme != "https" { return url.clone() }
+    std.url.parse(address_of(url)) ?? url.clone()
+}
+
+/// One request and the head of its answer, over a kept connection or a new one.
+priv fn ask_one(client: Client, url: std.url.Url, method: str, headers: Vec<Header>, body: Vec<u8>, limits: Limits, packed: bool) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { Error } {
+    let place = Place { host: url.host.clone(), port: port_of(url), secure: url.scheme == "https", proxy: proxy_for(client.options.proxies, url) }
+    let key: str = place_key(place)
+    let bytes: std.bytes.Bytes = request_bytes(client.options.agent, place, url, method, headers, body, packed)?
+    let safe: bool = method == "GET" || method == "HEAD"
+    let may_reuse: bool = safe || client.options.reuse_for_all
+    loop {
+        let at_hand: Option<Stream> = if may_reuse { reuse(client, key) } else { .None }
+        let Opened { stream, kept } = match move at_hand {
+            .Some(stream) => Opened { stream, kept: true }
+            .None => {
+                let now: u64 = std.sys.Clock.now()
+                open_stream(client, place, if may_reuse { .Some(key.clone()) } else { .None }, ["http/1.1"], std.num.min<u64>(limits.until, now.saturating_add(limits.connect)))?
+            }
+        }
+        match try_exchange(mut stream, bytes, method == "HEAD", limits) {
+            .Ok(head) => return answer_of(move stream, key, url, move head)
+            .Err(stop) => {
+                stream.close()
+                match move stop {
+                    // The server had closed a kept one, or did so as the request arrived: once more, on a new one.
+                    .Unheard { error } => if kept && safe { may_reuse = false } else { fail error }
+                    .Failed { error } => fail error
+                }
+            }
+        }
+    }
+}
+
+/// Everything a request puts on the wire.
+priv fn request_bytes(agent: str, place: Place, url: std.url.Url, method: str, headers: Vec<Header>, body: Vec<u8>, packed: bool) -> std.bytes.Bytes fails { Error } {
+    // In the order and the case reqwest writes them.
+    let all: Vec<Header> = []
+    // Whose length it is, is this client's to say.
+    for h in headers { if !h.name.eq_ignore_ascii_case("content-length") && !h.name.eq_ignore_ascii_case("transfer-encoding") { all.push(Header { name: h.name.lower(), value: h.value.clone() }) } }
+    if header(headers, "accept") is .None { all.push(Header { name: "accept", value: "*/*" }) }
+    if !agent.is_empty() && header(headers, "user-agent") is .None { all.push(Header { name: "user-agent", value: agent.clone() }) }
+    let target: str = path_of(url)
+    if !place.secure && place.proxy is .Some(proxy) {
+        target = "http://${authority(url)}$target"
+        if proxy.login is .Some(login) { all.push(Header { name: "proxy-authorization", value: login.clone() }) }
+    }
+    if packed && header(headers, "accept-encoding") is .None { all.push(Header { name: "accept-encoding", value: "gzip,br" }) }
+    if header(headers, "host") is .None { all.push(Header { name: "host", value: authority(url) }) }
+    if !body.is_empty() || method == "POST" || method == "PUT" || method == "PATCH" { all.push(Header { name: "content-length", value: "${body.len()}" }) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_head(method, target, all, mut out)?
+    out.push_bytes(body)
+    out
+}
+
+/// The head of an answer, and what came with it.
+priv struct Head { priv reader: HeadReader, priv framing: Framing, priv wire: std.bytes.Bytes }
+
+priv enum Stop {
+    /// The connection ended before a byte of the answer came, as `error` says.
+    Unheard { error: Error }
+    Failed { error: Error }
+}
+
+priv fn answer_of(move stream: Stream, key: str, url: std.url.Url, move head: Head) -> Answer {
+    let Head { reader, framing, wire } = head
+    let reusable: bool = keeps_alive(reader) && !(framing is Framing.UntilClose)
+    Answer {
+        stream, key: key.clone(), wire, reusable
+        reply: Reply { status: reader.status, url: url.clone(), headers: reader.headers.clone() }
+        body: Body { framing }
+    }
+}
+
+/// When the next thing must have happened.
+priv fn patience(limits: Limits) -> u64 needs { std.sys.Clock } {
+    std.num.min<u64>(limits.until, std.sys.Clock.now().saturating_add(limits.quiet))
+}
+
+/// Sends a request and reads the head of its answer.
+priv fn try_exchange(mut stream: Stream, bytes: std.bytes.Bytes, head_only: bool, limits: Limits) -> Result<Head, Stop>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sent: Result<(), Error> = try { stream.write(bytes.view_of(), patience(limits))? }
+    if sent is .Err(e) { return .Err(stopped(true, e)) }
+    let reader = HeadReader {}
+    loop {
+        let read: Result<bool, Error> = try { read_head(mut reader, wire.view_of())? }
+        match move read {
+            .Err(e) => return .Err(.Failed { error: e.clone() })
+            .Ok(true) => {
+                wire.consume(reader.at)
+                if reader.status == 101 { return .Err(.Failed { error: unanswered("unexpected upgrade") }) }
+                if reader.status >= 200 { break }
+                // An interim answer: the real one follows (RFC 9110 §15.2).
+                reader = HeadReader {}
+                continue
+            }
+            .Ok(false) => ()
+        }
+        let got: Result<bool, Error> = try { stream.read(mut wire, patience(limits))? }
+        match move got {
+            .Ok(true) => ()
+            .Ok(false) => return .Err(stopped(wire.len() == 0, unanswered("connection closed before message completed")))
+            .Err(e) => return .Err(stopped(wire.len() == 0, e))
+        }
+    }
+    let framed: Result<Framing, Error> = try { framing_of(reader, head_only)? }
+    match move framed {
+        .Ok(framing) => .Ok(Head { reader, framing, wire })
+        .Err(e) => .Err(.Failed { error: e })
+    }
+}
+
+/// How an exchange ended with `e`, where `unheard` says that nothing of the answer had come.
+priv fn stopped(unheard: bool, e: Error) -> Stop {
+    // A timeout is this client's limit, and not the end of the connection.
+    if unheard && e is Error.Connect { .. } { Stop.Unheard { error: e.clone() } } else { Stop.Failed { error: e.clone() } }
+}
+
+/// Appends the next bytes of the body to `out`, still packed. False when it is over.
+priv fn next_part(mut a: Answer, mut out: std.bytes.Bytes, limits: Limits) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let mark: u64 = out.len()
+    loop {
+        take_body(mut a.body, mut a.wire, mut out)?
+        if out.len() > mark { return true }
+        if is_whole(a.body) { return false }
+        let got: Result<bool, Error> = try { a.stream.read(mut a.wire, patience(limits))? }
+        match move got {
+            .Ok(true) => ()
+            .Ok(false) => if a.body.framing is Framing.UntilClose { return false } else { fail undecodable("error reading a body from connection: end of file before message length reached") }
+            .Err(e) => fail in_body(e.clone())
+        }
+    }
+}
+
+/// The whole body, unpacked.
+priv fn read_all(mut a: Answer, limits: Limits) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let large: Error = Error.TooLarge { cap: limits.cap }
+    let how: Unpacker = unpacker(a.reply.headers)
+    if how.packing == Packing.Plain && a.body.framing is Framing.Sized { left } && left > limits.cap { fail large }
+    let out: Vec<u8> = []
+    let part: std.bytes.Bytes = std.bytes.Bytes.new()
+    while next_part(mut a, mut part, limits)? {
+        unpack(mut how, part.view_of(), limits.cap, mut out)?
+        part.clear()
+    }
+    unpack_end(mut how, limits.cap, mut out)?
+    out
+}

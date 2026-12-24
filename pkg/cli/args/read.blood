@@ -1,0 +1,96 @@
+/// How the text of an argument's value is read, and what is said when it does not read.
+namespace cli.args
+
+/// Why a value does not read.
+pub struct Unread { pub why: str }
+
+/// A size, or `none`, which is None.
+@derive(Copy)
+pub struct Limit { pub size: Option<u64> }
+
+pub fn read_size(text: str) -> u64 fails { Unread } {
+    match core.units.parse_size(text) { .Some(n) => n, .None => fail Unread { why: "${core.text.quoted(text)} is not a size; use a form like 8GiB or 700MB" } }
+}
+
+pub fn read_limit(text: str) -> Limit fails { Unread } {
+    if core.text.eq_ascii_case(core.text.trim(text), "none") { return Limit { size: .None } }
+    match core.units.parse_size(text) {
+        .Some(n) => Limit { size: .Some(n) },
+        .None => fail Unread { why: "${core.text.quoted(text)} is not a size; use a form like 8GB, or none" },
+    }
+}
+
+/// The language `text` names, or None for `auto`.
+pub fn read_language(text: str) -> Option<core.Language> fails { Unread } {
+    if core.text.eq_ascii_case(core.text.trim(text), "auto") { return .None }
+    match core.Language.of(text) {
+        .Some(l) => .Some(l),
+        .None => fail Unread { why: "${core.text.quoted(text)} is not a language torrential knows; use a form like hi or Hindi, or auto" },
+    }
+}
+
+/// Milliseconds.
+pub fn read_duration(text: str) -> u64 fails { Unread } {
+    match core.units.parse_duration(text) {
+        .Some(ms) => ms,
+        .None => fail Unread { why: "${core.text.quoted(text)} is not a duration; use a form like 100s, 5m, or 1h30m" },
+    }
+}
+
+/// Seconds into a video, from `1:02:30`, `62:30`, `90s`, `5m`, or `90`.
+pub fn read_time(text: str) -> f64 fails { Unread } {
+    let wrong = "${core.text.quoted(text)} is not a time in a video; use a form like 1:02:30, 90s, or 5m"
+    if text.contains(":") {
+        let parts = core.text.split(core.text.trim(text), ":")
+        if parts.len() > 3 { fail Unread { why: wrong } }
+        let total: f64 = 0.0
+        for p in parts {
+            if !core.text.is_digits(p) { fail Unread { why: wrong } }
+            total = total * 60.0 + (core.text.parse_decimal(p) ?? 0.0)
+        }
+        return total
+    }
+    match core.units.parse_duration(text) { .Some(ms) => ms.to_f64() / 1000.0, .None => fail Unread { why: wrong } }
+}
+
+/// A whole number from `least` to `most`.
+pub fn read_whole(text: str, least: i64, most: i64) -> i64 fails { Unread } {
+    if text.is_empty() { fail Unread { why: "cannot parse integer from empty string" } }
+    let signed = text.starts_with("-") || text.starts_with("+")
+    let digits: str = if signed { text[1..].clone() } else { text.clone() }
+    if !core.text.is_digits(digits) { fail Unread { why: "invalid digit found in string" } }
+    let below = text.starts_with("-")
+    let room: u64 = if below { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
+    let size: Option<u64> = core.text.parse_u64(digits)
+    let whole = match size { .Some(n) => if n <= room { n } else { fail Unread { why: too_far(below) } }, .None => fail Unread { why: too_far(below) } }
+    let n: i64 = if !below { whole.to_i64() } else if whole == room { std.i64.MIN } else { 0 - whole.to_i64() }
+    if n < least || n > most { fail Unread { why: "$n is not in $least..=$most" } }
+    n
+}
+
+fn too_far(below: bool) -> str { "number too ${if below { "small" } else { "large" }} to fit in target type" }
+
+/// Why `text` is no value for `a`: the whole message, or None when it is one.
+fn wrong(a: Arg, text: str) -> Option<str> {
+    let why: Option<str> = match a.reads {
+        .Help | .Version | .Flag | .Text => .None,
+        .Path => if text.is_empty() { return .Some(missing(a)) } else { .None },
+        .Word => {
+            for c in a.choices { if c.name == text { return .None } }
+            return .Some(if text.is_empty() { missing(a) } else { invalid(a, text) })
+        }
+        .Whole(least, most) => said(try read_whole(text, least, most)),
+        .Size => said(try read_size(text)),
+        .Limit => said(try read_limit(text)),
+        .Language => said(try read_language(text)),
+        .Duration => said(try read_duration(text)),
+        .Time => said(try read_time(text)),
+    }
+    match why { .Some(w) => .Some("${invalid(a, text)}: $w"), .None => .None }
+}
+
+fn said<T>(read: std.Result<T, Unread>) -> Option<str> { match read { .Ok(_) => .None, .Err(e) => .Some(e.why.clone()) } }
+
+fn missing(a: Arg) -> str { "a value is required for '${a.text()}' but none was supplied" }
+
+fn invalid(a: Arg, text: str) -> str { "invalid value '$text' for '${a.text()}'" }

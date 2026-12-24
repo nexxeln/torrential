@@ -1,0 +1,99 @@
+/// The Pirate Bay's JSON backend. Every field is a string.
+namespace search.apibay
+
+/// The trackers thepiratebay.org adds to the magnets it prints (`print_trackers` in its `static/main.js`).
+/// apibay returns bare hashes.
+const TRACKERS: [str; 13] = [
+    "udp://tracker.opentrackr.org:1337",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://public.popcorn-tracker.org:6969/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://exodus.desync.com:6969",
+    "udp://open.demonii.com:1337/announce",
+    "udp://glotorrents.pw:6969/announce",
+    "udp://tracker.coppersurfer.tk:6969",
+    "udp://torrent.gresille.org:80/announce",
+    "udp://p4p.arenabg.com:1337",
+    "udp://tracker.internetwarriors.net:1337",
+]
+
+struct Row {
+    id: str = ""
+    name: str = ""
+    info_hash: str = ""
+    seeders: str = ""
+    leechers: str = ""
+    size: str = ""
+    added: str = ""
+    status: str = ""
+    category: str = ""
+}
+
+const ROW: [str; 9] = ["id=", "name=", "info_hash=", "seeders=", "leechers=", "size=", "added=", "status=", "category="]
+
+fn row(mut r: search.json.Reader) -> Row fails { search.Unread } {
+    let row = Row {}
+    r.object("Row")?
+    loop {
+        match r.field("Row", ROW)? {
+            .None => return row,
+            .Some(0) => row.id = r.text()?,
+            .Some(1) => row.name = r.text()?,
+            .Some(2) => row.info_hash = r.text()?,
+            .Some(3) => row.seeders = r.text()?,
+            .Some(4) => row.leechers = r.text()?,
+            .Some(5) => row.size = r.text()?,
+            .Some(6) => row.added = r.text()?,
+            .Some(7) => row.status = r.text()?,
+            .Some(_) => row.category = r.text()?,
+        }
+    }
+}
+
+fn rows(body: [u8]) -> Vec<Row> fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let rows: Vec<Row> = []
+    r.list()?
+    while r.more()? { rows.push(row(mut r)?) }
+    r.end()?
+    rows
+}
+
+pub fn parse(body: [u8]) -> Vec<search.Observation> fails { search.Unread } {
+    let rows = rows(body) catch { e => fail search.Unread { why: "q.php JSON: ${e.why}" } }
+    // No matches come back as one row with ID 0 and an all-zero hash.
+    if rows.len() == 1 && rows[0].id == "0" && std.text.trim_matches(rows[0].info_hash, "0").is_empty() { return [] }
+    let trackers: Vec<str> = []
+    for t in TRACKERS { if search.tracker(t) is .Some(url) { trackers.push(url) } }
+    let out: Vec<search.Observation> = []
+    for row in rows { if observation(row, trackers) is .Some(o) { out.push(o) } }
+    out
+}
+
+fn observation(row: Row, trackers: Vec<str>) -> Option<search.Observation> {
+    let hash = search.infohash(row.info_hash) ?? return .None
+    let code = core.text.parse_u32(search.trim(row.category)) ?? 0
+    let o = search.Observation.new(.Hash { hash, torrent_url: .None }, search.unescape_html(row.name)) ?? return .None
+    o.flag(.Trusted, row.status == "vip" || row.status == "trusted")
+    o.flag(.Adult, code >= 500 && code < 600)
+    o.peers = search.Peers.new(search.count(row.seeders), search.count(row.leechers))
+    o.size = core.text.parse_u64(search.trim(row.size))
+    o.published = match search.parse_i64(search.trim(row.added)) { .Some(t) => if t > 0 { .Some(t) } else { .None }, .None => .None }
+    o.category = category(code)
+    o.trackers = trackers.clone()
+    if core.text.is_digits(row.id) { o.info_url = .Some("https://thepiratebay.org/description.php?id=${row.id}") }
+    .Some(o)
+}
+
+fn category(code: u32) -> Option<core.Category> {
+    match code / 100 {
+        1 => .Some(.Audio),
+        2 | 5 => .Some(.Video),
+        3 => .Some(.Software),
+        4 => .Some(.Game),
+        6 => .Some(if code == 601 || code == 602 { .Book } else { .Other }),
+        _ => .None,
+    }
+}

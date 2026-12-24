@@ -1,0 +1,97 @@
+/// How far ahead films run, which plays leave, and how the test engine lands its pieces.
+namespace daemon
+
+fn ahead(seconds: u64) -> Reading { Reading { at: 0, taking: .Waiting, lead: .Some(seconds * SECOND) } }
+
+test "a second film opening behind holds the others back though the first is ahead" { assert decide(.Free, [120 * SECOND, 10 * SECOND]) == Others.Held }
+
+test "a film runs as far ahead as its least ahead player" { assert watched([ahead(200), ahead(10)], .None, SECOND) == Option.Some(10 * SECOND) }
+
+test "a download only a cast holds is not watched and is held back with the others" {
+    let cast = Reading {}
+    assert watched([cast], .None, SECOND) == Option.None
+    assert watched([cast, ahead(10)], .None, SECOND) == Option.Some(10 * SECOND)
+}
+
+test "a film whose player has taken nothing for a minute holds nothing back" {
+    let wrote = SECOND
+    let paused = Reading { at: 0, taking: .Since(wrote), lead: .Some(0) }
+    assert watched([paused], .None, wrote + 59 * SECOND) == Option.Some(0)
+    assert watched([paused], .None, wrote + IDLE) == Option.None
+}
+
+test "a film counts as behind from its first read until an answer measures it" { assert watched([Reading { at: 0, taking: .Waiting, lead: .None }], .None, SECOND) == Option.Some(0) }
+
+test "a film counts as behind between one answer and the next until a minute after its last read" {
+    let read = SECOND
+    assert watched([], .Some(read), read + 2 * SECOND) == Option.Some(0)
+    assert watched([], .Some(read), read + 59 * SECOND) == Option.Some(0)
+    assert watched([], .Some(read), read + IDLE) == Option.None
+    assert watched([ahead(200)], .Some(read), read + 2 * SECOND) == Option.Some(200 * SECOND)
+}
+
+test "a lead is the film on disk in a row after the reader" {
+    let (done, half) = (core.Slice.of(4, 4), core.Slice.of(2, 4))
+    // Three runs of a megabyte, of a film that plays a megabyte a second.
+    assert lead([done, done, half], 3_000_000, 1_000_000, false) == 2 * SECOND
+    assert lead([half, done, done], 3_000_000, 1_000_000, false) == 0
+    assert lead([done, done, done], 3_000_000, 1_000_000, false) == 3 * SECOND
+    assert lead([done, done, done], 3_000_000, 1_000_000, true) == FOR_GOOD
+}
+
+fn share_of(n: u8, bytes: u64, watched_at: i64, busy: bool) -> Share { Share { id: id_of(n), bytes, watched_at, busy } }
+
+test "the plays watched longest ago leave until the rest fit" {
+    let shares: Vec<Share> = [share_of(1, 6, 30, false), share_of(2, 6, 10, false), share_of(3, 6, 20, true), share_of(4, 6, 40, false)]
+    assert leaving(shares, 24).is_empty()
+    assert leaving(shares, 18) == [id_of(2)]
+    // 3 is busy.
+    assert leaving(shares, 12) == [id_of(2), id_of(1)]
+    // The play watched last never leaves.
+    assert leaving(shares, 0) == [id_of(2), id_of(1)]
+    // One play over the cap stays.
+    assert leaving([share_of(9, 50, 1, false)], 20).is_empty()
+}
+
+fn shut_noted(p: Playing, done: std.sync.Atomic<u64>) -> bool {
+    let shut = p.shut()
+    done.store(1, .Release)
+    shut
+}
+
+fn quiet_at_last(p: Playing) needs { std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    p.open()?
+    p.open()?
+    scope {
+        let waiting = fork { shut_noted(p, done) }
+        nap(50)
+        p.over()
+        nap(50)
+        // One stream is still open, and another may start.
+        let early = done.load(.Acquire)
+        let another: Option<()> = try p.open()
+        p.over()
+        nap(50)
+        let still = done.load(.Acquire)
+        let last = std.sys.Clock.now()
+        p.over()
+        let shut = waiting.join_ok()
+        expect(early == 0 && another.is_some() && still == 0 && shut && std.sys.Clock.now() - last < SECOND && !p.any())
+    }
+    let _ = std.sync.Atomic.into_inner(move done)
+    let e = failure<()>(try p.open())
+    expect(e.code == core.ErrorCode.DaemonUnavailable && e.message == "torrential is updating, try again in a few seconds")
+    p.reopen()
+    // An update that gave up lets streams start again.
+    p.open()?
+    p.over()
+}
+
+test "an update waits until nothing plays, then no stream starts until it lets go" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p = Playing.new()
+        defer Playing.close(move p)
+        quiet_at_last(p)?
+    }
+}

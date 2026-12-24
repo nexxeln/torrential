@@ -1,0 +1,173 @@
+namespace daemon.http
+
+/// All that answering a request takes.
+pub bundle Serving = {
+    daemon.Disk, daemon.Finder, daemon.Subtitles, daemon.Torrents, daemon.cast.Lan, daemon.cast.Engine, daemon.titles.Catalog, host.Calls, host.NetworkCalls, assets.Carried, search.Web, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+}
+
+/// How long a connection may take to send a whole request, counted from the end of the last answer. One that sends none in that
+/// time closes, so idle sockets cannot pile up.
+const REQUEST_WAIT: u64 = 10 * daemon.SECOND
+const MAX_BODY: u64 = 64 * 1024
+/// The web app's page runs only the app's own scripts and styles and talks only to this engine. Compiling WebAssembly is what
+/// 'wasm-unsafe-eval' allows, and nothing else.
+const APP_POLICY: str = "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n"
+
+/// What a connection does once its worker has done what it can.
+@derive(Copy, Eq, Show)
+enum Pause {
+    /// Waits in the hall for bytes from the client, or to send more with `writing`, until `until`.
+    Wait { writing: bool, until: u64 },
+    /// Goes to the herald, who sends the events it follows.
+    Follow,
+    /// Closes.
+    Over,
+}
+
+/// Goes on with the answer in progress and answers the requests that have arrived, until there is something to wait for.
+fn Connection.go(mut c: Connection, ctx: daemon.Ctx) -> Pause needs { Serving } fails { Gone } {
+    if c.must_close(ctx) { fail Gone {} }
+    loop {
+        if !c.flush()? { return .Wait { writing: true, until: NEVER } }
+        if c.follows is .Some(_) { return .Follow }
+        if c.sending is .Some(_) { if c.send_on(ctx)? is .Some(pause) { return pause } }
+        if c.dropping is .Some(left) {
+            if std.sys.Clock.now() >= left.1 || c.drop_body(mut left.0)? { return .Over }
+            c.dropping = .Some(left)
+            return .Wait { writing: false, until: left.1 }
+        }
+        if c.answering {
+            c.answering = false
+            c.asker = .None
+            if !c.keep { return .Over }
+            c.by = std.sys.Clock.now() + REQUEST_WAIT
+        }
+        let request: Request = match std.mem.replace<Option<Request>>(mut c.asked, .None) {
+            .Some(request) => request,
+            .None => match c.read_head()? {
+                .Nothing => return c.until_by(),
+                .Refused(status) => { c.keep = c.empty(ctx, status, "", false)?; c.answering = true; continue },
+                .Head(request) => if c.admit(ctx, request)? { request } else { continue },
+            },
+        }
+        // Read before any refusal, since closing on an unread body resets the connection before the browser reads the answer.
+        match c.read_body(request.length)? {
+            .None => { c.asked = .Some(request); return c.until_by() },
+            .Some(body) => {
+                c.answering = true
+                c.keep = c.one(ctx, Request { body, ..request })?
+            }
+        }
+    }
+}
+
+/// Waits for the rest of a request until its time is up.
+fn Connection.until_by(c: Connection) -> Pause needs { std.sys.Clock } { if std.sys.Clock.now() >= c.by { .Over } else { .Wait { writing: false, until: c.by } } }
+
+/// Whether to read the body of `request` and answer it. It has been refused otherwise.
+fn Connection.admit(mut c: Connection, ctx: daemon.Ctx, request: Request) -> bool needs { Serving } fails { Gone } {
+    c.peer = c.accepted.of_request(request, ctx.devices.addressing())
+    let peer = c.peer
+    // What a request over loopback may do depends on those names only when it asks by one.
+    if peer is .Network { .. } || !request.from.asks_loopback() { ctx.devices.learn_names() }
+    // No token from an address that offered too many that opened nothing is checked.
+    if (request.cookie.is_some() || request.bearer.is_some()) && ctx.devices.spent(peer.ip(), daemon.log.now()) {
+        let _ = c.empty(ctx, "429 Too Many Requests", "Retry-After: 60\r\n", false)?
+        c.linger(request.length)
+        return false
+    }
+    // This user's torrential may name every file of a large torrent.
+    let known = asked_by(ctx, peer, request)
+    let most = if request.path == daemon.wire.PATH && known is .Ok(_) { core.MAX_FRAME } else { MAX_BODY }
+    if request.length > most {
+        let _ = c.empty(ctx, "413 Content Too Large", "", false)?
+        c.linger(request.length)
+        return false
+    }
+    // Before the body, so strangers that come while a slow body arrives cannot close a paired device's connection.
+    let trusted = match known { .Ok(asker) => match asker { .Device { .. } | .Cast { .. } => true, _ => false }, .Err(_) => false }
+    if trusted {
+        if c.stranger is .Some(id) {
+            c.stranger = .None
+            if !ctx.strangers.leave(id) { fail Gone {} }
+        }
+    }
+    true
+}
+
+/// Answers `request`, whose body is there. False when the connection is to close.
+fn Connection.one(mut c: Connection, ctx: daemon.Ctx, request: Request) -> bool needs { Serving } fails { Gone } {
+    let peer = c.peer
+    // Asked again, since a device may have been removed, or a cast dropped, while the body arrived.
+    let asked = asked_by(ctx, peer, request)
+    let missed = match asked {
+        .Ok(asker) => asker == .Stranger { removed: true },
+        .Err(refusal) => refusal == .Unauthorized && request.bearer.is_some(),
+    }
+    if missed { ctx.devices.missed(peer.ip(), daemon.log.now()) }
+    match asked {
+        .Err(refusal) => { c.refuse(ctx, refusal)?; false },
+        .Ok(asker) => {
+            // A removed device or a dropped cast loses what it was still receiving.
+            c.asker = .Some(asker.clone())
+            c.answer(ctx, request, asker)?
+        }
+    }
+}
+
+fn asked_by(ctx: daemon.Ctx, peer: Peer, request: Request) -> Result<daemon.devices.Asker, Refusal> needs { std.sys.Fs, std.sys.Clock } {
+    try ask(peer, request, ctx.http_port, ctx.devices, daemon.log.now())
+}
+
+fn Connection.answer(mut c: Connection, ctx: daemon.Ctx, request: Request, asker: daemon.devices.Asker) -> bool needs { Serving } fails { Gone } {
+    if request.path == daemon.cast.HELLO {
+        let hello = ctx.casts.hello()
+        let bytes: [u8] = hello
+        return c.send(ctx, "200 OK", "text/plain", "Cache-Control: no-store\r\n", bytes, request)?
+    }
+    match asker {
+        .Stranger { removed } => return daemon.web.stranger(mut c, ctx, request, removed)?,
+        .Cast { granted } => {
+            if request.method == .Post { return c.empty(ctx, "405 Method Not Allowed", "", request.keep_alive)? }
+            return c.file(ctx, request, granted.id, granted.index, ctx.casts.served(request.path))?
+        }
+        _ => {}
+    }
+    if request.path == daemon.wire.PATH {
+        if request.method != .Post { return c.empty(ctx, "405 Method Not Allowed", "", false)? }
+        return daemon.server.answer(mut c, ctx, request, asker)?
+    }
+    if core.text.after(request.path, "/api/") is .Some(name) { return daemon.web.answer(mut c, ctx, request, name, asker)? }
+    if request.method == .Post { return c.empty(ctx, "405 Method Not Allowed", "", request.keep_alive)? }
+    if request.path == daemon.web.PAIR { return c.empty(ctx, "303 See Other", "Location: /\r\n", request.keep_alive)? }
+    if route(request.path) is .Some(to) { return c.file(ctx, request, to.0, to.1, .None)? }
+    match daemon.web.find(ctx.assets, request.path) {
+        .Some(found) => {
+            let headers = "Cache-Control: ${found.cache}\r\n"
+            if found.content_type.starts_with("text/html") {
+                headers.push(APP_POLICY)
+                // Browsers cap a cookie at 400 days, so each visit starts the 400 days again.
+                if asker is .Device { .. } && request.cookie is .Some(token) { headers.push(daemon.web.set_cookie(token, ctx.devices.addressing().exposure.secure(request.host()))) }
+            }
+            let (bytes, packed) = ctx.assets[found.at].read(request.unpacks)
+            if packed { headers.push("Content-Encoding: gzip\r\n") }
+            headers.push("Vary: Accept-Encoding\r\n")
+            c.send(ctx, "200 OK", found.content_type, headers, bytes, request)?
+        }
+        .None => c.empty(ctx, "404 Not Found", "", request.keep_alive)?,
+    }
+}
+
+fn Connection.refuse(mut c: Connection, ctx: daemon.Ctx, refusal: Refusal) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    let (status, text): (str, str) = match refusal {
+        .Forbidden => { let _ = c.empty(ctx, "403 Forbidden", "", false)?; return },
+        .Unauthorized => { let _ = c.empty(ctx, "401 Unauthorized", "WWW-Authenticate: Bearer\r\n", false)?; return },
+        .Moved(to) => { let _ = c.empty(ctx, "307 Temporary Redirect", "Location: $to\r\n", false)?; return },
+        .Elsewhere(address) => ("403 Forbidden", "torrential answers only at its own address, so open http://$address on this device instead.\n"),
+        .CastEnded => ("404 Not Found", "This cast has ended, so press Play on TV again.\n"),
+    }
+    let head: [u8] = "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${text.len()}\r\n${NOSNIFF}Connection: close\r\n\r\n"
+    let body: [u8] = text
+    c.finish(ctx, head, body)?
+}

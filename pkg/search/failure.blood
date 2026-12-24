@@ -1,0 +1,47 @@
+/// A source as its releases name it, and why one did not answer.
+namespace search
+
+@derive(Eq, Show)
+pub struct SourceMeta {
+    pub name: str
+    /// Lower leads. A release that several sources list takes its name, size and links from the one with the
+    /// least, and their reports are listed in this order.
+    pub authority: u16
+    pub lawful: bool
+    /// A private tracker's announce URLs carry the user's passkey, so only trackers from public sources are
+    /// shared across listings of the same torrent.
+    pub public: bool
+}
+
+@derive(Eq, Show)
+pub enum Failure {
+    Timeout,
+    Http(u16),
+    Connect(str),
+    BadResponse(str),
+    Irrelevant,
+}
+
+pub fn Failure.outcome(f: Failure) -> core.Outcome {
+    match f {
+        .Timeout => .Timeout,
+        .Http(status) => .Http { status },
+        .Connect(reason) => .Connect { reason: clean(reason) },
+        .BadResponse(reason) => .BadResponse { reason: clean(reason) },
+        .Irrelevant => .Irrelevant,
+    }
+}
+
+fn clean(reason: str) -> str { core.text.truncate(core.text.sanitize(reason), 160) }
+
+/// A `.torrent` link from a configured Torznab source, as an engine saves it for the next one: without the API
+/// key it was issued under. `Search.torrent_url` puts the source's current key back.
+@derive(Eq, Show, core.Wire)
+pub struct SavedLink {
+    /// The source's name in the config.
+    pub source: str
+    /// The link without the query parameters whose value was the key.
+    pub url: str
+    /// Those parameters' names, such as `apikey` or Jackett's `jackett_apikey`.
+    pub key_params: Vec<str>
+}

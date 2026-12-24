@@ -1,0 +1,51 @@
+namespace tui
+
+/// Something that happened: a key, time passing, or an answer from the engine.
+pub enum Msg {
+    Key(Key),
+    Resize(u16, u16),
+    Tick,
+    Watch(core.Event),
+    WatchLost(core.Error),
+    FreeSpace(Option<u64>),
+    SearchUpdate { search: u64, result: core.SearchResult, pending: Vec<str> },
+    SearchDone { search: u64, result: Result<core.SearchResult, core.Error> },
+    Files { item: Item, result: Result<core.FilesReply, core.Error> },
+    Started { release: core.ReleaseId, result: Result<core.GetReply, core.Error> },
+    /// The name of the player that opened.
+    Played(Result<str, core.Error>),
+    Changed { id: core.TorrentId, action: core.JobAction, result: Result<Vec<core.Change>, core.Error> },
+    Preferences(core.Preferences),
+    Machine(core.Machine),
+    Saved { edit: Edit, result: Result<core.Preferences, core.Error> },
+    NewerVersion(str),
+    /// The version installed, or None when this one is the latest.
+    Upgraded(Result<Option<str>, core.Error>),
+    Home { ask: u64, result: Result<core.Home, core.Error> },
+    FoundTitles { search: u64, result: Result<Vec<core.TitleCard>, core.Error> },
+    Title { ask: u64, result: Result<core.TitlePage, core.Error> },
+    PlayStep(core.AttemptEvent),
+    TitlePlayed(Result<(str, core.TitlePlayed), core.Error>),
+}
+
+/// Something `State.update` asks to have done.
+@derive(Eq, Show)
+pub enum Effect {
+    Search { search: u64, query: core.SearchQuery },
+    Files(Item),
+    /// `files` holds exact paths. None means every file.
+    Get { release: core.ReleaseId, files: Option<Vec<str>> },
+    Play(Item),
+    Job { id: core.TorrentId, action: core.JobAction },
+    FreeSpace,
+    /// Shows a folder in the desktop's file manager.
+    Open(str),
+    /// Puts text on the clipboard.
+    Copy(str),
+    SavePreferences(Edit),
+    Upgrade,
+    Home { ask: u64 },
+    FindTitles { search: u64, words: str },
+    Title { ask: u64, id: core.TitleId },
+    PlayTitle(core.VideoRef),
+}

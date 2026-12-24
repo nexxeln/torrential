@@ -1,0 +1,256 @@
+/// The IDs of torrents and of search results.
+namespace core
+
+/// The identity torrential uses everywhere: the v1 infohash, or the v2 infohash truncated to 20 bytes,
+/// which is what BitTorrent v2 uses on the DHT and trackers.
+@derive(Copy, Eq, Hash)
+pub struct TorrentId { pub bytes: [u8; 20] }
+
+/// By their bytes, eight at a time.
+impl std.Ord for TorrentId {
+    fn cmp(a: Self, b: Self) -> std.Ordering {
+        let (x, y): ([u8], [u8]) = (a.bytes, b.bytes)
+        for at in [0u64, 8] {
+            let (p, q) = (std.bytes.load_u64_be(x, at), std.bytes.load_u64_be(y, at))
+            if p != q { return p.cmp(q) }
+        }
+        std.bytes.load_u32_be(x, 16).cmp(std.bytes.load_u32_be(y, 16))
+    }
+    fn unordered(_: Self) -> bool { false }
+}
+
+pub fn TorrentId.hex(id: TorrentId) -> str { std.enc.hex_str(id.bytes) }
+
+/// Reads 40 hex characters.
+pub fn TorrentId.of_hex(s: str) -> Option<TorrentId> { match hex20(s) { .Some(bytes) => .Some(TorrentId { bytes }), .None => .None } }
+
+pub fn TorrentId.parse(s: str) -> TorrentId fails { Error } {
+    match TorrentId.of_hex(s) { .Some(id) => id, .None => fail invalid_ref(s, "a torrent ID is 40 hex characters") }
+}
+
+impl std.Show for TorrentId {
+    fn show(x: Self, mut s: str) { std.text.push(mut s, x.hex()) }
+}
+
+impl core.Wire for TorrentId {
+    fn blank() -> TorrentId { TorrentId { bytes: [0; 20] } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        if r.hex20(src) is .Some(bytes) {
+            x = TorrentId { bytes }
+            return
+        }
+        let start = r.at
+        match TorrentId.of_hex(r.text(src)) { .Some(id) => x = id, .None => r.refuse_text(src, start, "a torrent ID") }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_hex(mut out, x.bytes) }
+}
+
+pub fn hex20(s: str) -> Option<[u8; 20]> {
+    if s.len() != 40 { return .None }
+    let out: [u8; 20] = [0; 20]
+    let n: Option<u64> = try std.enc.hex_decode(s, mut out)
+    if n.is_some() { .Some(out) } else { .None }
+}
+
+pub fn hex32(s: str) -> Option<[u8; 32]> {
+    if s.len() != 64 { return .None }
+    let out: [u8; 32] = [0; 32]
+    let n: Option<u64> = try std.enc.hex_decode(s, mut out)
+    if n.is_some() { .Some(out) } else { .None }
+}
+
+/// A torrent's infohash. A hybrid torrent carries both, and both name the same torrent.
+@derive(Copy, Eq, Hash, Show)
+pub enum InfoHash {
+    V1([u8; 20]),
+    V2([u8; 32]),
+    Hybrid { v1: [u8; 20], v2: [u8; 32] },
+}
+
+pub fn InfoHash.v1(h: InfoHash) -> Option<[u8; 20]> {
+    match h { .V1(v1) => .Some(v1), .Hybrid { v1, .. } => .Some(v1), .V2(_) => .None }
+}
+
+pub fn InfoHash.v2(h: InfoHash) -> Option<[u8; 32]> {
+    match h { .V2(v2) => .Some(v2), .Hybrid { v2, .. } => .Some(v2), .V1(_) => .None }
+}
+
+pub fn InfoHash.id(h: InfoHash) -> TorrentId {
+    match h {
+        .V1(v1) => TorrentId { bytes: v1 },
+        .Hybrid { v1, .. } => TorrentId { bytes: v1 },
+        .V2(v2) => {
+            let bytes: [u8; 20] = [0; 20]
+            for i in 0..20u64 { bytes[i] = v2[i] }
+            TorrentId { bytes }
+        }
+    }
+}
+
+@derive(core.Wire)
+struct InfoHashWire {
+    @core.Wire(omit_empty: true) v1: Option<str>
+    @core.Wire(omit_empty: true) v2: Option<str>
+}
+
+impl core.Wire for InfoHash {
+    fn blank() -> InfoHash { .V1([0; 20]) }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let w = core.json.read<InfoHashWire>(src, mut r)
+        match w.hash() { .Some(hash) => x = hash, .None => r.refuse(src, start, "a v1 or v2 infohash", .Str) }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
+        core.json.put(mut out, "{")
+        if x.v1() is .Some(v1) {
+            core.json.put(mut out, "\"v1\":")
+            core.json.put_hex(mut out, v1)
+        }
+        if x.v2() is .Some(v2) {
+            core.json.put_key(mut out, ",\"v2\":")
+            core.json.put_hex(mut out, v2)
+        }
+        core.json.put(mut out, "}")
+    }
+}
+
+fn InfoHashWire.hash(w: InfoHashWire) -> Option<InfoHash> {
+    let v1: Option<[u8; 20]> = match w.v1 { .Some(s) => .Some(hex20(s)?), .None => .None }
+    let v2: Option<[u8; 32]> = match w.v2 { .Some(s) => .Some(hex32(s)?), .None => .None }
+    match v1 {
+        .Some(a) => .Some(match v2 { .Some(b) => .Hybrid { v1: a, v2: b }, .None => .V1(a) }),
+        .None => .Some(.V2(v2?)),
+    }
+}
+
+/// The ID of a search result: a torrent, or a locator until its `.torrent` is fetched. A locator names
+/// an indexer's row that only links a `.torrent` file, whose infohash is not known yet. Its bytes are a
+/// digest of the URL, so the same row gets the same ID in every search.
+@derive(Copy, Eq, Hash, Show)
+pub enum ReleaseId { Torrent(TorrentId), Locator([u8; 20]) }
+
+/// The full ID as people type it: 40 hex characters, or `u` and 40 hex characters.
+pub fn ReleaseId.text(id: ReleaseId) -> str {
+    match id { .Torrent(t) => t.hex(), .Locator(bytes) => "u${std.enc.hex_str(bytes)}" }
+}
+
+pub fn ReleaseId.of_text(s: str) -> Option<ReleaseId> {
+    if s.starts_with("u") {
+        return match hex20(s[1..s.len()]) { .Some(bytes) => .Some(.Locator(bytes)), .None => .None }
+    }
+    match TorrentId.of_hex(s) { .Some(t) => .Some(.Torrent(t)), .None => .None }
+}
+
+impl core.Wire for ReleaseId {
+    fn blank() -> ReleaseId { .Torrent(core.Wire.blank()) }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        if r.hex20(src) is .Some(bytes) {
+            x = .Torrent(TorrentId { bytes })
+            return
+        }
+        let start = r.at
+        match ReleaseId.of_text(r.text(src)) { .Some(id) => x = id, .None => r.refuse_text(src, start, "a release ID") }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_str(mut out, x.text()) }
+}
+
+/// A unique-prefix reference: 4 to 40 lowercase hex characters, optionally led by `u` for a locator ID.
+@derive(Eq, Hash, Show)
+pub struct HexPrefix { pub locator: bool, pub hex: str }
+
+pub fn HexPrefix.of_text(s: str) -> Option<HexPrefix> {
+    let lower = core.text.ascii_lower(s)
+    let locator = lower.starts_with("u")
+    let hex = if locator { lower[1..lower.len()].clone() } else { lower }
+    if hex.len() < 4 || hex.len() > 40 { return .None }
+    for i in 0..hex.len() { if std.enc.hex_nibble(std.text.byte(hex, i)).is_none() { return .None } }
+    .Some(HexPrefix { locator, hex })
+}
+
+pub fn HexPrefix.parse(s: str) -> HexPrefix fails { Error } {
+    match HexPrefix.of_text(s) {
+        .Some(p) => p,
+        .None => fail invalid_ref(s, "an ID is 4 to 40 hex characters, with a leading u for a result that has no infohash"),
+    }
+}
+
+pub fn HexPrefix.matches(p: HexPrefix, id: ReleaseId) -> bool {
+    match id {
+        .Torrent(t) => !p.locator && t.hex().starts_with(p.hex),
+        .Locator(bytes) => p.locator && std.enc.hex_str(bytes).starts_with(p.hex),
+    }
+}
+
+/// A 40-character hex or 32-character base32 v1 infohash, or a 64-character hex v2 infohash.
+pub fn parse_infohash(s: str) -> Option<InfoHash> {
+    if s.len() == 40 { return match hex20(s) { .Some(b) => .Some(.V1(b)), .None => .None } }
+    if s.len() == 64 { return match hex32(s) { .Some(b) => .Some(.V2(b)), .None => .None } }
+    if s.len() == 32 { return match base32_20(s) { .Some(b) => .Some(.V1(b)), .None => .None } }
+    .None
+}
+
+fn base32_20(s: str) -> Option<[u8; 20]> {
+    let out: [u8; 20] = [0; 20]
+    let bits: u64 = 0
+    let held: u64 = 0
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        let v = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' } else if c >= '2' && c <= '7' { c - '2' + 26 } else { return .None }
+        bits = bits << 5 | v.to_u64()
+        held += 5
+        if held >= 8 {
+            held -= 8
+            if n >= 20 { return .None }
+            out[n] = (bits >> held & 0xff).to_u8()
+            n += 1
+            bits = bits & ((1 << held) - 1)
+        }
+    }
+    if n == 20 { .Some(out) } else { .None }
+}
+
+/// How many hex digits every screen shows of an ID, unless more tell two apart.
+pub const SHORT_ID: u64 = 6
+
+/// The shortest prefix of `id`, at least `min` characters, that no ID in `others` shares.
+pub fn shortest_unique_prefix(id: TorrentId, others: [TorrentId], min: u64) -> str {
+    let shared: u64 = 0
+    for other in others { if other != id { shared = std.num.max<u64>(shared, shared_digits(id, other)) } }
+    prefix_past(id, shared, min)
+}
+
+/// The shortest prefix of each of `ids`, at least `min` characters, that no other of them shares.
+pub fn shortest_unique_prefixes(ids: [TorrentId], min: u64) -> Vec<str> {
+    let order: Vec<u64> = [i for i in 0..ids.len]
+    order.sort_by { a, b => ids[a].cmp(ids[b]) }
+    let shared: Vec<u64> = [0 for _ in 0..ids.len]
+    // In order, the IDs that share the most with one are the nearest before and after it that differ.
+    let first: u64 = 0
+    let before: u64 = 0
+    for next in 1..order.len() + 1 {
+        if next < order.len() && ids[order[next]] == ids[order[first]] { continue }
+        let after = if next < order.len() { shared_digits(ids[order[first]], ids[order[next]]) } else { 0 }
+        for i in first..next { shared[order[i]] = std.num.max<u64>(before, after) }
+        first = next
+        before = after
+    }
+    [prefix_past(ids[i], shared[i], min) for i in 0..ids.len]
+}
+
+fn prefix_past(id: TorrentId, shared: u64, min: u64) -> str { id.hex()[0..std.num.min<u64>(std.num.max<u64>(shared + 1, min), 40)].clone() }
+
+/// How many hex digits `a` and `b` begin with alike.
+fn shared_digits(a: TorrentId, b: TorrentId) -> u64 {
+    for i in 0..20u64 { if a.bytes[i] != b.bytes[i] { return if a.bytes[i] >> 4 == b.bytes[i] >> 4 { i * 2 + 1 } else { i * 2 } } }
+    40
+}
+
+pub fn invalid_ref(input: str, why: str) -> Error {
+    let message = if std.text.contains(input, ":") {
+        "a URL is not a torrent reference unless it is a magnet link or an http or https URL"
+    } else {
+        "${core.text.quoted(input)} is not a torrent reference: $why"
+    }
+    Error.new(.InvalidRef, message).hinted("pass an ID from `torrential search`, a magnet link, a .torrent file, or a .torrent URL")
+}

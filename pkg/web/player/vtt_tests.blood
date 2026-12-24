@@ -1,0 +1,18 @@
+namespace web.vtt
+
+fn only(text: str) -> Vec<Cue> {
+    let p = Parser {}
+    let cues = p.feed(text)
+    if p.finish() is .Some(c) { cues.push(c) }
+    cues
+}
+
+test "a cue goes back to WebVTT text with its styles and its escaped characters" {
+    let cues = only("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n<i>Tom &amp; Jerry</i> are <b>back</b>\nfor 2 &lt; 3 days\n")
+    assert cues[0].markup() == "<i>Tom &amp; Jerry</i> are <b>back</b>\nfor 2 &lt; 3 days"
+}
+
+test "a run in two styles keeps both" {
+    let cues = only("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n<i><u>Quiet</u></i>\n")
+    assert cues[0].markup() == "<i><u>Quiet</u></i>"
+}

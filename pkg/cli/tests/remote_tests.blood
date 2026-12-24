@@ -1,0 +1,192 @@
+/// torrential on one machine driving the engine on another: two homes on this machine, the second's engine reached by
+/// its address on the home network, as another machine reaches it. They fail on a machine that has no such address.
+namespace cli.tests
+
+fn Home.jobs(h: Home) -> Vec<str> needs { std.sys.Process } { each(h.doc("status"), "jobs", "id") }
+
+fn has(ids: Vec<str>, id: str) -> bool { ids.any({ i => i == id }) }
+
+/// The home of a server, whose engine has a port of its own, since macOS lets a second engine take 127.0.0.1 on a port
+/// another holds on every address, and these tests run at once.
+fn a_server() -> Home needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let server = Home.fake("100GiB")?
+    server.set(daemon.hooks.HTTP_PORT, "0")
+    put(server.config(), "downloads:\n  dir: '${server.dl()}'\n") ?? ()
+    server
+}
+
+fn a_laptop() -> Home needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let laptop = Home.fake("")?
+    laptop.set(daemon.hooks.HTTP_PORT, "0")
+    laptop
+}
+
+/// Pairs `laptop` with `server` by the link `devices add` prints. Answers the server's address on the home network, and
+/// what `connect` printed.
+fn pair(server: Home, laptop: Home) -> (str, std.json.Value) needs { std.sys.Process } {
+    let offer = server.doc("devices add")
+    let lan = at(offer, "offer.lan_address")
+    // This needs an address on a home network.
+    assert lan.starts_with("http://")
+    (lan.clone(), laptop.doc("connect $lan/pair#${at(offer, "offer.code")}"))
+}
+
+const TV_CAPS: str = r#"<caps><categories><category id="5000" name="TV" /></categories></caps>"#
+
+test "connect drives the engine on another machine and never starts one here" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let server = a_server()?
+        defer (move server).close()
+        let laptop = a_laptop()?
+        defer (move laptop).close()
+        let (lan, connected) = pair(server, laptop)
+        assert (at(connected, "engine"), at(connected, "address")) == ("remote", lan.clone())
+        let device = at(connected, "device")
+        assert at(server.json("devices")?, "devices.0.id") == device
+        assert std.sys.Fs.stat(laptop.path("th/state/remotes.json"))?.mode & 0o777 == 0o600
+
+        assert lines(laptop.say("search arch linux")?.out)[1].starts_with("9b5212\t")
+        assert at(laptop.json("get 9b5212")?, "reply.job.id") == ARCH
+        assert has(server.jobs(), ARCH)
+        assert at(laptop.json("status 9b5212")?, "jobs.0.id") == ARCH
+        assert [at(laptop.json("engine status")?, key) for key in ["engine", "address", "device", "log"]] == ["running", lan.clone(), device.clone(), "-"]
+
+        for (line, message) in [
+            ("play 9b5212", "torrential play opens a player on this machine, which plays from this machine's engine alone"),
+            ("engine stop", "torrential engine stop stops the engine on this machine"),
+            ("devices", "only the machine that runs the engine can list, add, or remove devices"),
+            ("get 9b5212 --dir ${laptop.path("elsewhere")}", "only the machine that runs the engine can choose the folder a download goes to"),
+        ] {
+            let (code, kind, said) = laptop.refused(line)
+            assert (code, kind) == (6, "local_only") && said.starts_with(message)
+        }
+
+        let indexer = Site.web()?
+        indexer.answers([route("/torznab/api?t=caps&apikey=k3y", ok_text(TV_CAPS))])
+        let added = indexer.during({ => laptop.ask("indexers add ${indexer.base()}/torznab/api --key k3y --name romania --json") })
+        indexer.close()
+        assert at(added.json()?, "indexers.0.check.state") == "answers"
+        assert at(server.json("indexers")?, "indexers.0.name") == "romania"
+        let config = text_at(server.config())
+        assert config.contains("    - name: romania\n") && config.contains("      api_key: k3y\n")
+
+        assert at(laptop.json("rm 9b5212")?, "changes.0.id") == ARCH
+        assert !has(server.jobs(), ARCH)
+
+        let (ip, port) = core.text.split_once(core.text.after(lan, "http://") ?? "", ":") ?? ("", "")
+        let address = daemon.wire.Address { tls: false, host: ip.clone(), port: (core.text.parse_u32(port) ?? 0).to_u16() }
+        let stranger: Option<daemon.wire.Answer> = try daemon.wire.post(address, std.text.repeat("7", 64), daemon.wire.Client { version: "0.1.0", wire: core.WIRE_VERSION }, core.Request.Hello, 10 * S)
+        let status = match move stranger { .Some(.Status(code)) => code.to_u64(), .Some(.Frames(reader)) => { reader.close(); 200 }, .None => 0 }
+        assert status == 401
+
+        assert server.say("engine stop")?.code == 0
+        let (code, kind, said) = laptop.refused("status")
+        assert (code, kind) == (6, "daemon_unavailable") && said.starts_with("cannot reach the engine at $lan")
+        assert !there(laptop.token_file())
+
+        assert at(laptop.json("connect --local")?, "engine") == "local"
+        assert at(laptop.json("indexers")?, "indexers") == "[]"
+        assert !has(laptop.jobs(), ARCH)
+        assert there(laptop.token_file())
+    }
+}
+
+/// The made-up engine downloads nothing to disk, so the subtitle the server holds is written first.
+test "pull copies a finished download from the engine on another machine, and again changes nothing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let server = a_server()?
+        defer (move server).close()
+        let laptop = a_laptop()?
+        defer (move laptop).close()
+        let (code, kind, said) = laptop.refused("pull 4c1e9a")
+        assert (code, kind) == (6, "not_paired")
+        assert said.starts_with("torrential pull copies a download from an engine on another machine")
+
+        let _ = pair(server, laptop)
+        let bytes: Vec<u8> = [(n % 251).to_u8() for n in 0..50176u64]
+        put_bytes("${server.dl()}/night_of_the_living_dead/night_of_the_living_dead.srt", bytes)?
+        assert laptop.say("search night of the living dead")?.code == 0
+        assert laptop.say("get 4c1e9a --files *.srt")?.code == 0
+        assert laptop.say("wait 4c1e9a")?.code == 0
+        let into = laptop.path("pulled")
+        let path = "$into/night_of_the_living_dead/night_of_the_living_dead.srt"
+        assert at(laptop.json("pull 4c1e9a --dir $into")?, "files") == "[{\"path\":\"$path\",\"size\":50176,\"resumed_at\":0}]"
+        assert std.sys.Fs.read(path)? == bytes
+        assert at(laptop.json("pull 4c1e9a --dir $into")?, "files.0.resumed_at") == "50176"
+    }
+}
+
+test "a damaged state file is described in the words of 0.8.1" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !asked_for() { return }
+        let home = Home.fake("")?
+        defer (move home).close()
+        home.set("CLAUDECODE", "1")
+        home.write_config("updates: notify\n")?
+        let run = home.say("status")?
+        assert run.code == 0
+        put("${home.state()}/update.json", "{broken")?
+        assert home.say("status")?.err.ends_with(" cannot read ${home.state()}/update.json: key must be a string at line 1 column 2\n")
+        std.sys.Fs.remove("${home.state()}/update.json")?
+        for (file, text, why) in [
+            ("engine-token", "{\"port\":70000,\"token\":\"a\"}", "invalid value: integer `70000`, expected u16 at line 1 column 13"),
+            ("remotes.json", "{\"using\":null}", "missing field `paired` at line 1 column 14"),
+            ("remotes.json", "{\"using\":\"ftp://x\",\"paired\":[]}", "ftp://x is not an address: torrential speaks http and https, not ftp at line 1 column 18"),
+        ] {
+            let path = "${home.state()}/$file"
+            let kept = text_at(path)
+            put(path, text)?
+            assert lines(home.say("engine status")?.err)[0] == "error[state_corrupt]: cannot read $path: $why"
+            if kept == "" { std.sys.Fs.remove(path)? } else { put(path, kept)? }
+        }
+    }
+}
+
+/// What `tailscale status --json` prints on a machine named box.
+const TAILSCALE: str = r#"{"BackendState":"Running","Self":{"DNSName":"box.tail1234.ts.net.","TailscaleIPs":["100.101.102.103"]}}"#
+
+/// The status line the engine at `ip` answers a paired device that asks for `/api/jobs` by the name `host`.
+fn asked_by_name(ip: std.sys.Ipv4Addr, port: u16, host: str, token: str) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let came: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.v4(ip, port), .None)
+    if move came is .Some(fd) {
+        std.sys.Net.send(fd, std.bytes.of_str("GET /api/jobs HTTP/1.1\r\nHost: $host:$port\r\nCookie: torrential_device=$token\r\nConnection: close\r\n\r\n")) ?? ()
+        while (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) > 0 {}
+        std.sys.Net.close(move fd) ?? ()
+    }
+    lines(std.text.from_utf8_lossy(got.view_of()))[0].clone()
+}
+
+test "an engine starts without waiting for a slow tailscale, and judges who asks by name once it has answered" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, host.Calls } {
+        if !asked_for() { return }
+        let server = a_server()?
+        defer (move server).close()
+        let laptop = a_laptop()?
+        defer (move laptop).close()
+        let lan = pair(server, laptop).0
+        let token = at(read_json(text_at(laptop.path("th/state/remotes.json")))?, "paired.0.token")
+        let (ip, port) = core.text.split_once(core.text.after(lan, "http://") ?? "", ":") ?? ("", "")
+        let to = std.sys.Ipv4Addr.parse(ip)?
+        let port = (core.text.parse_u32(port) ?? 0).to_u16()
+
+        assert server.say("engine stop")?.code == 0
+        let said = server.path("tailscale-said")
+        let bin = server.stub("tailscale", "sleep 2\n: > '$said'\necho '$TAILSCALE'")?
+        server.set("PATH", "$bin:${std.sys.Env.var("PATH") ?? ""}")
+        assert server.say("status")?.code == 0
+        // This machine is answered at once.
+        assert !there(said)
+        let (friend, stranger, address) = scope {
+            let friend = fork { asked_by_name(to, port, "box.tail1234.ts.net", token) }
+            let stranger = fork { asked_by_name(to, port, "rebound.example", token) }
+            let address = fork { asked_by_name(to, port, ip, token) }
+            (friend.join_ok(), stranger.join_ok(), address.join_ok())
+        }
+        assert there(said)
+        assert (friend, stranger, address) == ("HTTP/1.1 200 OK\r", "HTTP/1.1 403 Forbidden\r", "HTTP/1.1 200 OK\r")
+        assert at(server.doc("devices add"), "offer.tailnet_address") == "http://box.tail1234.ts.net:$port"
+    }
+}

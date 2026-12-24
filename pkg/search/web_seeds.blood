@@ -1,0 +1,157 @@
+/// Web seeds to add to a torrent's own, so that every file has a source that serves all of it.
+namespace search
+
+/// One item's lookup of its servers, begun with a `.torrent` fetch at `asked`.
+@derive(Eq, Show)
+struct Servers { identifier: str, asked: u64, taken: bool = false, state: ServersState = .Asked }
+
+@derive(Eq, Show)
+enum ServersState { Asked, Asking, Named(Result<Vec<str>, core.Error>) }
+
+/// Lookups begun with a `.torrent` fetch whose download has not started yet.
+const SERVERS_KEPT: u64 = 8
+/// How long a lookup's answer is used for a download that starts after it.
+const SERVERS_FOR: u64 = 60_000_000_000
+const SERVERS_WITHIN: u64 = 20_000_000_000
+const SEEDS_WITHIN: u64 = 20_000_000_000
+
+/// Leaves archive.org to be asked for `item`'s servers, for a download of it that may start soon.
+fn Search.ask_servers(s: Search, item: archive_org.Item) needs { std.sys.Clock } {
+    let asked = std.sys.Clock.now()
+    s.servers.with { mut kept => keep_servers(mut kept, Servers { identifier: item.identifier.clone(), asked }) }
+    let _ = s.later(.Servers { item: item.clone(), asked })
+}
+
+fn keep_servers(mut kept: Vec<Servers>, new: Servers) {
+    kept.retain { x => x.taken || x.identifier != new.identifier }
+    let waiting: u64 = 0
+    for x in kept { if !x.taken { waiting += 1 } }
+    if waiting >= SERVERS_KEPT { if kept.find_index({ x => !x.taken }) is .Some(i) { let _: Option<Servers> = try kept.remove(i) } }
+    kept.push(new.clone())
+}
+
+fn Search.name_servers(s: Search, item: archive_org.Item, asked: u64) needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    if !s.set_servers(item.identifier, asked, .Asking) { return }
+    let named: Result<Vec<str>, core.Error> = try { mirrors_of(item)? }
+    let _ = s.set_servers(item.identifier, asked, .Named(named))
+}
+
+/// False when no one waits for that lookup any more.
+fn Search.set_servers(s: Search, identifier: str, asked: u64, state: ServersState) -> bool {
+    s.servers.with { mut kept =>
+        let found = false
+        for i in 0..kept.len() {
+            if kept[i].identifier == identifier && kept[i].asked == asked {
+                kept[i].state = state.clone()
+                found = true
+            }
+        }
+        found
+    }
+}
+
+fn mirrors_of(item: archive_org.Item) -> Vec<str> needs { Web, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let body: Result<Vec<u8>, FetchError> = try { fetch(Ask { url: item.metadata.clone(), cap: 16 << 20, until: std.sys.Clock.now() + SERVERS_WITHIN })? }
+    let why = match body {
+        .Err(e) => e.reason(),
+        .Ok(body) => {
+            let seeds: Result<Vec<str>, Unread> = try { archive_org.mirrors(body, item)? }
+            match seeds { .Ok(seeds) => return seeds.clone(), .Err(e) => e.why.clone() }
+        }
+    }
+    fail core.Error.new(.FetchFailed, "archive.org did not name the servers of ${item.identifier}: $why")
+}
+
+/// A lookup of web seeds to make.
+@derive(Eq, Show)
+pub enum SeedLookup {
+    /// The servers of an archive.org item, `asked` for with its `.torrent` when that was lately.
+    Servers { item: archive_org.Item, asked: Option<u64> },
+    /// Where each of `web_seeds` redirects `file` to.
+    Redirects { file: str, web_seeds: Vec<str> },
+}
+
+/// How to look up web seeds that serve every file of a torrent, to add to its own. A web seed can answer each file
+/// with a redirect to a server that holds it, as archive.org's download URL does, and libtorrent turns each
+/// redirect into a web seed that has only that file, so a piece that spans two files has no source. archive.org
+/// names the servers of a torrent that downloads from it, unless the archive.org source is disabled. For any other
+/// torrent, the seeds are the folders its web seeds redirect `file` to, where `file` is one of its several files as
+/// a path that starts with the torrent's name. None when there is nothing to ask.
+pub fn Search.seeds_for(s: Search, name: str, file: Option<str>, web_seeds: Vec<str>) -> Option<SeedLookup> needs { std.sys.Clock } {
+    for source in s.sources_now().enabled {
+        if source.adapter == Adapter.ArchiveOrg {
+            if archive_org.item(source.base, name, web_seeds) is .Some(item) { return .Some(.Servers { item: item.clone(), asked: s.take_servers(item.identifier) }) }
+        }
+    }
+    let path: str = file ?? return .None
+    if !web_seeds.any({ seed => redirect.request(seed, path).is_some() }) { return .None }
+    .Some(.Redirects { file: path.clone(), web_seeds: web_seeds.clone() })
+}
+
+/// The lookup of an item's servers begun lately with its `.torrent` fetch, taken so a later download asks again.
+fn Search.take_servers(s: Search, identifier: str) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    s.servers.with { mut kept => take_kept(mut kept, identifier, now) }
+}
+
+fn take_kept(mut kept: Vec<Servers>, identifier: str, now: u64) -> Option<u64> {
+    let i: u64 = kept.find_index({ x => !x.taken && x.identifier == identifier }) ?? return .None
+    if now - kept[i].asked >= SERVERS_FOR {
+        let _: Option<Servers> = try kept.remove(i)
+        return .None
+    }
+    kept[i].taken = true
+    .Some(kept[i].asked)
+}
+
+/// The web seeds `lookup` finds. The servers of an archive.org item asked for with its `.torrent` are not asked for
+/// again.
+pub fn Search.find_seeds(s: Search, lookup: SeedLookup) -> Vec<str> needs { Web, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    match lookup {
+        .Servers { item, asked } => {
+            if asked is .Some(at) { if s.wait_servers(item.identifier, at) is .Some(named) { return named.clone()? } }
+            mirrors_of(item)?
+        }
+        .Redirects { file, web_seeds } => redirected(file, web_seeds),
+    }
+}
+
+/// How far a lookup is. One that no one works on is dropped, since whoever asks then does it.
+fn state_of(mut kept: Vec<Servers>, identifier: str, asked: u64) -> Option<ServersState> {
+    let i: u64 = kept.find_index({ x => x.identifier == identifier && x.asked == asked }) ?? return .None
+    let state = kept[i].state.clone()
+    if !(state is .Asking) { let _: Option<Servers> = try kept.remove(i) }
+    .Some(state)
+}
+
+/// The answer the worker gets. None when it has not begun to ask.
+fn Search.wait_servers(s: Search, identifier: str, asked: u64) -> Option<Result<Vec<str>, core.Error>> needs { std.tasks.Tasks } {
+    loop {
+        let state: Option<ServersState> = s.servers.with { mut kept => state_of(mut kept, identifier, asked) }
+        match state { .Some(.Named(named)) => return .Some(named.clone()), .Some(.Asking) => {} , _ => return .None }
+        let slept: Option<()> = try std.tasks.sleep(std.time.millis(LOOK_EVERY))
+        if slept.is_none() { return .None }
+    }
+}
+
+/// The web seeds that serve the torrent from where its own `web_seeds` redirect `file`, in their order. A seed that
+/// does not answer adds none.
+fn redirected(file: str, web_seeds: Vec<str>) -> Vec<str> needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() + SEEDS_WITHIN
+    let asked: Vec<std.url.Url> = []
+    for seed in web_seeds { if redirect.request(seed, file) is .Some(url) { asked.push(url.clone()) } }
+    let roots: Vec<str> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<Option<str>, std.tasks.NoError>> = []
+        for i in 0..asked.len() { tasks.push(fork { landed(file, asked[i], until) }) }
+        for t in move tasks {
+            if std.tasks.Task.join_ok(move t) is .Some(root) { if !roots.contains(root) && !web_seeds.contains(root) { roots.push(root.clone()) } }
+        }
+    }
+    roots
+}
+
+fn landed(file: str, asked: std.url.Url, until: u64) -> Option<str> needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    let reply: Option<Reply> = try fetch_once(Ask { url: asked.clone(), reach: .Public, landing: true, cap: 0, until })
+    match reply { .Some(r) => redirect.root(file, asked, r.url), .None => .None }
+}

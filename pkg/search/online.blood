@@ -1,0 +1,56 @@
+/// Finds subtitles online for a film or an episode a torrent does not carry subtitles for.
+///
+/// The names in the torrent say what the video is. IMDb's title suggestions turn that into an ID, and each provider
+/// searches by it. A request carries the title, the ID, and for a better match the file's name, size, and hash:
+/// nothing about the person or the machine.
+namespace search
+
+const FIND_WITHIN: u64 = 8_000_000_000
+const SUBTITLE_WITHIN: u64 = 10_000_000_000
+/// A subtitle file is text. A long film's is well under a megabyte.
+const LARGEST_SUBTITLE: u64 = 2 << 20
+/// The names a file may carry are tried in order, and a film has at most a few.
+const TITLES_TRIED: u64 = 3
+
+@derive(Eq, Show)
+pub struct Online { imdb: std.url.Url, opensubtitles: std.url.Url, online: bool }
+
+/// Fails with `usage` when an endpoint is not a URL or names nothing known.
+pub fn Online.new(config: SubtitleConfig) -> Online fails { core.Error } {
+    let names: Vec<str> = config.endpoints.keys()
+    names.sort_by({ a, b => std.text.cmp(a, b) })
+    for name in names {
+        if name != imdb.NAME && name != opensubtitles.NAME {
+            fail core.Error.new(.Usage, "$name is not a subtitle endpoint").hinted("the endpoints are ${imdb.NAME} and ${opensubtitles.NAME}")
+        }
+    }
+    Online {
+        imdb: endpoint(config.endpoints.get(imdb.NAME) ?? imdb.BASE, imdb.NAME)?
+        opensubtitles: endpoint(config.endpoints.get(opensubtitles.NAME) ?? opensubtitles.BASE, opensubtitles.NAME)?
+        online: config.online
+    }
+}
+
+/// Subtitles for `video`. None when IMDb or the provider failed to answer, so asking again later can do better.
+/// Turned off, it answers at once that it found nothing.
+pub fn Online.find(o: Online, video: Video) -> Option<FoundSubtitles> needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    if !o.online { return .Some(FoundSubtitles {}) }
+    let until = std.sys.Clock.now() + FIND_WITHIN
+    let titles = video.titles[0..std.num.min<u64>(video.titles.len(), TITLES_TRIED)]
+    let asked: Result<Option<imdb.Matched>, FetchError> = try { imdb.find(o.imdb, titles, until)? }
+    let matched: imdb.Matched = match asked { .Ok(.Some(m)) => m.clone(), .Ok(.None) => return .Some(FoundSubtitles {}), .Err(_) => return .None }
+    let wanted = SubtitleFor { imdb: matched.id.clone(), episode: matched.title.episode, hash: video.hash, file_name: video.file_name.clone() }
+    let listed: Option<Vec<Subtitle>> = try opensubtitles.search(o.opensubtitles, wanted, until)
+    let subtitles: Vec<Subtitle> = listed ?? return .None
+    .Some(FoundSubtitles { title: .Some(matched.title.clone()), subtitles: best(subtitles, core.Cut.of(video.file_name)) })
+}
+
+/// The bytes of a subtitle a provider listed.
+pub fn Online.fetch(o: Online, subtitle: Subtitle) -> Vec<u8> needs { Web, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let url = web_address(subtitle.url) ?? fail no_subtitle(subtitle, "its address is not a web address")
+    search.fetch(Ask { url, agent: .Browser, cap: LARGEST_SUBTITLE, until: std.sys.Clock.now() + SUBTITLE_WITHIN }) catch { e => fail no_subtitle(subtitle, e.reason()) }
+}
+
+fn no_subtitle(subtitle: Subtitle, reason: str) -> core.Error {
+    core.Error.new(.FetchFailed, "cannot download the subtitle from ${subtitle.source}: $reason").hinted("pick another subtitle, or try again in a moment")
+}

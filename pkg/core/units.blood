@@ -1,0 +1,161 @@
+/// Sizes, rates, and times, as people type them and as every screen writes them.
+namespace core.units
+
+const KIB: f64 = 1024.0
+
+/// Parses `8GiB`, `1.5 GB`, `700MB`, or a plain byte count. IEC units (KiB, MiB, GiB, TiB) are powers
+/// of 1024. SI units (KB, MB, GB, TB) are powers of 1000.
+pub fn parse_size(input: str) -> Option<u64> {
+    let s = core.text.trim(input)
+    let split = std.text.skip_bytes(s, 0, { b => b >= '0' && b <= '9' || b == '.' })
+    let number = match core.text.parse_decimal(s[0..split]) { .Some(n) => n, .None => return .None }
+    let unit = core.text.ascii_lower(core.text.trim(s[split..s.len()]))
+    let multiplier = match unit {
+        "" | "b" => 1.0,
+        "kb" | "k" => 1e3,
+        "mb" | "m" => 1e6,
+        "gb" | "g" => 1e9,
+        "tb" | "t" => 1e12,
+        "kib" => KIB,
+        "mib" => KIB * KIB,
+        "gib" => KIB * KIB * KIB,
+        "tib" => KIB * KIB * KIB * KIB,
+        _ => return .None,
+    }
+    let bytes = number * multiplier
+    if !std.f64.is_finite(bytes) || bytes < 0.0 || bytes > 18446744073709551615.0 { return .None }
+    if bytes > 18446744073709549568.0 { return .Some(0xFFFF_FFFF_FFFF_FFFF) }
+    .Some(std.f64.round(bytes).to_u64())
+}
+
+const UNITS: [str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"]
+
+/// A size in at most three figures, in binary units: `512 B`, `1.5 GiB`, `100 MiB`.
+pub fn size(bytes: u64) -> str {
+    let value = bytes.to_f64()
+    let unit: u64 = 0
+    while std.f64.round(value) >= 1000.0 && unit < 4 {
+        value = value / 1024.0
+        unit += 1
+    }
+    if unit == 0 { return "$bytes B" }
+    let decimals: u64 = if value < 99.95 { 1 } else { 0 }
+    "${std.text.fmt_f64_fixed_ties_even(value, decimals)} ${UNITS[unit]}"
+}
+
+pub fn rate(bytes_per_second: u64) -> str { "${size(bytes_per_second)}/s" }
+
+const MINUTE: u64 = 60
+const HOUR: u64 = 3600
+const DAY: u64 = 86400
+const YEAR: u64 = 31536000
+
+/// How long ago something happened, in its largest unit: `now` under a minute, then `5m`, `3h`, `40d`,
+/// and `2y` from a year.
+pub fn age(seconds: u64) -> str {
+    if seconds < MINUTE { "now" }
+    else if seconds < HOUR { "${seconds / MINUTE}m" }
+    else if seconds < DAY { "${seconds / HOUR}h" }
+    else if seconds < YEAR { "${seconds / DAY}d" }
+    else { "${seconds / YEAR}y" }
+}
+
+/// `age` as a phrase: `just now`, or `5m ago`.
+pub fn ago(seconds: u64) -> str { if seconds < MINUTE { "just now" } else { "${age(seconds)} ago" } }
+
+/// The largest unit that `bytes` is a whole number of, and that number.
+fn whole(bytes: u64) -> Option<(u64, str)> {
+    let units: Vec<(str, u64)> = [
+        ("TiB", 1099511627776), ("TB", 1000000000000), ("GiB", 1073741824), ("GB", 1000000000), ("MiB", 1048576), ("MB", 1000000),
+    ]
+    for u in units {
+        if bytes >= u.1 && bytes % u.1 == 0 { return .Some((bytes / u.1, u.0.clone())) }
+    }
+    .None
+}
+
+/// A limit as people type it: `8 GB` or `50 GiB` when it is a whole number of one unit, and otherwise
+/// like `size`.
+pub fn limit(bytes: u64) -> str { match whole(bytes) { .Some(n) => "${n.0} ${n.1}", .None => size(bytes) } }
+
+/// A size that `parse_size` reads back exactly: `8GB`, `50GiB`, or a byte count.
+pub fn size_text(bytes: u64) -> str { match whole(bytes) { .Some(n) => "${n.0}${n.1}", .None => "$bytes" } }
+
+fn times(a: u64, b: u64) -> Option<u64> { if a > 0xFFFF_FFFF_FFFF_FFFF / b { .None } else { .Some(a * b) } }
+
+/// Parses `100s`, `90`, `5m`, `2h`, `1h30m`, `1h 30m 15s`, or `250ms`, in milliseconds. A bare number is
+/// seconds.
+pub fn parse_duration(input: str) -> Option<u64> {
+    let s = ""
+    for c in input.chars() { if !std.text.is_whitespace(c) { std.text.push_scalar(mut s, c) } }
+    if s.is_empty() { return .None }
+    let total: u64 = 0
+    let i: u64 = 0
+    if core.text.parse_u64(s) is .Some(secs) { return .Some(secs.saturating_mul(1000)) }
+    while i < s.len() {
+        let from = i
+        while i < s.len() && std.text.byte(s, i) >= '0' && std.text.byte(s, i) <= '9' { i += 1 }
+        if i >= s.len() { return .None }
+        let n = match core.text.parse_u64(s[from..i]) { .Some(n) => n, .None => return .None }
+        let unit = std.text.byte(s, i)
+        i += 1
+        if unit == 'm' && i < s.len() && std.text.byte(s, i) == 's' {
+            return if total == 0 && i + 1 == s.len() { .Some(n) } else { .None }
+        }
+        let each: u64 = if unit == 's' { 1 } else if unit == 'm' { MINUTE } else if unit == 'h' { HOUR } else if unit == 'd' { DAY } else { return .None }
+        let more = match times(n, each) { .Some(v) => v, .None => return .None }
+        if more > 0xFFFF_FFFF_FFFF_FFFF - total { return .None }
+        total += more
+    }
+    .Some(total.saturating_mul(1000))
+}
+
+/// Seconds, compactly: `48s`, `16m`, `2h11m`, `3d4h`.
+pub fn duration(secs: u64) -> str {
+    if secs < MINUTE { return "${secs}s" }
+    if secs < HOUR { return "${secs / MINUTE}m" }
+    if secs < DAY {
+        let m = secs % HOUR / MINUTE
+        return if m == 0 { "${secs / HOUR}h" } else { "${secs / HOUR}h${core.text.two(m)}m" }
+    }
+    let h = secs % DAY / HOUR
+    if h == 0 { "${secs / DAY}d" } else { "${secs / DAY}d${h}h" }
+}
+
+/// `1 file`, `2 files`. Every noun counted in output is regular.
+pub fn count(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
+
+/// Seconds below ten minutes, then as `duration` writes it.
+pub fn elapsed(secs: u64) -> str { if secs < 600 { "${secs}s" } else { duration(secs) } }
+
+/// `4:05` or `1:36:12`, as a player shows a time.
+pub fn clock(secs: u64) -> str {
+    let m = secs % HOUR / MINUTE
+    let s = secs % MINUTE
+    if secs >= HOUR { "${secs / HOUR}:${core.text.two(m)}:${core.text.two(s)}" } else { "$m:${core.text.two(s)}" }
+}
+
+/// A Unix time in UTC, as `2026-11-15T09:30:00Z`.
+pub fn timestamp(unix: i64) -> str {
+    let secs = ((unix % 86400) + 86400) % 86400
+    let days = (unix - secs) / 86400
+    let (y, m, d) = civil(days)
+    let year = "$y"
+    while year.len() < 4 { year = "0$year" }
+    let t = secs.to_u64()
+    "$year-${core.text.two(m)}-${core.text.two(d)}T${core.text.two(t / HOUR)}:${core.text.two(t % HOUR / MINUTE)}:${core.text.two(t % MINUTE)}Z"
+}
+
+/// The year, month, and day that `days` after 1970-01-01 falls on.
+fn civil(days: i64) -> (i64, u64, u64) {
+    let z = days + 719468
+    let doe = ((z % 146097) + 146097) % 146097
+    let era = (z - doe) / 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    (y, m.to_u64(), d.to_u64())
+}

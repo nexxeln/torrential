@@ -1,0 +1,137 @@
+/// Answers that send events for as long as the client stays, such as a page that shows the downloads. One task, the herald,
+/// writes to all of them, since each has something to send only now and then.
+namespace daemon.http
+
+/// The events an answer sends, and how it writes them.
+struct Follows { events: daemon.server.JobEvents, form: Form }
+
+@derive(Copy, Eq, Show)
+pub enum Form {
+    /// As a browser reads them.
+    ServerSent,
+    /// As torrential does.
+    Frames,
+}
+
+fn Form.write(f: Form, event: core.Event) -> Vec<u8> { match f { .ServerSent => daemon.web.server_sent(event), .Frames => core.encode_frame(event) } }
+
+/// Has the herald send `events` once the worker is done with the connection, in the streamed answer that begins now.
+pub fn Connection.follow(mut c: Connection, ctx: daemon.Ctx, move events: daemon.server.JobEvents, form: Form) {
+    if std.mem.replace<Option<Follows>>(mut c.follows, .Some(Follows { events, form })) is .Some(old) { old.events.end(ctx) }
+}
+
+/// Sends `event` in the form of those that follow.
+pub fn Connection.tell(mut c: Connection, ctx: daemon.Ctx, event: core.Event) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    c.put(event)
+    let rest = std.mem.replace<std.bytes.Bytes>(mut c.rest, std.bytes.Bytes.new())
+    c.finish(ctx, rest.view_of(), rest.view_range(0, 0))?
+    false
+}
+
+/// Puts `event` in what is left to send.
+fn Connection.put(mut c: Connection, event: core.Event) {
+    if c.follows is .Some(f) {
+        let bytes = f.form.write(event)
+        let rest = std.mem.replace<std.bytes.Bytes>(mut c.rest, std.bytes.Bytes.new())
+        c.frame_into(mut rest, bytes)
+        c.rest = rest
+    }
+}
+
+/// Sends every event there is for a connection that follows them, and says what to wait for then.
+fn Connection.tell_all(mut c: Connection, ctx: daemon.Ctx) -> Pause needs { Serving } fails { Gone } {
+    while c.flush()? {
+        let told: daemon.server.Told = match std.mem.replace<Option<Follows>>(mut c.follows, .None) {
+            .None => return .Over,
+            .Some(f) => {
+                let told = f.events.next(ctx)
+                c.follows = .Some(f)
+                told
+            }
+        }
+        match told {
+            .Over => {
+                c.follow_none(ctx)
+                if c.chunked { c.rest.push_str("0\r\n\r\n") }
+            }
+            .Quiet(until) => {
+                if c.must_close(ctx) { fail Gone {} }
+                return .Wait { writing: false, until }
+            }
+            .Event(event) => {
+                // A device that is removed hears of nothing more.
+                if c.must_close(ctx) { fail Gone {} }
+                c.put(event)
+            }
+        }
+    }
+    .Wait { writing: true, until: NEVER }
+}
+
+fn Connection.follow_none(mut c: Connection, ctx: daemon.Ctx) { if std.mem.replace<Option<Follows>>(mut c.follows, .None) is .Some(f) { f.events.end(ctx) } }
+
+/// Sends events on every connection that `hall` hands over, until the engine stops.
+fn herald(ctx: daemon.Ctx, hall: Hall) needs { Serving } {
+    let opened: Option<std.sys.Poller> = try std.sys.Poll.open()
+    match move opened {
+        .None => daemon.log.say("cannot send events: the system gives no poller"),
+        .Some(poll) => {
+            let waker: Option<std.sys.Waker> = try poll.waker(std.sys.WAKE_TOKEN)
+            match move waker {
+                .Some(waker) => {
+                    let (on_devices, on_hall) = (ctx.devices.bell.hang(waker), hall.streams.hang(waker))
+                    let on_updates: u64 = ctx.hub.with { h => h.updates.bell.hang(waker) }
+                    let rows = Rows.new()
+                    heralding(ctx, hall, mut poll, mut rows)
+                    rows.close(ctx)
+                    ctx.hub.with { h => h.updates.bell.take_down(on_updates) }
+                    hall.streams.take_down(on_hall)
+                    ctx.devices.bell.take_down(on_devices)
+                    waker.release()
+                }
+                .None => {}
+            }
+            std.sys.Poll.close(mut poll) ?? ()
+        }
+    }
+}
+
+fn heralding(ctx: daemon.Ctx, hall: Hall, mut poll: std.sys.Poller, mut rows: Rows) needs { Serving } {
+    let events: Vec<std.sys.PollEvent> = []
+    let (told, checked): (u64, u64) = (0, ctx.devices.bell.count())
+    loop {
+        // Read before the end is looked for, so the last events go out before the connections close.
+        let over = std.tasks.scope_cancelled() || ctx.ended()
+        while move hall.following.try_recv() is .Ok(c) { tell_one(ctx, mut poll, mut rows, move c) }
+        let news: u64 = ctx.hub.with { h => h.updates.bell.count() }
+        if news != told {
+            told = news
+            for at in rows.reading() { match move rows.leave(mut poll, at) { .Some(c) => tell_one(ctx, mut poll, mut rows, move c), .None => {} } }
+        }
+        if over { return }
+        let rung = ctx.devices.bell.count()
+        if rung != checked { checked = rung; rows.sweep(mut poll, ctx) }
+        let _: Option<u64> = try std.sys.Poll.wait_timers(mut poll, mut rows.timers, mut events, .Some(LONGEST_WAIT))
+        for e in events {
+            match rows.woken(e) {
+                .Some(woken) => match move rows.leave(mut poll, woken.0) {
+                    .Some(c) => {
+                        // A client that leaves, or sends more than a request's head, counts as gone.
+                        let here: Option<()> = try c.look(ctx)
+                        if here.is_some() { tell_one(ctx, mut poll, mut rows, move c) } else { c.close(ctx) }
+                    }
+                    .None => {}
+                },
+                .None => {}
+            }
+        }
+    }
+}
+
+fn tell_one(ctx: daemon.Ctx, mut poll: std.sys.Poller, mut rows: Rows, move c: Connection) needs { Serving } {
+    let next: Option<Pause> = try c.tell_all(ctx)
+    match next ?? .Over {
+        .Wait { writing, until } => rows.sit(mut poll, ctx, move c, writing, until),
+        _ => c.close(ctx),
+    }
+}

@@ -1,0 +1,165 @@
+/// The parts that read what a server sent, a piece at a time.
+namespace fetch
+
+test "only addresses on the public internet are public" {
+    for (text, public) in [
+        ("93.184.215.14", true), ("1.1.1.1", true), ("2606:4700:4700::1111", true), ("127.0.0.1", false), ("10.0.0.7", false)
+        ("172.16.4.1", false), ("192.168.1.31", false), ("169.254.169.254", false), ("100.64.0.1", false), ("0.0.0.0", false)
+        ("255.255.255.255", false), ("224.0.0.251", false), ("::1", false), ("::", false), ("fe80::1", false)
+        ("fd12:3456::1", false), ("::ffff:127.0.0.1", false), ("::ffff:93.184.215.14", true)
+        // The edges of the ranges.
+        ("172.15.255.255", true), ("172.31.255.255", false), ("172.32.0.0", true), ("100.63.255.255", true), ("100.127.255.255", false)
+        ("100.128.0.0", true), ("223.255.255.255", true), ("240.0.0.1", false), ("192.0.2.1", false), ("192.0.3.1", true)
+        ("198.51.100.9", false), ("203.0.113.9", false), ("febf::1", false), ("fec0::1", true), ("fc00::1", false), ("ff02::1", false), ("::2", true)
+    ] {
+        assert is_public(std.sys.IpAddr.parse(text)?) == public
+    }
+}
+
+test "a head is read the same however its bytes arrive" {
+    let whole: str = "\r\nHTTP/1.1 206 Partial Content\r\nA: 1\r\nb:2 \t\r\nA: \t3\r\nEmpty:\r\n\r\nbody"
+    for cut in 0..whole.len() {
+        let h = HeadReader {}
+        let _ = read_head(mut h, whole[0..cut])?
+        assert read_head(mut h, whole)?
+        assert h.status == 206 && h.minor == 1 && h.at == whole.len() - 4
+        assert h.headers == [Header { name: "A", value: "1" }, Header { name: "b", value: "2" }, Header { name: "A", value: "3" }, Header { name: "Empty", value: "" }]
+        assert header(h.headers, "a") == .Some("1") && header(h.headers, "c") is .None
+    }
+}
+
+priv fn head_fault(bytes: str) -> str {
+    let h = HeadReader {}
+    try { "${read_head(mut h, bytes)?}" } catch { Error.Connect { fault } => fault.why, e => "$e" }
+}
+
+test "a head has its limits" {
+    let many: str = "HTTP/1.1 200 OK\r\n${"a: b\r\n".repeat(100)}"
+    assert head_fault("$many\r\n") == "true" && head_fault("${many}a: b\r\n\r\n") == "message head is too large"
+    let start: str = "HTTP/1.1 200 OK\r\na: "
+    assert head_fault("$start${"x".repeat(MAX_HEAD)}") == "message head is too large"
+    assert head_fault("$start${"x".repeat(MAX_HEAD)}\r\n\r\n") == "message head is too large"
+    assert head_fault("$start${"x".repeat(400_000)}\r\n\r\n") == "true"
+    // What is not HTTP at all is refused before its line ends.
+    assert head_fault("\x15\x03\x01\x00\x02\x02\x46\x00") == "invalid HTTP version parsed"
+}
+
+test "a head that is not well formed is refused" {
+    for (line, why) in [
+        ("HTTP/1.1", "version"), ("HTTP/1.1x200 OK", "version"), ("HTTP/1.2 200 OK", "version"), ("http/1.1 200 OK", "version")
+        ("HTTP/1.1 20", "status-code"), ("HTTP/1.1 2000 OK", "status-code"), ("HTTP/1.1 2/0 OK", "status-code"), ("HTTP/1.1 2:0 OK", "status-code"), ("HTTP/1.1 200 a\x01b", "status-code")
+        ("HTTP/1.1 200 OK\r\n: x", "header"), ("HTTP/1.1 200 OK\r\nnothing", "header"), ("HTTP/1.1 200 OK\r\na: b\x01c", "header"), ("HTTP/1.1 200 OK\r\na: b\rc", "header")
+    ] {
+        assert head_fault("$line\r\n\r\n") == "invalid HTTP $why parsed"
+    }
+}
+
+test "a connection is kept only by HTTP/1.1, and only when neither side closes it" {
+    for (head, kept) in [("HTTP/1.1 200 OK\r\n", true), ("HTTP/1.0 200 OK\r\n", false), ("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n", false), ("HTTP/1.1 200 OK\r\nConnection: x, Close\r\n", false)] {
+        let h = HeadReader {}
+        assert read_head(mut h, "$head\r\n")? && keeps_alive(h) == kept
+    }
+}
+
+test "an origin is a scheme, a host and a port" {
+    let home = std.url.parse("https://a.example/x")?
+    for (url, same) in [("https://a.example:443/y", true), ("https://A.example/", true), ("http://a.example:443/", false), ("https://a.example:444/", false), ("https://b.example/", false)] {
+        assert same_origin(home, std.url.parse(url)?) == same
+    }
+}
+
+test "a chunked body is read the same however its bytes arrive" {
+    let whole: str = "3\r\nhel\r\n0b ; x=y\r\nlo, world. \r\n0\r\nA: b\r\n\r\nNEXT"
+    for cut in 0..whole.len() {
+        let b = Body { framing: Framing.Chunked }
+        let wire = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        wire.push_str(whole[0..cut])
+        take_body(mut b, mut wire, mut out)?
+        assert is_whole(b) == (cut >= whole.len() - 4)
+        wire.push_str(whole[cut..whole.len()])
+        take_body(mut b, mut wire, mut out)?
+        assert is_whole(b) && std.text.from_utf8_lossy(out.view_of()) == "hello, world. " && std.text.from_utf8_lossy(wire.view_of()) == "NEXT"
+    }
+}
+
+priv fn chunk_fault(bytes: str) -> str {
+    let b = Body { framing: Framing.Chunked }
+    let wire = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    wire.push_str(bytes)
+    try { take_body(mut b, mut wire, mut out)?; "${is_whole(b)}" } catch { Error.Decode { fault } => fault.why.replace("error reading a body from connection: ", ""), e => "$e" }
+}
+
+test "chunks that are not well formed are refused" {
+    for (bytes, why) in [
+        ("5\r\nhelloX\r\n", "Invalid chunk body CRLF")
+        ("5\r\nhelloX\n", "Invalid chunk body CRLF")
+        ("5\r\nhello\rX", "Invalid chunk body CRLF")
+        ("\n", "Invalid chunk size LF")
+        ("5\nhello\r\n", "Invalid chunk size LF")
+        ("\r\n", "Invalid chunk size line: missing size digit")
+        ("-5\r\n", "Invalid chunk size line: missing size digit")
+        ("5 5\r\n", "Invalid chunk size line: Invalid Size")
+        ("0x5\r\n", "Invalid chunk size line: Invalid Size")
+        ("10000000000000000\r\n", "invalid chunk size: overflow")
+        ("0\r\nA: b\n\r\n", "Invalid chunk size LF")
+        ("1;${"x".repeat(20_000)}\r\n", "chunk extensions over limit")
+        ("1;${"x".repeat(20_000)}", "chunk extensions over limit")
+        ("0\r\n${"a: bcdef\r\n".repeat(3000)}\r\n", "chunk trailers bytes over limit")
+        ("${"1;abcdefgh\r\nx\r\n".repeat(3000)}0\r\n\r\n", "chunk extensions over limit")
+        ("ffffffffffffffff\r\nx", "false")
+        ("0\r\n\r\n", "true")
+    ] {
+        assert chunk_fault(bytes) == why
+    }
+}
+
+priv fn packed_with(name: str, bytes: [u8], step: u64, cap: u64) -> str {
+    let how = unpacker([Header { name: "content-encoding", value: name.clone() }])
+    let out: Vec<u8> = []
+    try {
+        let at: u64 = 0
+        while at < bytes.len {
+            let end: u64 = std.num.min<u64>(bytes.len, at + step)
+            unpack(mut how, bytes[at..end], cap, mut out)?
+            at = end
+        }
+        unpack_end(mut how, cap, mut out)?
+        std.text.from_utf8_lossy(out)
+    } catch { Error.Decode { fault } => fault.why, e => "$e" }
+}
+
+test "gzip is unpacked in any pieces, and a cut or bent stream is refused" {
+    let text: str = "hello, hello, hello! ".repeat(40)
+    let packed: Vec<u8> = []
+    let _ = std.compress.gzip.compress_level_into(std.bytes.of_str(text), 6, mut packed)
+    for step in [1u64, 2, 7, 1000] { assert packed_with("gzip", packed, step, 10_000) == text }
+    assert packed_with("gzip", packed, 5, text.len()) == text
+    assert packed_with("gzip", packed, 5, text.len() - 1) == "${Error.TooLarge { cap: text.len() - 1 }}"
+    for cut in 1..packed.len() { assert packed_with("gzip", packed[0..cut], 1000, 10_000) == "unexpected end of file" }
+    let bent: Vec<u8> = packed.clone()
+    bent[packed.len() - 6] ^= 1
+    assert packed_with("gzip", bent, 1000, 10_000) == "corrupt gzip stream does not have a matching checksum"
+    // reqwest ignores what follows the stream.
+    let more: Vec<u8> = packed.clone()
+    for b in b"junk" { more.push(b) }
+    assert packed_with("gzip", more, 1000, 10_000) == text && packed_with("gzip", more, 1, 10_000) == text
+}
+
+test "brotli is unpacked once it is whole, up to the cap" {
+    // Python's brotli.compress(b"hello " * 100).
+    let packed: Vec<u8> = std.enc.hex_decode_vec("1b5702f88d946ede445586966c206f515b1c80411c")?
+    for step in [1u64, 1000] { assert packed_with("br", packed, step, 600) == "hello ".repeat(100) }
+    assert packed_with("br", packed, 1000, 599) == "${Error.TooLarge { cap: 599 }}"
+    assert packed_with("br", packed[0..packed.len() - 1], 1000, 600) == "reached unexpected EOF"
+    assert packed_with("br", [0u8; 40000], 1000, 10) == "${Error.TooLarge { cap: 10 }}"
+}
+
+test "a name nobody knows is described as 0.8.1 does" {
+    if std.os.target() is .Linux {
+        for (e, said) in [(std.sys.DnsError.NotFound { host: "nas" }, "Name does not resolve"), (std.sys.DnsError.TemporaryFailure { host: "nas" }, "Try again")] {
+            assert unresolved(e) is .Connect { fault } && fault.cause == "failed to lookup address information: $said"
+        }
+    }
+}

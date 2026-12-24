@@ -1,0 +1,48 @@
+/// Where a person stopped each film and episode, and which screen keeps that place. A browser tab, a TV, a title play and
+/// `torrential play` all read and save it here.
+///
+/// The last screen to start or resume a video keeps its place. Another screen that plays it on saves nothing until it starts or
+/// resumes again, or until the keeper stops.
+namespace daemon.titles
+
+/// A screen that plays a video and saves where it is.
+@derive(Eq, Show)
+pub enum Screen {
+    /// A browser tab, by the word it made up for the video it plays.
+    Tab(str),
+    /// A cast to a TV, by its number.
+    Cast(u64),
+    /// A player `torrential play` opened, by its number.
+    Player(u64),
+}
+
+/// Where the person stopped `video`, unless they finished it or stopped too near the start.
+pub fn Titles.resume_at(t: Titles, video: core.VideoRef) -> Option<f64> needs { std.sys.Fs } fails { core.Error } { core.resume_at(t.watched(video.title)?, video) }
+
+/// `screen` starts or resumes `video`, so it keeps the place from now on.
+pub fn Titles.start(t: Titles, screen: Screen, video: core.VideoRef) { t.keepers.with { mut k => let _ = k.insert(video.text(), screen.clone()) } }
+
+/// `screen` no longer plays `video`. Of the screens still playing it, the next to save keeps the place.
+pub fn Titles.stop(t: Titles, screen: Screen, video: core.VideoRef) {
+    t.keepers.with { mut k => if k.get_cloned(video.text()) == .Some(screen.clone()) { let _ = k.remove(video.text()) } }
+}
+
+/// Saves where `screen` is in the video if it keeps the place, and answers whether it does. A screen keeps it when it was the
+/// last to start or resume the video, or when no screen that did plays it any more. A place too near the start is not saved.
+pub fn Titles.save(t: Titles, screen: Screen, watched: core.Watched) -> bool needs { std.sys.Fs } fails { core.Error } {
+    let video = watched.video.text()
+    let kept = t.keepers.with { mut k =>
+        match k.get_cloned(video) { .Some(keeper) => keeper == screen, .None => { let _ = k.insert(video.clone(), screen.clone()); true } }
+    }
+    if kept && watched.position > core.WORTH_SAVING {
+        let saved: Result<(), core.Error> = t.shelf.with { mut s => try s.watch(watched) }
+        saved?
+    }
+    kept
+}
+
+/// Forgets where the person stopped `video`, so it plays from the beginning.
+pub fn Titles.forget(t: Titles, video: core.VideoRef) needs { std.sys.Fs } fails { core.Error } {
+    let forgot: Result<(), core.Error> = t.shelf.with { mut s => try s.forget(video) }
+    forgot?
+}

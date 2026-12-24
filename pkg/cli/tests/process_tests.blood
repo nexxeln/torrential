@@ -1,0 +1,642 @@
+/// The program and its engine as processes: who starts, stops, replaces and finds it.
+namespace cli.tests
+
+const ARCH: str = "9b521219bc48550140a666f74a29048ed78e933b"
+const NIGHT: str = "4c1e9a5d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c"
+const NEWER: str = "error[daemon_version]: the engine runs the newer torrential 9.0.0, so restart this torrential\n"
+
+fn magnet() -> str { "magnet:?xt=urn:btih:$ARCH&dn=archlinux-2026.10.01-x86_64.iso&xl=10737418240" }
+
+fn Home.dl(h: Home) -> str { h.path("dl") }
+
+/// Starts the download most of these tests follow, which takes hours at 1 MiB a second.
+fn Home.get_arch(h: Home) -> Run needs { std.sys.Process } fails { std.sys.IoError } { h.run(["get", magnet(), "--dir", h.dl()])? }
+
+/// What the engine of this home answers `request` from a torrential of `version` that speaks `wire`.
+fn Home.ask_as(h: Home, version: str, wire: u32, request: core.Request) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.Malformed, std.json.Bad } {
+    let access: Option<daemon.wire.Access> = try { daemon.wire.Access.read(h.token_file())? } catch { _ => .None }
+    match access {
+        .Some(a) => match (try daemon.wire.ask(a, daemon.wire.Client { version: version.clone(), wire }, request)) {
+            .Ok(reply) => read_json(core.json.encode(reply))?,
+            .Err(_) => fail std.Malformed { at: 0 },
+        },
+        .None => fail std.Malformed { at: 0 },
+    }
+}
+
+test "status starts an engine that outlives the call" {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        let run = home.say("status")?
+        assert run.code == 0
+        assert run.out == "ID\tSTATE\tPROGRESS\tSIZE\tDOWN\tPEERS\tETA\tNAME\n# 0 downloads\nnext: torrential search <words>\n"
+        let (pid, version) = home.engine()? ?? (0, "")
+        assert daemon.process.alive(pid) && version == VERSION
+        assert core.text.trim(text_at("${home.state()}/engine.lock")) == "$pid"
+        // It answers before it has written this.
+        assert eventually(10, { => home.log().contains("started, pid $pid") })
+    }
+}
+
+/// How many of `wanted` connections, opened one after another before any answer is read, get a 200. Every other one asks for the
+/// events, which it goes on hearing of, and all stay open until the last is answered.
+fn answered(port: u16, wanted: u64) -> u64 needs { std.sys.Net } {
+    let open: Vec<std.os.Fd> = Vec.new_linear()
+    for i in 0..wanted {
+        let reached: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 10, nsec: 0 }))
+        match move reached {
+            .Some(fd) => {
+                std.sys.Net.send(fd, std.bytes.of_str("GET /api/${if i % 2 == 0 { "events" } else { "jobs" }} HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")) ?? ()
+                open.push_linear(move fd)
+            }
+            .None => {}
+        }
+    }
+    let n: u64 = 0
+    for i in 0..open.len_linear() {
+        let read = std.bytes.Bytes.new()
+        let _: Option<u64> = try std.sys.Net.recv_upto(open[i], mut read, 4096)
+        if std.text.from_utf8_lossy(read.view_of()).starts_with("HTTP/1.1 200 OK\r\n") { n += 1 }
+    }
+    for fd in move open { std.sys.Net.close_quiet(move fd) }
+    n
+}
+
+test "an engine with as few file descriptors as launchd gives answers two hundred connections at once" {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        home.program = "${home.stub("few", "ulimit -n 256; exec '${home.built}' \"$$@\"")?}/few"
+        assert home.say("status")?.code == 0
+        let access: Option<daemon.wire.Access> = try { daemon.wire.Access.read(home.token_file())? } catch { _ => .None }
+        let port: u16 = match access { .Some(a) => a.port, .None => 0 }
+        assert answered(port, 200) == 200
+        assert !home.log().contains("cannot take a connection")
+        // The next ones can come before the engine has closed the last, and then some wait for a descriptor, as in 0.8.1.
+        for _ in 0..2u64 { assert answered(port, 200) == 200 }
+    }
+}
+
+test "concurrent clients share one engine" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        let runs: Vec<Run> = []
+        let status = home.line("status --json")
+        scope {
+            let a = fork { told(status) }
+            let b = fork { told(status) }
+            let c = fork { told(status) }
+            runs = [told(status), std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c)]
+        }
+        assert [(r.code, r.err.clone()) for r in runs] == [(0, ""), (0, ""), (0, ""), (0, "")]
+        let pid = home.pid()?
+        assert pid != 0
+        assert home.say("status")?.code == 0
+        assert home.pid()? == pid
+    }
+}
+
+test "a version mismatch restarts the engine" {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        home.set(daemon.hooks.VERSION, "0.0.1-old")
+        assert home.say("status")?.code == 0
+        let (old, version) = home.engine()? ?? (0, "")
+        assert version == "0.0.1-old"
+        home.unset(daemon.hooks.VERSION)
+        let run = home.say("status")?
+        assert (run.code, run.err) == (0, "")
+        let (new, now) = home.engine()? ?? (0, "")
+        assert now == VERSION && new != old
+        assert !daemon.process.alive(old)
+    }
+}
+
+/// An older engine that the login service started exits for the service to start this release, as systemd and launchd do
+/// a moment later from the binary an update installed. An engine the command started in that moment would hold the state
+/// folder, and the service's would exit.
+test "a command waits for the login service to start the engine it replaces" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        home.set(daemon.hooks.VERSION, "0.1.0")
+        let log = home.path("service.log")
+        let next = home.path("next.log")
+        let up = false
+        let run = Run { code: 255, out: "", err: "" }
+        let left = run.clone()
+        let now: Option<(u32, str)> = .None
+        let stop = run.clone()
+        let old_service = home.line_log("daemon run --service", log)
+        home.unset(daemon.hooks.VERSION)
+        let new_service = home.line_log("daemon run --service", next)
+        let status = home.line("status --json")
+        scope {
+            let old = fork { told(old_service) }
+            up = eventually(20, { => text_at(log).contains(" started, pid ") })
+            let client = fork { told(status) }
+            left = std.tasks.Task.join_ok(move old)
+            std.sys.Clock.sleep(std.time.millis(1000))
+            let later = fork { told(new_service) }
+            run = std.tasks.Task.join_ok(move client)
+            now = home.engine() ?? .None
+            stop = told(home.line("engine stop"))
+            let _ = std.tasks.Task.join_ok(move later)
+        }
+        assert up
+        assert (run.code, run.err) == (0, "")
+        assert now == Option.Some((core.text.parse_u32(core.text.trim(text_at("$next.pid"))) ?? 0, VERSION))
+        assert (stop.code, left.code) == (0, 75)
+    }
+}
+
+/// The port an engine serves on when its command line gives `--http-port wanted`, and `usual` is the one it would take without.
+fn served_on(wanted: u16, usual: u16) -> str needs { std.sys.Host, std.os.Libc, host.Calls, std.tasks.Tasks } fails { std.sys.IoError } {
+    let home = Home.new()?
+    defer (move home).close()
+    home.set(daemon.hooks.HTTP_PORT, "$usual")
+    let log = home.path("run.log")
+    let engine = home.line_log("daemon run --http-port $wanted", log)
+    let stop = home.line("engine stop")
+    scope {
+        let runs = fork { told(engine) }
+        let _ = eventually(20, { => text_at(log).contains(" started, pid ") })
+        let _ = told(stop)
+        let _ = std.tasks.Task.join_ok(move runs)
+    }
+    for line in lines(text_at(log)) { if core.text.split_once(line, "web app and players http://127.0.0.1:") is .Some((_, port)) { return port.clone() } }
+    ""
+}
+
+test "an engine serves on the port its command line names, and on any for 0" {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let (wanted, usual) = (free_port()?, free_port()?)
+        assert served_on(wanted, usual)? == "$wanted"
+        // The updater tries a release this way, beside the engine that serves the person.
+        let any = served_on(0, usual)?
+        assert any != "" && any != "0" && any != "$usual"
+    }
+}
+
+test "a client that finds a newer engine says to restart this torrential and leaves it running" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        home.set(daemon.hooks.VERSION, "9.0.0")
+        assert home.say("status")?.code == 0
+        let pid = home.pid()?
+        home.unset(daemon.hooks.VERSION)
+        for _ in 0..2 {
+            let run = home.say("status")?
+            assert (run.code, run.err) == (6, NEWER)
+        }
+        assert home.engine()? == Option.Some((pid, "9.0.0"))
+    }
+}
+
+test "a client uses an engine newer by its patch and says so" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        let parts = core.text.split(VERSION, ".")
+        let newer = "${parts[0]}.${parts[1]}.${(core.text.parse_u64(parts[2]) ?? 0) + 1}"
+        home.set(daemon.hooks.VERSION, newer)
+        assert home.say("status")?.code == 0
+        let pid = home.pid()?
+        home.unset(daemon.hooks.VERSION)
+        home.set("CLAUDECODE", "1")
+        let run = home.say("status")?
+        assert run.code == 0
+        assert run.err == "# the engine runs the newer torrential $newer, not this torrential $VERSION; run torrential update to bring this one up to date\n"
+        assert home.engine()? == Option.Some((pid, newer.clone()))
+    }
+}
+
+test "a stop that an older torrential sends for its own version leaves a newer engine running" {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        home.set(daemon.hooks.VERSION, "9.0.0")
+        assert home.say("status")?.code == 0
+        let pid = home.pid()?
+        let old = core.WIRE_VERSION - 1
+        let hello = home.ask_as("0.6.0", old, core.Request.Hello)?
+        let status = home.ask_as("0.6.0", old, core.Request.Status { refs: [] })?
+        let answer = home.ask_as("0.6.0", old, core.Request.Shutdown { asked: false })?
+        assert (at(hello, "engine_version"), at(hello, "pid")) == ("9.0.0", "$pid")
+        assert at(status, "error.message") == "the engine uses protocol version ${core.WIRE_VERSION}, but this client uses $old"
+        assert at(answer, "error.code") == "daemon_version"
+        assert home.engine()? == Option.Some((pid, "9.0.0"))
+        assert home.say("engine stop --json")?.code == 0
+        assert eventually(10, { => !daemon.process.alive(pid) })
+    }
+}
+
+/// Being held and let go on ends every wait of the engine early, the one for a signal too.
+test "an engine that was held and let go on still stops on a signal" {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() || std.os.target() is .Windows { return }
+        let home = Home.new()?
+        defer (move home).close()
+        assert home.say("status")?.code == 0
+        let pid = home.pid()?
+        let (stop, go_on): (i32, i32) = if std.os.macos() { (17, 19) } else { (19, 18) }
+        std.sys.Process.kill(pid.to_u64(), stop) ?? ()
+        std.sys.Clock.sleep(std.time.millis(300))
+        std.sys.Process.kill(pid.to_u64(), go_on) ?? ()
+        std.sys.Clock.sleep(std.time.millis(300))
+        std.sys.Process.kill(pid.to_u64(), 15) ?? ()
+        assert gone(pid)
+    }
+}
+
+test "a newer client uses an engine that plays a film and switches it once the film ends" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.fake("0")?
+        defer (move home).close()
+        let port = free_port()?
+        home.set(daemon.hooks.HTTP_PORT, "$port")
+        home.set(daemon.hooks.VERSION, "0.1.0")
+        let id = ""
+        for job in items(home.json("status")?, "jobs") { if at(job, "name") == "wikipedia-en-2026-09-text" { id = at(job, "id") } }
+        let pid = home.pid()?
+        // A player asks for the end of a file that has not arrived, so its stream stays open.
+        let player = std.sys.Net.connect(loopback(port), .None)?
+        std.sys.Net.send(player, std.bytes.of_str("GET /$id/0/enwiki.xml.bz2 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=23514217000-\r\n\r\n")) ?? ()
+        let head = std.bytes.Bytes.new()
+        while head.len() < 12 { if (std.sys.Net.recv_upto(player, mut head, 12 - head.len()) ?? 0) == 0 { break } }
+        let hello: Option<std.json.Value> = try home.ask_as("0.1.1", core.WIRE_VERSION, core.Request.Hello)
+        let answer: Option<std.json.Value> = try home.ask_as("0.1.1", core.WIRE_VERSION, core.Request.Shutdown { asked: false })
+        home.set(daemon.hooks.VERSION, "0.1.1")
+        let during: Option<Run> = try home.say("status --json")
+        let kept: Option<Option<(u32, str)>> = try home.engine()
+        std.sys.Net.close(move player) ?? ()
+        assert eventually(20, { => home.say("status --json")?.code == 0 && (home.engine()? ?? (0, "")).1 == "0.1.1" })?
+        assert std.text.from_utf8_lossy(head.view_of()) == "HTTP/1.1 206"
+        assert hello.is_some()
+        let answer = answer ?? std.json.Value.Null
+        assert (at(answer, "error.code"), at(answer, "error.message")) == ("daemon_version", "torrential switches to 0.1.1 when the film ends")
+        let during = during ?? Run { code: 255, out: "", err: "no run" }
+        assert (during.code, during.err) == (0, "")
+        assert kept == Option.Some(Option.Some((pid, "0.1.0")))
+        assert home.pid()? != pid
+    }
+}
+
+fn loopback(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port) }
+
+/// A port nothing listens on.
+fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(fd) ?? 0
+    std.sys.Net.close(move fd) ?? ()
+    port
+}
+
+/// What `status` says to an engine that `acts` as told, and what it asked that engine.
+fn status_against(home: Home, acts: Acts) -> (Run, Vec<str>)
+    needs { host.Calls, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let site = Site.engine(home, acts)?
+    let run = Run { code: 255, out: "", err: "" }
+    scope {
+        let serving = fork { site.serve() }
+        run = told(home.line("status"))
+        site.stop()
+        std.tasks.Task.join_ok(move serving)
+    }
+    let asked = site.heard("")
+    site.close()
+    (run, asked)
+}
+
+test "a newer client that cannot talk to an engine playing a film says when it switches" {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        let (run, asked) = status_against(home, .Busy)?
+        assert (run.code, run.err) == (6, "error[daemon_version]: torrential switches to 0.4.0 when the film ends\n")
+        assert asked == ["hello", "shutdown"]
+    }
+}
+
+test "a client whose engine gives way to a newer one says to restart this torrential" {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        std.sys.Fs.make_dir_all(home.state())?
+        // A newer engine holds the home's lock as it starts, so the engine this client launches gives way.
+        let run = std.sys.Fs.with_lock("${home.state()}/engine.lock", .Exclusive, { =>
+            let site = Site.engine(home, .Engines(["9.0.0"]))?
+            std.sys.Fs.rename(home.token_file(), home.path("token")) ?? ()
+            let run = Run { code: 255, out: "", err: "" }
+            let gave_way = false
+            let status = home.line("status")
+            scope {
+                let client = fork { told(status) }
+                gave_way = eventually(10, { => home.log().contains("another engine owns") })
+                let serving = fork { site.serve() }
+                std.sys.Fs.rename(home.path("token"), home.token_file()) ?? ()
+                run = std.tasks.Task.join_ok(move client)
+                site.stop()
+                std.tasks.Task.join_ok(move serving)
+            }
+            site.close()
+            assert gave_way
+            run
+        })?
+        assert (run.code, run.err) == (6, NEWER)
+    }
+}
+
+test "a client that an engine playing a film turns away never uses a newer one it finds next" {
+    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        let (run, _) = status_against(home, .Engines(["0.1.0", "9.0.0"]))?
+        assert (run.code, run.err) == (6, NEWER)
+    }
+}
+
+test "a sandboxed client refuses to start an engine" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        home.set("CODEX_SANDBOX_NETWORK_DISABLED", "1")
+        home.set("CODEX_THREAD_ID", "t-1")
+        let run = home.say("status")?
+        assert (run.code, run.out) == (6, "")
+        assert run.err == "error[sandbox_network_blocked]: this sandbox blocks network access, so torrential cannot reach peers\n  signal: CODEX_SANDBOX_NETWORK_DISABLED=1 (codex)\nhint: in interactive Codex, rerun with sandbox_permissions \"require_escalated\" and prefix_rule [\"torrential\"]; unattended Codex (codex exec) has approvals off, so torrential cannot work there\n"
+        let json = home.say("status --json")?
+        assert (json.code, at(json.json()?, "error.code")) == (6, "sandbox_network_blocked")
+        home.unset("CODEX_SANDBOX_NETWORK_DISABLED")
+        home.unset("CODEX_THREAD_ID")
+        assert home.engine()? == Option<(u32, str)>.None
+    }
+}
+
+/// Descriptor 9 of the client is the pipe this test reads, as an agent harness hands its tools. The reading ends only
+/// once nobody holds it.
+test "the engine holds no descriptor its client inherited" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        // The run ends once nobody holds descriptor 9, which has 5 seconds from when the client exits.
+        let exited = home.path("exited")
+        let cmd = home.command_of("/bin/sh", ["-c", "exec 9>&1 >/dev/null 2>&1; \"$$0\" status; code=$$?; : > '$exited'; exit $$code", home.program.clone()])
+        cmd.timeout_ns = 60 * S
+        assert ran(cmd)? == Run { code: 0, out: "", err: "" }
+        assert std.sys.Clock.wall().ns - std.sys.Fs.stat(exited)?.modified.ns < 5_000_000_000
+        assert home.engine()?.is_some()
+    }
+}
+
+/// A default-home engine with stand-ins for launchctl and systemctl, which record how they were called.
+fn Home.served() -> Home needs { std.sys.Env, std.sys.Fs, host.Calls } fails { std.sys.IoError } {
+    let home = Home.fake("")?
+    home.set(daemon.hooks.HTTP_PORT, "0")
+    home.set("CLAUDECODE", "1")
+    home.unset("TORRENTIAL_HOME")
+    for (name, folder) in [("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache"), ("XDG_RUNTIME_DIR", "run")] { home.set(name, home.path(folder)) }
+    home.set(daemon.hooks.SERVICE_BIN, home.path("bin"))
+    for program in ["launchctl", "systemctl"] { let _: Option<str> = try home.stub(program, "echo \"$program $$*\" >> '${home.calls()}'") }
+    home
+}
+
+fn Home.calls(h: Home) -> str { h.path("calls") }
+
+fn Home.unit(h: Home) -> str { h.path(if std.os.macos() { "Library/LaunchAgents/dev.torrential.engine.plist" } else { ".config/systemd/user/torrential.service" }) }
+
+fn Home.link(h: Home) -> str { h.path(".config/systemd/user/default.target.wants/torrential.service") }
+
+fn Home.exe(h: Home) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.resolve(h.program)? }
+
+const ADDED: str = "# the engine now starts at login; torrential engine uninstall turns that off\n"
+
+/// The calls `linux` or `macos` expects, by the system this runs on.
+fn by_system(linux: str, macos: str) -> str { if std.os.macos() { macos.clone() } else { linux.clone() } }
+
+test "the first engine adds a login service and uninstall keeps it out" {
+    provide { std.sys.Host, std.os.Libc, host.Calls } {
+        if !asked_for() { return }
+        let home = Home.served()?
+        defer (move home).close()
+        let first = home.say("status")?
+        let second = home.say("status")?
+        let added = text_at(home.unit())
+        let uninstall = home.json("engine uninstall")?
+        assert home.say("engine stop")?.code == 0
+        let after = home.say("status")?
+        let left_out = !there(home.unit())
+        let install = home.json("engine install")?
+        assert (first.code, first.err, second.err) == (0, ADDED, "")
+        assert added.contains(home.exe()?)
+        if !std.os.macos() { assert std.sys.Fs.read_link(home.link())? == home.unit() }
+        assert at(uninstall, "result") == "uninstalled"
+        assert (after.code, after.err, left_out) == (0, "", true)
+        assert at(install, "result") == "installed" && there(home.unit())
+        let gui = "gui/${host.uid()}"
+        assert text_at(home.calls()) == by_system(
+            "systemctl --user disable --now torrential.service\nsystemctl --user daemon-reload\nsystemctl --user daemon-reload\nsystemctl --user enable --now torrential.service\n",
+            "launchctl bootout $gui/dev.torrential.engine\nlaunchctl bootout $gui/dev.torrential.engine\nlaunchctl bootstrap $gui ${home.unit()}\n",
+        )
+    }
+}
+
+/// An install from another path leaves the login service starting another torrential. Each command says so with the fix,
+/// and engine status shows it, until engine install points the service at this torrential.
+test "a command says when the login service starts another torrential" {
+    provide { std.sys.Host, std.os.Libc, host.Calls } {
+        if !asked_for() { return }
+        let home = Home.served()?
+        defer (move home).close()
+        assert home.say("status")?.code == 0
+        put(home.unit(), std.text.replace(text_at(home.unit()), home.exe()?, "/opt/old/torrential"))?
+        let run = home.say("status")?
+        let status = home.say("engine status --json")?.json()?
+        let install = home.say("engine install --json")?.json()?
+        let after = home.say("status")?
+        let said = "the login service starts /opt/old/torrential, not this torrential $VERSION; run torrential engine install to have it start this one"
+        assert (run.code, run.err) == (0, "# $said\n")
+        assert [at(status, key) for key in ["service_binary", "this_version", "notice", "next"]] == ["/opt/old/torrential", VERSION, said.clone(), "torrential engine install"]
+        assert at(install, "result") == "installed"
+        assert (after.code, after.err) == (0, "")
+    }
+}
+
+test "engine install starts the service the engine added at its first start" {
+    provide { std.sys.Host, std.os.Libc, host.Calls } {
+        if !asked_for() { return }
+        let home = Home.served()?
+        defer (move home).close()
+        assert home.say("status")?.code == 0
+        let added = text_at(home.unit())
+        assert at(home.json("engine install")?, "result") == "already_installed"
+        assert text_at(home.unit()) == added
+        let gui = "gui/${host.uid()}"
+        assert text_at(home.calls()) == by_system(
+            "systemctl --user daemon-reload\nsystemctl --user enable --now torrential.service\n",
+            "launchctl bootout $gui/dev.torrential.engine\nlaunchctl bootstrap $gui ${home.unit()}\n",
+        )
+    }
+}
+
+test "a login service left half written is finished at the next start" {
+    provide { std.sys.Host, std.os.Libc, host.Calls } {
+        if !asked_for() { return }
+        let home = Home.served()?
+        defer (move home).close()
+        assert home.say("status")?.code == 0
+        let whole = text_at(home.unit())
+        assert home.say("engine stop")?.code == 0
+        put(home.unit(), whole[..whole.len() / 2].clone())?
+        if !std.os.macos() { std.sys.Fs.remove(home.link())? }
+        let next = home.say("status")?
+        assert (next.code, next.err) == (0, ADDED)
+        assert text_at(home.unit()) == whole
+        if !std.os.macos() { assert std.sys.Fs.read_link(home.link())? == home.unit() }
+        let left = [e.name.clone() for e in std.sys.Fs.list(daemon.files.parent(home.unit()) ?? "/")? if e.name != "default.target.wants"]
+        assert left == [daemon.files.name(home.unit()) ?? ""]
+    }
+}
+
+/// Stand-ins for a logind that will not let the person linger, a sudo that will, and a systemd that starts the engine
+/// when asked.
+test "server install lingers, starts the service and shows a code, and uninstall undoes it" {
+    provide { std.sys.Host, std.os.Libc, host.Calls } {
+        if !asked_for() || std.os.macos() { return }
+        let home = Home.served()?
+        defer (move home).close()
+        let calls = home.calls()
+        let log = home.path("state/torrential/engine.log")
+        let _ = home.stub("systemctl", "echo \"systemctl $$*\" >> '$calls'\ncase \"$$*\" in *--now*) '${home.program}' daemon run --service </dev/null >>'$log' 2>&1 & ;; esac")?
+        let _ = home.stub("loginctl", "echo \"loginctl $$*\" >> '$calls'\ncase \"$$1\" in show-user) echo no ;; enable-linger) exit 1 ;; esac")?
+        let _ = home.stub("sudo", "echo \"sudo $$*\" >> '$calls'")?
+        let config = home.path("config/torrential/config.yaml")
+        let uid = host.uid()
+        let install = home.json("server install")?
+        assert (at(install, "result"), at(install, "lingering"), at(install, "unit")) == ("installed", "true", home.unit())
+        assert at(install, "offer.code").len() == 6
+        assert text_at(calls) == "loginctl show-user $uid --property=Linger --value\nloginctl enable-linger $uid\nsudo -n loginctl enable-linger $uid\nsystemctl --user daemon-reload\nsystemctl --user enable --now torrential.service\n"
+        assert text_at(config) == "server: true\n"
+        let pid = home.pid()?
+        assert pid != 0
+        assert text_at(log).contains(" runs as a server, on the network on port ")
+        std.sys.Fs.remove(calls)?
+        let uninstall = home.json("server uninstall")?
+        assert (at(uninstall, "result"), at(uninstall, "lingering")) == ("uninstalled", "false")
+        assert text_at(calls) == "loginctl disable-linger $uid\nloginctl show-user $uid --property=Linger --value\n"
+        assert there(config) && text_at(config) == ""
+        assert !daemon.process.alive(pid)
+        assert at(home.json("server uninstall")?, "result") == "not_installed"
+    }
+}
+
+test "engine run with --server runs a server and leaves config.yaml alone" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        let log = home.path("engine.log")
+        let up = false
+        let server = home.line_log("engine run --server", log)
+        let left = Run { code: 255, out: "", err: "" }
+        let stop = left.clone()
+        scope {
+            let engine = fork { told(server) }
+            up = eventually(30, { => text_at(log).contains(" runs as a server, on the network on port ") })
+            stop = told(home.line("engine stop"))
+            left = std.tasks.Task.join_ok(move engine)
+        }
+        assert up
+        assert (stop.code, left.code) == (0, 0)
+        assert !there(home.config())
+    }
+}
+
+test "server install says it runs only on Linux" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() || !std.os.macos() { return }
+        let home = Home.new()?
+        defer (move home).close()
+        let run = home.say("server install --json")?
+        let doc = run.json()?
+        assert (run.code, at(doc, "error.message"), at(doc, "error.hint")) == (2, "torrential server runs only on Linux", "on this computer, torrential devices add lets a phone or TV in")
+    }
+}
+
+test "a login service someone else wrote is left alone" {
+    provide { std.sys.Host, std.os.Libc, host.Calls } {
+        if !asked_for() { return }
+        let home = Home.served()?
+        defer (move home).close()
+        put(home.unit(), "a unit the person wrote\n")?
+        let first = home.say("status")?
+        assert (first.code, first.err) == (0, "")
+        assert text_at(home.unit()) == "a unit the person wrote\n"
+    }
+}
+
+/// How `torrential <line>` ends when the shell applies `into` to it, and what it says to standard error.
+fn Home.into(h: Home, line: str, into: str) -> (u8, str) needs { std.sys.Process } { h.shell("\"$$0\" $line $into") }
+
+/// The same when whoever reads its output has left before it starts.
+fn Home.unread(h: Home, line: str) -> (u8, str) needs { std.sys.Process } { h.shell("(sleep 0.5; exec \"$$0\" $line) | true; exit $${PIPESTATUS[0]}") }
+
+fn Home.shell(h: Home, script: str) -> (u8, str) needs { std.sys.Process } {
+    let run = told(h.command_of("/bin/bash", ["-c", script.clone(), h.program.clone()]))
+    (run.code, run.err)
+}
+
+test "a command whose output cannot be written says so, except for help and documents" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() || !there("/dev/full") { return }
+        let home = Home.fake("0")?
+        defer (move home).close()
+        assert home.say("status")?.code == 0
+        let full = "failed printing to stdout: No space left on device (os error 28)"
+        let left = "failed printing to stdout: Broken pipe (os error 32)"
+        for line in ["--version", "schema", "completions bash", "skill show"] {
+            let (code, err) = home.into(line, "> /dev/full")
+            assert (code, err.contains(full)) == (101, true)
+            let (code, err) = home.unread(line)
+            assert (code, err.contains(left)) == (101, true)
+        }
+        for line in ["--help", "status --help", "status", "status --json", "engine status"] {
+            assert home.into(line, "> /dev/full") == (0, "")
+            assert home.unread(line) == (0, "")
+            assert home.into(line, ">&-") == (0, "")
+        }
+        assert home.into("status ffffff --json", "> /dev/full").0 == 101
+        assert home.unread("status ffffff --json") == (3, "")
+        assert home.into("status ffffff", "2> /dev/full").0 == 101
+        assert home.unread("wait 6f2c81 --timeout 1s") == (8, "")
+    }
+}
+
+test "an argument that is not UTF-8 ends the program" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let home = Home.fake("0")?
+        defer (move home).close()
+        for line in ["$$'\\xff'", "--help $$'\\xff'", "status $$'\\xff\\xfe'"] { assert home.into(line, "").0 == 101 }
+    }
+}

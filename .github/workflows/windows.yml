@@ -1,0 +1,48 @@
+# Builds the Windows release archive and tries it on Windows. Blood stops at LLVM IR on Linux, and Windows links it.
+name: windows
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+      - run: pkg/release.sh windows
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-ir
+          path: dist/windows
+          if-no-files-found: error
+          retention-days: 1
+
+  link:
+    needs: compile
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-ir
+          path: windows
+      # dumpbin and the Windows SDK. The runner's own LLVM is new enough.
+      - uses: ilammy/msvc-dev-cmd@v1
+      - run: ./release.ps1
+      # It installs this build with install.ps1, over itself too, and has the logon task start the engine.
+      - run: ./windows.ps1 -Service
+      - uses: actions/upload-artifact@v7
+        with:
+          name: torrential-x86_64-pc-windows-msvc
+          path: |
+            windows/dist/torrential-x86_64-pc-windows-msvc.zip
+            windows/dist/torrential-x86_64-pc-windows-msvc.zip.sha256
+          if-no-files-found: error

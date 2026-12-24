@@ -1,0 +1,52 @@
+/// How a file reaches the video element.
+namespace web.plan
+
+@derive(Eq, Show)
+pub enum Plan {
+    /// The browser reads the file itself with Range requests.
+    Direct,
+    /// The engine repackages it as fragmented MP4 for a Media Source buffer, whose type is `kind`. The video is the
+    /// file's own, or H.264 with `convert`.
+    Remux { kind: str, convert: bool },
+    /// It plays only through ffmpeg, which the engine does not have.
+    NoFfmpeg,
+    /// The browser has no decoder for it.
+    NoDecoder,
+}
+
+pub fn Plan.is_blocked(p: Plan) -> bool { p is .NoFfmpeg | .NoDecoder }
+
+const AAC: str = "mp4a.40.2"
+const H264: str = "avc1.640028"
+
+/// `audio` is the stream the person chose, or None for the file's own choice. `direct` is false once the browser has
+/// failed to read the file itself.
+pub fn of(media: web.api.MediaInfo, audio: Option<u32>, direct: bool) -> Plan needs { web.Page } {
+    let own: Option<u32> = match web.audio.default_of(media.audio) { .Some(i) => .Some(media.audio[i].stream), .None => .None }
+    if direct && (audio.is_none() || audio == own) && media.direct is .Some(kind) && !kind.is_empty() {
+        let probe = web.js.document().call("createElement", [web.js.text("video")])
+        if probe.call("canPlayType", [web.js.text(kind)]).truthy() { return .Direct }
+    }
+    if media.ffmpeg != web.api.Readiness.Ready { return .NoFfmpeg }
+    let source = web.media_source()
+    if !source.exists() { return .NoDecoder }
+    if media.video is .Some(v) { if v.mime is .Some(mime) && !mime.is_empty() {
+        let kind = type_of(media, mime)
+        if source.call("isTypeSupported", [web.js.text(kind)]).truthy() { return .Remux { kind, convert: false } }
+    } }
+    let kind = type_of(media, H264)
+    if source.call("isTypeSupported", [web.js.text(kind)]).truthy() { return .Remux { kind, convert: true } }
+    .NoDecoder
+}
+
+/// A file with no audio track becomes a video-only stream, and a buffer told to expect audio would refuse it.
+fn type_of(media: web.api.MediaInfo, video: str) -> str {
+    if media.audio.is_empty() { web.text.glue(["video/mp4; codecs=\"", video, "\""]) } else { web.text.glue(["video/mp4; codecs=\"", video, ", $AAC\""]) }
+}
+
+/// `web.audio.spoken`, unless only the file's own choice can play here.
+pub fn starting_audio(media: web.api.MediaInfo, languages: Vec<str>) -> Option<u32> needs { web.Page } {
+    let wanted = web.audio.spoken(media.audio, languages)
+    if wanted.is_some() && of(media, wanted, true).is_blocked() { return .None }
+    wanted
+}

@@ -1,0 +1,134 @@
+/// This machine on its networks: its host name, its interfaces, and what a search of the home network asks of a
+/// socket.
+namespace host
+
+/// A root provides it to whatever asks about the network.
+pub shareable extern service NetworkCalls {
+    @target(os = "linux", os = "macos") fn gethostname(@ptr mut out: [u8], len: u64) -> i32 fails { std.os.Errno } = "gethostname";
+    @target(os = "linux", os = "macos") fn getifaddrs(mut list: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "getifaddrs";
+    @target(os = "linux", os = "macos") fn freeifaddrs(list: std.ffi.Ptr<u8>) = "freeifaddrs";
+    /// The system's list is at addresses it chose, which only copying out of them reads.
+    fn memcpy(@ptr mut out: [u8], from: u64, len: u64) -> u64 = "memcpy";
+    fn strncpy(@ptr mut out: [u8], from: u64, most: u64) -> u64 = "strncpy";
+    @target(os = "windows") fn GetComputerNameExW(kind: i32, @ptr mut out: [u16], @ptr mut size: [u32]) -> i32 = "GetComputerNameExW";
+    @target(os = "windows") fn GetAdaptersAddresses(family: u32, flags: u32, reserved: u64, @ptr mut out: [u64], @ptr mut size: [u32]) -> u32 = "GetAdaptersAddresses";
+    @target(os = "windows") fn getsockname(socket: u64, @ptr mut address: [u8], @ptr mut len: [i32]) -> i32 = "getsockname";
+    @target(os = "windows") fn getpeername(socket: u64, @ptr mut address: [u8], @ptr mut len: [i32]) -> i32 = "getpeername";
+}
+
+/// The host name, or None when the system gives none.
+pub fn name() -> Option<str> needs { NetworkCalls } {
+    if std.os.target() is .Windows { computer_name() } else {
+        let out: [u8; 256] = [0; 256]
+        let asked: Option<i32> = try NetworkCalls.gethostname(mut out, 256)
+        if asked.is_none() { return .None }
+        let end: u64 = 0
+        while end < 256 && out[end] != 0 { end += 1 }
+        .Some(std.text.from_utf8_lossy(out[0..end]))
+    }
+}
+
+/// An IPv4 address of a network interface that is up.
+@derive(Copy)
+pub struct Interface { pub name: [u8; 16], pub ip: std.sys.Ipv4Addr }
+
+/// Whether the interface's name starts with `prefix`.
+pub fn Interface.named(i: Interface, prefix: str) -> bool {
+    if prefix.len() > 16 { return false }
+    for n in 0..prefix.len() { if i.name[n] != std.text.byte(prefix, n) { return false } }
+    true
+}
+
+/// The IPv4 addresses of the interfaces that are up, in the system's order, and none when it does not say.
+pub fn interfaces() -> Vec<Interface> needs { NetworkCalls } {
+    if std.os.target() is .Windows { adapters() } else {
+        let list: Option<std.ffi.Ptr<u8>> = .None
+        let asked: Option<i32> = try NetworkCalls.getifaddrs(mut list)
+        if asked.is_none() { return [] }
+        let first = match list { .Some(first) => first, .None => return [] }
+        let out: Vec<Interface> = []
+        let at = first.raw()
+        while at != 0 {
+            // On Linux and macOS alike: the next entry, the name, 4 bytes of flags, and the address, each at a
+            // multiple of 8 bytes.
+            let entry: [u8; 32] = [0; 32]
+            let _ = NetworkCalls.memcpy(mut entry, at, 32)
+            at = std.bytes.load_u64_le(entry, 0)
+            let up = entry[16] & 1 != 0
+            let address = std.bytes.load_u64_le(entry, 24)
+            if !up || address == 0 { continue }
+            let sa: [u8; 8] = [0; 8]
+            let _ = NetworkCalls.memcpy(mut sa, address, 2)
+            // macOS puts the length before the family. 2 is IPv4.
+            if (if std.os.macos() { sa[1] != 2 } else { sa[0] != 2 || sa[1] != 0 }) { continue }
+            let _ = NetworkCalls.memcpy(mut sa, address, 8)
+            let name: [u8; 16] = [0; 16]
+            let named = std.bytes.load_u64_le(entry, 8)
+            if named != 0 { let _ = NetworkCalls.strncpy(mut name, named, 15) }
+            out.push(Interface { name, ip: std.sys.Ipv4Addr.from_octets([sa[4], sa[5], sa[6], sa[7]]) })
+        }
+        NetworkCalls.freeifaddrs(first)
+        out
+    }
+}
+
+/// Makes the IPv4 socket `fd` send multicast out of the interface that holds `ip`, across `hops` routers at
+/// most.
+pub fn multicast_from(fd: std.os.Fd, ip: std.sys.Ipv4Addr, hops: u8) needs { std.os.Libc } fails { std.sys.IoError } {
+    let (from, ttl): (i32, i32) = if std.os.linux() { (32, 33) } else { (9, 10) }
+    // The address goes as its bytes lie in memory.
+    let octets = ip.octets()
+    let address = std.bytes.load_u32_le(octets, 0)
+    try {
+        std.os.set_option(fd, 0, from, address.cast_signed())?
+        std.os.set_option(fd, 0, ttl, hops.to_i32())?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+}
+
+/// This machine's IPv4 address on the way to `to`. It sends nothing.
+pub fn facing(to: std.sys.SocketAddr) -> std.sys.Ipv4Addr needs { std.sys.Net, std.os.Libc, NetworkCalls } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(0))?
+    std.sys.Net.connect_fd(fd, to)?
+    if std.os.target() is .Windows { match windows_end(fd, false)? { .V4(ip) => ip, .V6(_) => std.sys.Ipv4Addr.UNSPECIFIED } } else {
+        let address = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+        let len = std.os.SockLen { len: 128 }
+        try { let _ = std.os.Libc.getsockname(fd.borrow().raw_fd(), mut address, mut len)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+        std.sys.Ipv4Addr.from_bits(std.os.htonl(address.addr))
+    }
+}
+
+/// The addresses at this machine's end and at the other end of the connection `fd`.
+pub fn ends(fd: std.os.Fd) -> (std.sys.IpAddr, std.sys.IpAddr) needs { std.os.Libc, NetworkCalls } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { (windows_end(fd, false)?, windows_end(fd, true)?) } else {
+        let raw = fd.borrow().raw_fd()
+        let (here, there) = (std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }, std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] })
+        let (a, b) = (std.os.SockLen { len: 128 }, std.os.SockLen { len: 128 })
+        try {
+            let _ = std.os.Libc.getsockname(raw, mut here, mut a)?
+            let _ = std.os.Libc.getpeername(raw, mut there, mut b)?
+            (ip_of(std.os.sockaddr_decode(here, a.len)?), ip_of(std.os.sockaddr_decode(there, b.len)?))
+        } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
+}
+
+fn ip_of(address: std.sys.SocketAddr) -> std.sys.IpAddr { match address { .V4 { ip, .. } => .V4(ip), .V6 { ip, .. } => .V6(ip) } }
+
+/// A socket that listens on every IPv6 address of this machine, and on no IPv4 one, on `port`.
+pub fn listen_v6(port: u16, backlog: i32) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let at = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, port)
+    // Windows gives such a socket no IPv4 address by itself. Blood lets no other program share its port, which Windows
+    // otherwise allows a program that holds the port on one address.
+    if std.os.target() is .Windows { std.sys.Net.listen(at, std.sys.ListenOptions { backlog })? } else {
+        let fd = std.sys.Net.socket(.V6, .Stream)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        try {
+            std.os.set_option(fd, 41, if std.os.macos() { 27 } else { 26 }, 1)?
+            std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+        } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+        std.sys.Net.bind(fd, at)?
+        try { let _ = std.os.Libc.listen(fd.borrow().raw_fd(), backlog)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+        fd
+    }
+}

@@ -1,0 +1,402 @@
+/// The engine's SQLite database: its schema, how it migrates, and the one way to open it.
+namespace daemon
+
+/// The schema, one step for each version. A step that shipped never changes.
+fn migrations() -> Vec<str> {
+    [
+        "CREATE TABLE jobs ( id TEXT PRIMARY KEY, info_hash TEXT NOT NULL, name TEXT, dir BLOB NOT NULL, selection TEXT NOT NULL, max_size INTEGER NOT NULL, magnet TEXT, intent TEXT NOT NULL CHECK (intent IN ('running', 'paused', 'done', 'failed')), finished_at INTEGER, error TEXT, added_at INTEGER NOT NULL, verified INTEGER NOT NULL DEFAULT 0, CHECK ((intent = 'done') = (finished_at IS NOT NULL)), CHECK ((intent = 'failed') = (error IS NOT NULL)) ) STRICT;\nCREATE TABLE aliases ( hash TEXT PRIMARY KEY, job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE ) STRICT;\nCREATE TABLE metainfo ( id TEXT PRIMARY KEY, bytes BLOB NOT NULL, saved_at INTEGER NOT NULL ) STRICT;\nCREATE TABLE resume ( job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, bytes BLOB NOT NULL, saved_at INTEGER NOT NULL ) STRICT;\nCREATE TABLE tombstones ( id TEXT PRIMARY KEY, name TEXT, path BLOB, removed_at INTEGER NOT NULL ) STRICT;\nCREATE TABLE results ( id TEXT PRIMARY KEY, release TEXT NOT NULL, seen_at INTEGER NOT NULL ) STRICT;",
+        "ALTER TABLE jobs ADD COLUMN piece_map TEXT;",
+        "ALTER TABLE jobs ADD COLUMN files_verified TEXT;",
+        "ALTER TABLE jobs ADD COLUMN max_size_from_setup INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE results ADD COLUMN link TEXT;",
+        "CREATE TABLE job_titles ( job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, title TEXT NOT NULL, span TEXT NOT NULL, release TEXT, played INTEGER NOT NULL DEFAULT 0 CHECK (played IN (0, 1)), linked_at INTEGER NOT NULL ) STRICT;\nCREATE INDEX job_titles_by_title ON job_titles(title);\nCREATE TABLE watched ( video TEXT PRIMARY KEY, title TEXT NOT NULL, position REAL NOT NULL CHECK (position >= 0), duration REAL CHECK (duration IS NULL OR duration > 0), release TEXT, updated_at INTEGER NOT NULL ) STRICT;\nCREATE INDEX watched_by_title ON watched(title, updated_at);\nCREATE TABLE library ( title TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('film', 'series')), name TEXT NOT NULL, year INTEGER, rating REAL, saved_at INTEGER NOT NULL ) STRICT;",
+        "CREATE TABLE devices ( id TEXT PRIMARY KEY, token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32), name TEXT NOT NULL, added_at INTEGER NOT NULL, seen_at INTEGER NOT NULL ) STRICT;",
+        "CREATE TABLE plays ( job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, watched_at INTEGER NOT NULL, by_hand INTEGER NOT NULL DEFAULT 0 CHECK (by_hand IN (0, 1)), device INTEGER NOT NULL, inode INTEGER NOT NULL ) STRICT;\nCREATE TABLE plays_folder ( one INTEGER PRIMARY KEY CHECK (one = 1), device INTEGER NOT NULL, inode INTEGER NOT NULL ) STRICT;\nCREATE TABLE deletions ( job TEXT NOT NULL, play TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, bytes INTEGER NOT NULL ) STRICT;",
+        "ALTER TABLE devices ADD COLUMN seen_from TEXT;",
+    ]
+}
+
+/// The engine's database file, checked and migrated to this version's schema. The store, the shelf and the
+/// devices reach it only through this, so none can reach it unmigrated.
+pub struct Db { pub path: str }
+
+/// Opens the database at `path`, making it if it is not there, checks one that was, and migrates it. Before
+/// migrating, it keeps the old database as `state.v{N}.bak`.
+pub fn Db.connect(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { connect_with(path, migrations())? }
+
+fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    bsqlite.Database.close(checked(path, steps)?)
+    Db { path: path.clone() }
+}
+
+/// Empties the write-ahead log. SQLite does so when the last connection closes, and bsqlite does not: each connection that opens
+/// beside a log holds a buffer for it.
+const EMPTY_LOG: str = "PRAGMA wal_checkpoint(TRUNCATE)"
+
+/// A connection to the database at `path`, once it is known to be whole and has this version's schema.
+fn checked(path: str, steps: Vec<str>) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let existed = std.sys.Fs.exists(path) ?? false
+    let conn = match (try unlocked(path, false)) { .Ok(conn) => move conn, .Err(e) => fail if e is .Busy { sql_error(path, e) } else { corrupt(path, sqlite_text(e)) } }
+    errdefer bsqlite.Database.close(move conn)
+    let mode = first_text(path, mut conn, "PRAGMA journal_mode = WAL")?
+    if core.text.ascii_lower(mode) != "wal" {
+        fail corrupt(path, "SQLite could not switch to WAL mode and is in $mode mode")
+    }
+    configure(path, mut conn)?
+    if existed { check_rules(path, mut conn)? }
+    migrate(path, mut conn, steps)?
+    move conn
+}
+
+/// The CHECK rules of each table.
+fn rules() -> Vec<(str, str)> {
+    [
+        ("jobs", "intent IN ('running', 'paused', 'done', 'failed') AND (intent = 'done') = (finished_at IS NOT NULL) AND (intent = 'failed') = (error IS NOT NULL)"),
+        ("job_titles", "played IN (0, 1)"),
+        ("watched", "position >= 0 AND (duration IS NULL OR duration > 0)"),
+        ("library", "kind IN ('film', 'series')"),
+        ("devices", "length(token_hash) = 32"),
+        ("plays", "by_hand IN (0, 1)"),
+        ("plays_folder", "one = 1"),
+    ]
+}
+
+/// Refuses a database with a row that breaks its table's rules, as SQLite's `quick_check` does. The rest of what that looks for,
+/// bsqlite has found by now: it walks every page as it opens a file it was not told to trust.
+fn check_rules(path: str, mut conn: bsqlite.Database) needs { std.sys.Fs } fails { core.Error } {
+    for r in rules() {
+        // An older database, which is still to be migrated, does not have every table.
+        if first_int(path, mut conn, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = '${r.0}'")? == 0 { continue }
+        if first_int(path, mut conn, "SELECT count(*) FROM ${r.0} WHERE NOT (${r.1})")? != 0 { fail corrupt(path, "CHECK constraint failed in ${r.0}") }
+    }
+}
+
+/// How long a new connection waits for another that is writing, until `configure` says otherwise.
+const OPEN_WAIT: u64 = 5 * SECOND
+
+/// A new connection. bsqlite reads the database as it opens it, and fails at once while another connection writes to it. It walks
+/// every page too, and keeps counts of them, unless the file is `checked` already.
+fn unlocked(path: str, checked: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let deadline = std.sys.Clock.now() + OPEN_WAIT
+    loop {
+        match move (if checked { try bsqlite.Database.open_rw_trusted(path) } else { try bsqlite.Database.open_rw(path) }) {
+            .Ok(conn) => {
+                conn.set_busy_timeout(std.time.nanos(OPEN_WAIT))
+                return move conn
+            }
+            .Err(e) => {
+                if e is .Busy && !page_size_valid(path) { fail .InvalidHeader }
+                if !(e is .Busy) || std.sys.Clock.now() >= deadline { fail e }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Whether the header of the database at `path` gives a page size that SQLite has. bsqlite says of a file with another one that it
+/// is in use.
+fn page_size_valid(path: str) -> bool needs { std.sys.Fs } {
+    let size: Option<u64> = try {
+        let file = std.sys.Fs.open(path, .Read)?
+        let bytes = std.bytes.Bytes.new()
+        let read: Option<u64> = try std.sys.Fs.read_at(file, 16, 2, mut bytes)
+        std.sys.Fs.close(file)?
+        if read != Option.Some(2) { return true }
+        let b = bytes.view_of()
+        b[0].to_u64() * 256 + b[1].to_u64()
+    }
+    // 65,536 does not fit, and is written as 1.
+    match size { .Some(n) => n == 1 || n >= 512 && n & (n - 1) == 0, .None => true }
+}
+
+/// A new connection, set up like every other.
+pub fn Db.open(db: Db) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let conn = match (try unlocked(db.path, true)) { .Ok(conn) => move conn, .Err(e) => fail db.fault(e) }
+    errdefer bsqlite.Database.close(move conn)
+    configure(db.path, mut conn)?
+    move conn
+}
+
+/// A connection to the engine's database. More than one part of the engine may hold it, and one uses it at a time: whoever does
+/// takes it out of `idle` and puts it `back`.
+pub linear struct Conn {
+    priv idle: std.sync.Receiver<Link>
+    priv back: std.sync.Sink<Link>
+    /// Who opened the connection has this, and closes it last.
+    priv own: Option<std.sync.Channel<Link>>
+}
+
+/// A new connection to `db`.
+pub fn Conn.own(db: Db) -> Conn needs { std.sys.Clock, std.sys.Fs } fails { core.Error } {
+    let link = Link { conn: db.open()?, runs: Vec.new_linear<Kept>(), log: "${db.path}-wal", long: 0 }
+    let own = std.sync.Channel.new<Link>(1)
+    let c = Conn { idle: own.with_receiver({ r => r.share() }), back: own.sink(), own: .Some(own) }
+    c.give(move link)
+    move c
+}
+
+pub fn Conn.share(c: Conn) -> Conn { Conn { idle: c.idle.share(), back: c.back.share(), own: .None } }
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Fs } {
+    let Conn { idle, back, own } = move c
+    idle.release()
+    back.release()
+    match move own { .Some(ch) => ch.close_drain({ move link => link.close() }), .None => {} }
+}
+
+/// The connection, once whoever uses it is done.
+fn Conn.take(c: Conn) -> Link fails { bsqlite.Error } {
+    match (try c.idle.recv()) { .Ok(link) => move link, .Err(_) => fail .Usage }
+}
+
+fn Conn.give(c: Conn, move link: Link) needs { std.sys.Fs } {
+    // There is room for the one connection, and who opened it holds the channel open.
+    match move c.back.try_send(move link) { .Ok(_) => {}, .Err(.Closed { item } | .Full { item }) => item.close() }
+}
+
+pub fn Conn.query(c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let link = c.take()?
+    defer c.give(move link)
+    link.conn.query_params(sql, params)?
+}
+
+pub fn Conn.execute(c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let link = c.take()?
+    defer c.give(move link)
+    link.run(sql, params)?
+    link.lengthen()
+    link.conn.changes()
+}
+
+/// Runs `body` in a transaction, which is undone when `body` or the commit fails. It holds the database for writing from the start:
+/// bsqlite waits for another connection there, but a transaction that begins by reading fails at once when it comes to write.
+@inline
+pub fn Conn.transaction<T>(c: Conn, body: |mut Link| -> T from { body } fails E) -> T needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    let link = c.take()?
+    defer c.give(move link)
+    link.run("BEGIN IMMEDIATE", [])?
+    defer link.undo()
+    let value = body(mut link)?
+    link.run("COMMIT", [])?
+    link.lengthen()
+    value
+}
+
+/// A connection, and what makes the next save on it quick.
+pub linear struct Link {
+    priv conn: bsqlite.Database
+    /// The statements it ran, to run again: bsqlite takes longer to read most of them than to run them. Their texts are
+    /// constants, so there are only so many.
+    priv runs: Vec<Kept>
+    /// The write-ahead log.
+    priv log: str
+    /// How long `lengthen` last made the log.
+    priv long: u64
+}
+
+linear struct Kept { sql: str, run: bsqlite.Statement }
+
+fn Link.close(move l: Link) needs { std.sys.Fs } {
+    let Link { conn, runs, .. } = move l
+    for k in move runs {
+        let Kept { run, .. } = move k
+        let _ = try finish(move run, mut conn)
+    }
+    bsqlite.Database.close(move conn)
+}
+
+/// Where the statement of `sql` is in `runs`.
+fn Link.kept(mut l: Link, sql: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..l.runs.len_linear() { if l.runs[i].sql == sql { return i } }
+    l.runs.push_linear(Kept { sql: sql.clone(), run: l.conn.prepare(sql)? })
+    l.runs.len_linear() - 1
+}
+
+/// Runs `sql`, and answers the first value of its first row.
+pub fn Link.value(mut l: Link, sql: str, params: [bsqlite.OwnedVal]) -> Option<bsqlite.OwnedVal> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let at = l.kept(sql)?
+    let ran = try {
+        if params.len != l.runs[at].run.parameter_count().to_u64() { fail bsqlite.Error.Usage }
+        for i in 0..params.len { l.runs[at].run.bind((i + 1).to_u32(), params[i])? }
+        let value: Option<bsqlite.OwnedVal> = .None
+        while l.runs[at].run.step(mut l.conn)? == .Row { if value.is_none() { value = .Some(l.runs[at].run.column(0)?.to_owned()) } }
+        move value
+    }
+    // A statement that failed says so again here.
+    let ready = try l.runs[at].run.reset(mut l.conn)
+    let value = match move ran { .Ok(value) => move value, .Err(e) => fail e }
+    ready?
+    // What it wrote can be large, and is not to stay in memory.
+    l.runs[at].run.clear_bindings()?
+    value
+}
+
+pub fn Link.run(mut l: Link, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } { let _ = l.value(sql, params)? }
+
+pub fn Link.last_insert_rowid(l: Link) -> i64 { l.conn.last_insert_rowid() }
+
+fn Link.undo(mut l: Link) needs { std.sys.Fs } { if l.conn.is_in_transaction() { let _ = try l.conn.exec("ROLLBACK") } }
+
+const LONGER: u64 = 1 << 20
+
+/// Puts zeros after the end of the log once the saves have passed the last ones, as they do too when bsqlite starts the log again.
+/// SQLite writes over its old log, but bsqlite empties it first, and a sync takes several times as long when the file has grown.
+/// To both, the zeros are a log's unused end. They are only ever added after what is there, so they cannot damage the log, and a
+/// disk without room for them has no more than slower saves. On Windows the log is bsqlite's alone.
+fn Link.lengthen(mut l: Link) needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return }
+    let _: Option<()> = try {
+        let size = std.sys.Fs.stat(l.log)?.len
+        if size == l.long { return }
+        let f = std.sys.Fs.open(l.log, .Append)?
+        let zeros = std.bytes.Bytes.zeroed(LONGER / 16)
+        let written: Option<()> = try { for _ in 0..16u64 { std.sys.Fs.write_all(f, zeros.view_of())? } }
+        std.sys.Fs.close(f)?
+        l.long = if written.is_some() { size + LONGER } else { size }
+    }
+}
+
+/// Where the parts of one engine get their connection to its database. They share one and take turns. With one each, Blood's SQLite
+/// empties the write-ahead log only where no other part reads at that moment, so a busy engine's log grew until no write fitted in
+/// it. On Windows it also keeps the whole file for a connection that has written until that connection closes.
+pub linear struct Connections { pub db: Db, priv one: Conn }
+
+pub fn Connections.new(db: Db) -> Connections needs { std.sys.Clock, std.sys.Fs } fails { core.Error } { Connections { db: db.clone(), one: Conn.own(db)? } }
+
+pub fn Connections.open(c: Connections) -> Conn { c.one.share() }
+
+/// The same connection, for a part of the engine that runs in a task of its own. It closes its share before the engine closes its own.
+pub fn Connections.share(c: Connections) -> Connections { Connections { db: c.db.clone(), one: c.one.share() } }
+
+pub fn Connections.close(move c: Connections) needs { std.sys.Fs } {
+    let Connections { one, .. } = move c
+    one.close()
+}
+
+pub fn Db.fault(db: Db, e: bsqlite.Error) -> core.Error { sql_error(db.path, e) }
+
+/// Sets up a connection as 0.8.1 does. SQLite caches 2 MB by default, and bsqlite more.
+fn configure(path: str, mut conn: bsqlite.Database) needs { std.sys.Fs } fails { core.Error } {
+    conn.set_busy_timeout(std.time.seconds(1))
+    match (try conn.exec("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -2000;")) { .Ok(_) => {}, .Err(e) => fail sql_error(path, e) }
+}
+
+fn migrate(path: str, mut conn: bsqlite.Database, steps: Vec<str>) needs { std.sys.Fs } fails { core.Error } {
+    let version = first_int(path, mut conn, "PRAGMA user_version")?
+    if version < 0 { fail corrupt(path, "schema version $version is not valid") }
+    let version = version.to_u64()
+    if version > steps.len() { fail newer(path, version, steps.len()) }
+    if version == steps.len() { return }
+    if version > 0 { back_up(path, mut conn, backup_path(path, version))? }
+    let batch = "BEGIN IMMEDIATE;\n"
+    for i in version..steps.len() { batch = "$batch${steps[i]}\n" }
+    match (try conn.exec("${batch}PRAGMA user_version = ${steps.len()};\nCOMMIT;")) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = try conn.exec("ROLLBACK;")
+            fail corrupt(path, "migration failed: ${sqlite_text(e)}")
+        }
+    }
+}
+
+/// Copies the database to `backup`. Everything is moved out of the write-ahead log first, so the one file is
+/// the whole database.
+fn back_up(path: str, mut conn: bsqlite.Database, backup: str) needs { std.sys.Fs } fails { core.Error } {
+    let _ = try std.sys.Fs.remove(backup)
+    let left = first_int(path, mut conn, "PRAGMA wal_checkpoint(TRUNCATE)")?
+    if left != 0 { fail corrupt(path, "backup before migrating failed: the database is in use") }
+    try { let _ = std.sys.Fs.copy_file_with(path, backup, std.sys.CopyOptions {})? } catch {
+        std.sys.IoError { kind, path: at } => fail corrupt(path, "backup before migrating failed: ${daemon.files.why(std.sys.IoError { kind, path: at })}"),
+    }
+}
+
+fn backup_path(path: str, version: u64) -> str {
+    let stem = if path.ends_with(".db") { path[0..path.len() - 3].clone() } else { path.clone() }
+    "$stem.v$version.bak"
+}
+
+/// The first value a statement answers.
+fn first(path: str, mut conn: bsqlite.Database, sql: str) -> bsqlite.OwnedVal needs { std.sys.Fs } fails { core.Error } {
+    match (try first_value(mut conn, sql)) { .Ok(value) => move value, .Err(e) => fail sql_error(path, e) }
+}
+
+fn first_text(path: str, mut conn: bsqlite.Database, sql: str) -> str needs { std.sys.Fs } fails { core.Error } {
+    match first(path, mut conn, sql)? { .Text(t) => std.text.from_utf8_lossy(t), .Int(n) => "$n", _ => "" }
+}
+
+fn first_int(path: str, mut conn: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { core.Error } {
+    match first(path, mut conn, sql)? { .Int(n) => n, _ => 0 }
+}
+
+fn first_value(mut conn: bsqlite.Database, sql: str) -> bsqlite.OwnedVal needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = conn.prepare(sql)?
+    let read = try {
+        let value: bsqlite.OwnedVal = .Null
+        // Every row is taken, so the statement does its whole work.
+        let seen = false
+        while st.step(mut conn)? == .Row { if !seen { value = st.column(0)?.to_owned(); seen = true } }
+        move value
+    }
+    finish(move st, mut conn)?
+    match move read { .Ok(value) => move value, .Err(e) => fail e }
+}
+
+fn finish(move st: bsqlite.Statement, mut conn: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move st, mut conn) {
+        .Closed => {},
+        .Failed(e) => fail e,
+        .WrongOwner(still) => { give_up(move still); fail .Usage },
+    }
+}
+
+fn never(wrong: bool) requires !wrong {}
+
+/// Lets go of a statement that its own connection did not take back, which cannot happen here.
+fn give_up(move st: bsqlite.Statement) {
+    let _: () = loop (cur: bsqlite.Statement = move st) {
+        match move bsqlite.Statement.release_closed(move cur) {
+            .None => break,
+            .Some(still) => { never(true); continue(move still) }
+        }
+    }
+}
+
+/// What SQLite calls `e`.
+fn sqlite_text(e: bsqlite.Error) -> str {
+    match e {
+        .Corrupt | .Truncated => "database disk image is malformed",
+        .InvalidHeader => "file is not a database",
+        .Io => "disk I/O error",
+        _ => bsqlite.error_text(e),
+    }
+}
+
+pub fn sql_error(path: str, e: bsqlite.Error) -> core.Error {
+    match e {
+        .Corrupt | .Truncated | .InvalidHeader => corrupt(path, sqlite_text(e)),
+        .Full => core.Error.new(.StorageError, "the disk containing $path is full").hinted("free some space on that disk"),
+        _ => core.Error.new(.StateCorrupt, "$path: ${sqlite_text(e)}")
+            .hinted("see ${daemon.files.join(daemon.files.parent(path) ?? "", "engine.log")}"),
+    }
+}
+
+pub fn corrupt(path: str, reason: str) -> core.Error {
+    core.Error.new(.StateCorrupt, "the state database $path is damaged: $reason")
+        .hinted("the state is never reset automatically; move $path aside to start fresh, or restore a backup")
+}
+
+/// A newer torrential migrated the database past `known`. It kept the database it migrated from as
+/// `state.v{known}.bak`, the state this version last wrote.
+fn newer(path: str, version: u64, known: u64) -> core.Error needs { std.sys.Fs } {
+    let backup = backup_path(path, known)
+    let error = core.Error.new(
+        .StateCorrupt,
+        "the state database $path is from a newer torrential (schema version $version; this version reads up to $known)",
+    )
+    let kept = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(backup))?.kind == std.sys.FileKind.File } catch { _ => false }
+    error.hinted(if kept {
+        "install the newer torrential again, or stop it and replace $path with $backup, the state from before the update"
+    } else {
+        "install the newer torrential again"
+    })
+}

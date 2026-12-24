@@ -1,0 +1,92 @@
+/// What the parts of the engine share: the way to the owner and to the engine thread, what plays, and who follows the
+/// downloads.
+namespace daemon
+
+pub struct Hub {
+    pub mail: std.sync.Channel<Mail>
+    pub engine: std.sync.Channel<EngineLetter>
+    /// Torrents whose web seeds are to be looked up.
+    pub seeds: std.sync.Channel<SeedAsk>
+    pub playing: Playing
+    pub leases: Leases
+    pub updates: Updates
+    numbers: std.sync.Mutex<u64>
+}
+
+/// What reaches the owner.
+pub linear enum Mail {
+    Command(Command),
+    Event(EngineEvent),
+    /// The engine thread stopped.
+    EngineOver,
+}
+
+/// A torrent the engine downloads, to look up which of its web seeds serve every file.
+@derive(Eq, Show)
+pub struct SeedAsk {
+    pub id: core.TorrentId
+    pub name: str
+    /// The torrent's first file, when it has more than one.
+    pub file: Option<str>
+    pub web_seeds: Vec<str>
+}
+
+pub fn Hub.new() -> Hub {
+    Hub {
+        mail: std.sync.Channel.unbounded<Mail>(), engine: std.sync.Channel.unbounded<EngineLetter>(), seeds: std.sync.Channel.unbounded<SeedAsk>(),
+        playing: Playing.new(), leases: Leases.new(), updates: Updates.new(), numbers: std.sync.Mutex.new<u64>(0),
+    }
+}
+
+pub fn Hub.close(move h: Hub) {
+    let Hub { mail, engine, seeds, playing, leases, updates, numbers } = h
+    mail.close_drain({ move m => m.drop() })
+    engine.close_drain({ move l => l.drop() })
+    std.sync.Channel.release(move seeds)
+    playing.close()
+    leases.close()
+    updates.close()
+    let _ = std.sync.Mutex.into_inner(move numbers)
+}
+
+fn Mail.drop(move m: Mail) { match move m { .Command(c) => c.refuse(stopping()), .Event(_) => {}, .EngineOver => {} } }
+
+/// Takes no more mail for the owner, and answers what still waited that the engine stops.
+pub fn Hub.owner_over(h: Hub) {
+    h.mail.close()
+    loop { match h.mail.try_recv() { .Ok(m) => m.drop(), .Err(_) => return } }
+}
+
+fn stopping() -> core.Error { core.Error.new(.DaemonUnavailable, "the engine is shutting down").hinted("run the command again in a moment") }
+
+pub fn Hub.tell(h: Hub, move command: Command) { match move hand(h.mail, .Command(move command)) { .Some(back) => back.drop(), .None => {} } }
+
+pub fn Hub.happened(h: Hub, event: EngineEvent) { match move hand(h.mail, .Event(event.clone())) { .Some(back) => back.drop(), .None => {} } }
+
+/// Asks the owner something, and waits for the answer.
+pub fn Hub.ask<T: std.Portable>(h: Hub, make: |move Reply<T>| -> Command from { make }) -> T fails { core.Error } {
+    let answers: Awaited<T> = Awaited.new()
+    h.tell(make(Reply.to(answers)))
+    match move heard(move answers) { .Some(.Ok(said)) => move said, .Some(.Err(e)) => fail e, .None => fail stopping() }
+}
+
+/// Has the engine do `order`. When it cannot, that stops the download the order names.
+pub fn Hub.order(h: Hub, order: Order) {
+    match move hand(h.engine, EngineLetter { order: order.clone(), reply: .None }) { .Some(back) => back.drop(), .None => {} }
+}
+
+/// Asks the engine something, and waits for the answer.
+pub fn Hub.ask_engine(h: Hub, order: Order) -> Said fails { core.Error } {
+    let answers: Awaited<Said> = Awaited.new()
+    match move hand(h.engine, EngineLetter { order: order.clone(), reply: .Some(Reply.to(answers)) }) { .Some(back) => back.drop(), .None => {} }
+    match move heard(move answers) { .Some(.Ok(said)) => said, .Some(.Err(e)) => fail e, .None => fail core.Error.internal("the engine thread stopped") }
+}
+
+/// A hold on a download no other play has.
+pub fn Hub.fresh_hold(h: Hub) -> u64 { h.numbers.with { mut n => n += 1; n } }
+
+/// The answer that holds `lease` has ended.
+pub fn Hub.end_lease(h: Hub, lease: u64) needs { std.sys.Clock } {
+    h.leases.drop(lease, std.sys.Clock.now())
+    h.playing.over()
+}

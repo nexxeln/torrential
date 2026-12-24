@@ -1,0 +1,212 @@
+/// `torrential connect`: pairs this torrential with an engine on another machine as a device, the way a phone pairs, and
+/// chooses which engine every command drives.
+namespace cli.client
+
+/// How long pairing waits for the engine to connect and answer.
+const PAIR_WITHIN: u64 = 15 * SECOND
+
+/// The engines on other machines this torrential paired with, and the one it drives. Each token lets requests in, so
+/// only this user can read the file.
+@derive(core.Wire)
+pub struct Remotes {
+    /// The engine every command drives, or None for this machine's.
+    using: Option<daemon.wire.Address> = .None
+    paired: Vec<Remote>
+}
+
+/// An engine on another machine, and the device token it gave this machine.
+@derive(Eq, Show, core.Wire)
+pub struct Remote {
+    pub address: daemon.wire.Address
+    pub token: str
+    /// This machine's device ID on that engine.
+    pub device: str
+}
+
+const REMOTES_FIELDS: [str; 2] = ["using?", "paired"]
+const REMOTE_FIELDS: [str; 3] = ["address", "token", "device"]
+
+impl daemon.record.Record for Remotes {
+    fn read(mut r: search.json.Reader) -> Remotes fails { search.Unread } {
+        let all = Remotes { paired: [] }
+        r.object("Remotes")?
+        loop {
+            match r.field("Remotes", REMOTES_FIELDS)? {
+                .Some(0) => all.using = if r.null()? { .None } else { .Some(daemon.wire.Address.read(mut r)?) },
+                .Some(_) => {
+                    r.list()?
+                    while r.more()? { all.paired.push(Remote.read(mut r)?) }
+                }
+                .None => return all,
+            }
+        }
+    }
+}
+
+impl daemon.record.Record for Remote {
+    fn read(mut r: search.json.Reader) -> Remote fails { search.Unread } {
+        let one = Remote { address: daemon.wire.Address.local(0), token: "", device: "" }
+        r.object("Remote")?
+        loop {
+            match r.field("Remote", REMOTE_FIELDS)? {
+                .Some(0) => one.address = daemon.wire.Address.read(mut r)?,
+                .Some(1) => one.token = r.text()?,
+                .Some(_) => one.device = r.text()?,
+                .None => return one,
+            }
+        }
+    }
+}
+
+fn Remotes.read(paths: daemon.Paths) -> Remotes needs { std.sys.Fs } fails { core.Error } {
+    let file = paths.remotes()
+    let why = match (try std.sys.Fs.read(file)) {
+        .Ok(bytes) => match (try daemon.record.of<Remotes>(bytes)) { .Ok(remotes) => return remotes, .Err(e) => e.why },
+        .Err(e) => if e.kind is .NotFound { return Remotes { paired: [] } } else { daemon.files.why(e) },
+    }
+    fail core.Error.new(.StateCorrupt, "cannot read $file: $why").hinted("run torrential connect --local, or connect to the engine again")
+}
+
+fn Remotes.write(r: Remotes, paths: daemon.Paths) needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+    let file = paths.remotes()
+    let text: [u8] = core.json.encode_pretty(r)
+    try {
+        daemon.files.make_folders(paths.state, 0o777)?
+        daemon.files.write_private(file, text)?
+    } catch { e => fail core.Error.new(.StateCorrupt, "cannot write $file: ${daemon.files.why(e)}") }
+}
+
+/// The engine on another machine every command drives, or None for this machine's.
+pub fn Remotes.using(paths: daemon.Paths) -> Option<Remote> needs { std.sys.Fs } fails { core.Error } {
+    let remotes = Remotes.read(paths)?
+    let address = match remotes.using { .Some(a) => a.clone(), .None => return .None }
+    remotes.at(address)
+}
+
+fn Remotes.at(r: Remotes, address: daemon.wire.Address) -> Option<Remote> {
+    for p in r.paired { if p.address == address { return .Some(p.clone()) } }
+    .None
+}
+
+/// Refuses what only this machine's engine can do while this torrential drives another: `why`, and what to do `instead`.
+pub fn local_only(paths: daemon.Paths, why: str, instead: str) needs { std.sys.Fs } fails { core.Error } {
+    if Remotes.using(paths)? is .Some(chosen) { fail core.Error.new(.LocalOnly, "$why, and this torrential drives the engine at ${chosen.address.text()}").hinted(instead) }
+}
+
+@derive(core.Wire) @core.Wire(tag: "engine", rename_all: "snake_case")
+enum Connected { Local, Remote { address: daemon.wire.Address, device: str, version: str } }
+
+pub fn connect_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
+    let paths = daemon.Paths.from_process(env)?
+    let remotes = Remotes.read(paths)?
+    let typed: Option<str> = if m.has("local") { .None } else { m.text("address") }
+    let typed = match typed {
+        .Some(t) => t,
+        .None => { remotes.using = .None; remotes.write(paths)?; return shown(mode, .Local) }
+    }
+    let (address, linked) = try { daemon.wire.Address.parse(typed)? } catch { e => fail core.Error.new(.Usage, e.why).hinted("pass a URL, a host:port, or a machine's name") }
+    if is_this_machine(address) {
+        fail core.Error.new(.Usage, "${address.text()} is this machine").hinted("run torrential connect --local to use this machine's engine")
+    }
+    let code: Option<str> = match m.text("code") { .Some(c) => .Some(c), .None => linked }
+    let (chosen, conn) = match code {
+        .Some(code) => paired(address, code, env)?,
+        .None => match remotes.at(address) {
+            .Some(saved) => match (try remote(saved, env)) {
+                .Ok(conn) => (saved, conn),
+                .Err(e) => if e.code == .NotPaired { paired(address, typed_code(address, mode)?, env)? } else { fail e },
+            },
+            .None => paired(address, typed_code(address, mode)?, env)?,
+        },
+    }
+    let kept: Vec<Remote> = [p.clone() for p in remotes.paired if p.address != address]
+    kept.push(chosen.clone())
+    Remotes { using: .Some(address), paired: kept }.write(paths)?
+    shown(mode, .Remote { address: chosen.address, device: chosen.device, version: conn.engine_version })
+}
+
+/// Pairs with the engine at `address` and checks that it answers this torrential's requests.
+fn paired(address: daemon.wire.Address, code: str, env: daemon.Env) -> (Remote, Conn) needs { std.sys.Host } fails { core.Error } {
+    let new = pair(address, code)?
+    let conn = remote(new, env)?
+    (new, conn)
+}
+
+/// Whether `address` names this machine by its loopback address, where the engine counts every request as this
+/// machine's own.
+fn is_this_machine(address: daemon.wire.Address) -> bool {
+    if address.host == "localhost" || address.host == "::1" { return true }
+    let ip: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(address.host)
+    match ip { .Some(ip) => ip.octets()[0] == 127, .None => false }
+}
+
+/// The pairing code, which the person types in a terminal.
+fn typed_code(address: daemon.wire.Address, mode: cli.output.Mode) -> str needs { std.sys.Stdio } fails { core.Error } {
+    let at = address.text()
+    let needed = core.Error.new(.NotPaired, "pairing with the engine at $at needs a code").hinted("run torrential devices add on that machine, then torrential connect $at --code <code>")
+    if mode != .Human || !std.sys.Stdio.is_tty(0) { fail needed }
+    let _ = try std.sys.Stdio.write_err_bytes("Run torrential devices add on the machine at $at, then type the code it shows: ")
+    let line = try { read_line()? } catch { e => fail core.Error.internal(daemon.files.why(e)) }
+    let code = core.text.trim(line)
+    if code == "" { fail needed }
+    code
+}
+
+/// The next line a person types, with its end, or an empty text at the end of the input.
+fn read_line() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let typed = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in_max(mut typed, 1)?
+        if n == 0 { break }
+        let bytes = typed.view_of()
+        if bytes[bytes.len - 1] == '\n' { break }
+    }
+    std.text.from_utf8_lossy(typed.view_of())
+}
+
+@derive(core.Wire) struct PairCode { code: str }
+@derive(core.Wire) struct PairedDevice { device: core.Device }
+@derive(core.Wire) struct PairFailed { error: core.Error }
+
+/// Pairs as a phone does: posts the code to the engine's pairing route, which answers with the device it added and its
+/// token in a cookie.
+fn pair(address: daemon.wire.Address, code: str) -> Remote needs { std.sys.Host } fails { core.Error } {
+    let body: [u8] = core.json.encode(PairCode { code: code.clone() })
+    let answer = std.bytes.Bytes.new()
+    let head: daemon.wire.Head = try {
+        let (head, reader) = daemon.wire.exchange(address, "POST", "/api/pair", [("Content-Type", "application/json")], body, PAIR_WITHIN)?
+        let read: Result<(), daemon.wire.Failed> = try { while reader.read(mut answer)? {} }
+        reader.close()
+        if read is .Err(e) { fail e.clone() }
+        head
+    } catch { e => fail unreachable(address, e) }
+    let token: Option<str> = match head.header("set-cookie") {
+        .Some(cookie) => core.text.after(core.text.trim(core.text.split(cookie, ";")[0]), "${daemon.devices.COOKIE}="),
+        .None => .None,
+    }
+    let device: Option<PairedDevice> = try core.json.decode_bytes<PairedDevice>(answer.view_of())
+    if head.status == 200 {
+        if token is .Some(token) { if device is .Some(d) { return Remote { address: address.clone(), token, device: d.device.id.clone() } } }
+    }
+    let refused: Option<PairFailed> = try core.json.decode_bytes<PairFailed>(answer.view_of())
+    if refused is .Some(f) { fail f.error.clone() }
+    let first = core.text.split(std.text.from_utf8_lossy(answer.view_of()), "\n")[0].clone()
+    let why = if first.ends_with("\r") { first[0..first.len() - 1].clone() } else { first }
+    fail core.Error.new(.NotPaired, "the engine at ${address.text()} refused to pair with HTTP ${head.status}: ${if why == "" { "no reason given" } else { why }}")
+}
+
+fn shown(mode: cli.output.Mode, connected: Connected) -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let doc = match connected {
+        .Local => cli.output.Doc {
+            body: .Fields { title: [], fields: [("engine", cli.output.styled("this machine's", .Mint))] },
+            summary: ["every command drives the engine on this machine again"],
+            next: .Some("torrential engine status"),
+        },
+        .Remote { address, device, version } => cli.output.Doc {
+            body: .Fields { title: [], fields: [("engine", cli.output.styled(address.text(), .Accent)), ("version", cli.output.cell(version)), ("device", cli.output.cell(device))] },
+            summary: ["every command drives that engine now; torrential connect --local switches back"],
+            next: .Some("torrential status"),
+        },
+    }
+    cli.output.emit(mode, doc, cli.output.typed("connect", connected))
+}

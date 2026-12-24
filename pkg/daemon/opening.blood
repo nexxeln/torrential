@@ -1,0 +1,150 @@
+/// The first look at the engine's database, before the engine does anything with it.
+namespace daemon
+
+/// The torrent files in the database are read by several tasks from this many bytes on. Reading fewer is done sooner than the tasks
+/// are there.
+const MANY: u64 = 2 * 1024 * 1024
+const READERS: u64 = 4
+
+/// The database that the steps of `migrations` make, packed with gzip. A test says when it is not, and what it is then.
+const NEW_DATABASE: str = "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"
+
+/// Opens the database at `path` as `Db.connect` does, and empties the write-ahead log the last engine left. The answer has the
+/// downloads in it too, read on the connection that checked them, which has every page and the schema at hand. It has none when
+/// something keeps them from being read. Who loads them again then says what.
+fn open_state(path: str) -> (Db, Option<Vec<JobEntry>>) needs { Torrents, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { core.Error } {
+    let _: Option<()> = try drop_empty(path)
+    keep_old(path)?
+    let _: Option<()> = try make_new(path)
+    let conn = checked(path, migrations())?
+    let jobs: Option<Vec<JobEntry>> = try entries(path, mut conn)
+    // Nothing else reads the database now, or the log could not be emptied.
+    let _ = try first_value(mut conn, EMPTY_LOG)
+    bsqlite.Database.close(move conn)
+    (Db { path: path.clone() }, jobs)
+}
+
+/// Removes a database file with nothing in it. SQLite makes one before it writes, so an older torrential that was killed then left
+/// it, and took it for a new database at its next start. With a log or a journal beside it there is something to read.
+fn drop_empty(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_there("$path-wal") || is_there("$path-journal") { return }
+    let found = std.sys.Fs.lstat(path)?
+    if found.kind == std.sys.FileKind.File && found.len == 0 { daemon.files.remove(path)? }
+}
+
+/// Makes the database at `path` where there is none, whole or not at all: it gets its name once it is on the disk. The steps would
+/// take a dozen synced writes, and bsqlite reads the whole schema again after each statement, so what they come to is in the program.
+/// When this fails, `checked` takes the steps, and says what is wrong.
+fn make_new(path: str) needs { std.sys.Fs } fails { std.Malformed, std.compress.gzip.Error, std.sys.IoError } {
+    // A log or journal without its database would be taken for the new one's.
+    for end in ["", "-wal", "-journal"] { if is_there("$path$end") { return } }
+    let bytes = std.compress.gzip.decompress(std.enc.base64_decode_vec(NEW_DATABASE, .Standard)?, 1 << 20)?
+    let new = "$path.new"
+    // An engine that was killed here left one.
+    daemon.files.remove(new)?
+    defer { let _: Option<()> = try daemon.files.remove(new) }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(new), .Truncate, 0o644)?
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(file, bytes)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move file)
+    written?
+    std.sys.Fs.rename(new, path)?
+    sync_folder(path)?
+}
+
+/// The copy of the database at `path` as 0.8.1 or an older torrential left it.
+fn kept_path(path: str) -> str { "${if path.ends_with(".db") { path[0..path.len() - 3].clone() } else { path.clone() }}.before-0.9.0.bak" }
+
+/// Copies the database at `path` beside it before this torrential writes to it for the first time, so a person can go back to the
+/// torrential that made it. The log an engine that was killed left goes along, under the name SQLite looks for beside the copy.
+/// The copy is on the disk, and has its name, before this returns, and one that is there is never written again. The database
+/// stays closed when there can be no copy.
+fn keep_old(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let kept = kept_path(path)
+    if !is_there(path) || is_there(kept) { return }
+    let new = "$kept.new"
+    let done: Result<(), std.sys.IoError> = try {
+        // The database gets its name last, for that is what says that the copy is whole.
+        for end in ["-wal", "-journal"] {
+            daemon.files.remove("$kept$end")?
+            if is_there("$path$end") { copy_synced("$path$end", "$kept$end")? }
+        }
+        copy_synced(path, new)?
+        sync_folder(path)?
+        std.sys.Fs.rename(new, kept)?
+        sync_folder(path)?
+    }
+    let .Err(e) = done else { return }
+    // Without the database these are no copy, and they may be what fills the disk.
+    if !is_there(kept) { for part in [new, "$kept-wal", "$kept-journal"] { let _: Option<()> = try daemon.files.remove(part) } }
+    let full = match e.kind { .Other { code } => code == std.os.ENOSPC, _ => false }
+    if !full { fail core.Error.new(.StorageError, "cannot copy the state database $path to $kept before the update changes it: ${daemon.files.why(e)}").hinted("nothing was changed; make sure that folder is writable, then run the command again") }
+    let bytes: u64 = 0
+    for end in ["", "-wal", "-journal"] { let size: Option<u64> = try { std.sys.Fs.stat("$path$end")?.len }; bytes += size ?? 0 }
+    fail core.Error.new(.StorageError, "the disk containing $path is too full to copy the state database before the update changes it")
+        .hinted("nothing was changed; free ${core.units.size(bytes)} on that disk, then run the command again")
+}
+
+/// Copies the file `from` to `to`, which only this user can read, and waits until the disk has it.
+fn copy_synced(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .Truncate, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    let part = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        part.clear()
+        let read = std.sys.Fs.read_at(source, at, COPIED_AT_ONCE, mut part)?
+        if read == 0 { break }
+        std.sys.Fs.write_all(file, part.view_of())?
+        at += read
+    }
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+const COPIED_AT_ONCE: u64 = 1 << 20
+
+/// Has the disk keep the names in the folder of `path`. Windows has no such call.
+fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(daemon.files.parent(path) ?? "."))?
+}
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } { match (try std.sys.Fs.lstat(path)) { .Err(e) => !(e.kind is .NotFound), .Ok(_) => true } }
+
+/// The downloads in the database of `conn`, in the order of their IDs.
+fn entries(path: str, mut conn: bsqlite.Database) -> Vec<JobEntry> needs { Torrents, std.sys.Fs, std.tasks.Tasks } fails { core.Error } {
+    let set: Result<bsqlite.RowSet, bsqlite.Error> = try conn.query(JOBS)
+    let stored = read_jobs(path, rows_of(path, move set)?)?
+    let bytes: u64 = 0
+    for job in stored { if job.metainfo is .Some(file) { bytes += file.len() } }
+    in_order(if bytes < MANY { [entry_of(job)? for job in stored] } else { entries_by_tasks(stored)? })
+}
+
+/// The same as `entry_of` for each of `stored`, by several tasks at once.
+fn entries_by_tasks(stored: Vec<StoredJob>) -> Vec<JobEntry> needs { Torrents, std.tasks.Tasks } fails { core.Error } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let all: Vec<JobEntry> = Vec.with_capacity(stored.len())
+    let wrong: Option<core.Error> = .None
+    scope {
+        let tasks: Vec<std.tasks.Task<Result<Vec<JobEntry>, core.Error>, std.tasks.NoError>> = []
+        for _ in 0..READERS { tasks.push(fork { try some_entries(stored, next) }) }
+        for t in move tasks {
+            match std.tasks.Task.join_ok(move t) { .Ok(some) => for job in move some { all.push(move job) }, .Err(e) => { wrong = .Some(e) } }
+        }
+    }
+    match wrong { .Some(e) => fail e, .None => all }
+}
+
+/// The entries of those in `stored` that no other task took, by the count in `next`.
+fn some_entries(stored: Vec<StoredJob>, next: std.sync.Atomic<u64>) -> Vec<JobEntry> needs { Torrents } fails { core.Error } {
+    let some: Vec<JobEntry> = []
+    loop {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= stored.len() { return some }
+        some.push(entry_of(stored[i])?)
+    }
+}

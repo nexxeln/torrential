@@ -1,0 +1,295 @@
+/// Moves a file the person chose the folder for to their Trash, so nothing of theirs that torrential takes
+/// away is gone for good.
+namespace daemon
+
+/// Where the files of a download in a folder the person chose go when they delete them.
+@derive(Eq, Show)
+pub enum Trash {
+    /// The Finder Trash, on macOS.
+    Finder,
+    /// The Recycle Bin, on Windows.
+    RecycleBin,
+    /// The freedesktop trash: `home` for a file on its disk, and otherwise the trash at the top of the disk
+    /// the file is on.
+    Freedesktop { home: str },
+    /// Only the freedesktop trash in this folder. Tests use it, so they never touch the person's Trash.
+    At(str),
+}
+
+/// What a move to the Trash did with a file.
+@derive(Copy, Eq, Show)
+pub enum Trashed {
+    /// The file is in the Trash.
+    Moved,
+    /// The Trash says it took the file, but torrential cannot look in the Trash to check it took that file and
+    /// not another put in its place. macOS keeps a program without Full Disk Access out of ~/.Trash.
+    Unchecked,
+}
+
+/// Why a file stays where it is.
+@derive(Eq, Show)
+pub enum Stays {
+    /// Another program has it open, which Windows lets stop a move. It can go once that program lets go.
+    Busy(str),
+    /// It stays for good, for this reason.
+    For(str),
+}
+
+const NO_TRASH: str = "there is no Trash on the disk it is on"
+const NO_SAFE_MOVE: str = "the disk it is on cannot move it to the Trash in one step that never replaces another file"
+const REPLACED: str = "it was replaced after you asked to delete it"
+const BUSY: str = "another program has it open, so torrential tries again once it lets go"
+
+/// The person's Trash on this system. `data_home` is `$XDG_DATA_HOME`, or `~/.local/share`.
+pub fn Trash.system(data_home: str) -> Trash {
+    match std.os.target() {
+        .MacOs => .Finder,
+        .Windows => .RecycleBin,
+        _ => .Freedesktop { home: daemon.files.join(data_home, "Trash") },
+    }
+}
+
+/// Moves the file `name` in `folder` to the Trash, while it is the file `file`. `path` is where the person
+/// knows it to be. A file that cannot go stays where it is, and says why.
+pub fn Trash.put(t: Trash, folder: host.Folder, name: str, path: str, file: host.Identity) -> Trashed
+    needs { host.FolderCalls, host.Bins, Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } fails { Stays }
+{
+    match t {
+        .Finder => return finder(folder, name, file)?,
+        .RecycleBin => recycle_bin(folder, name, file)?,
+        .Freedesktop { home } => {
+            let found = freedesktop(home, folder, path)?
+            let (trash, from) = move found
+            defer host.Folder.close(move trash)
+            put_in(trash, folder, name, from, file)?
+        },
+        .At(dir) => {
+            let made: Option<()> = try daemon.files.make_folders(dir, 0o777)
+            if made.is_none() { fail Stays.For(NO_TRASH) }
+            let trash = opened(dir)?
+            defer host.Folder.close(move trash)
+            put_in(trash, folder, name, path, file)?
+        },
+    }
+    .Moved
+}
+
+/// Checks that a move took the file `file` to `to` in `into`, and puts anything else back at `name` in `folder`,
+/// where it was. Answers why it stays, and whether it went back.
+fn check_moved(into: host.Folder, to: str, folder: host.Folder, name: str, file: host.Identity) -> Option<(str, bool)> needs { host.FolderCalls, std.os.Libc, Disk } {
+    let entry: Option<host.Entry> = try into.entry(to)
+    if entry is .Some(e) && e.identity == file { return .None }
+    let back: Option<()> = try Disk.move_new(into, to, folder, name)
+    if back.is_some() { return .Some((REPLACED, true)) }
+    // Something else is at its name by now, so it stays in the Trash.
+    .Some(("$REPLACED, and what took its place is in the Trash, as its name is taken now", false))
+}
+
+/// What became of the file `file` at `name` in `folder` once the Trash said it took it to `at`, if it said where.
+/// It is the file, or it goes back where it was. A Trash torrential cannot look in took it unchecked.
+fn in_trash(at: Option<str>, folder: host.Folder, name: str, file: host.Identity) -> Trashed needs { host.FolderCalls, std.os.Libc, Disk } fails { Stays } {
+    let at = match at { .Some(at) => at.clone(), .None => return .Unchecked }
+    let to = match daemon.files.name(at) { .Some(to) => to, .None => return .Unchecked }
+    let trash = match (try host.Folder.open_nofollow(daemon.files.parent(at) ?? "")) { .Ok(f) => move f, .Err(_) => return .Unchecked }
+    defer host.Folder.close(move trash)
+    let there: Option<host.Entry> = try trash.entry(to)
+    if there.is_none() { return .Unchecked }
+    match check_moved(trash, to, folder, name, file) { .Some(kept) => fail Stays.For(kept.0.clone()), .None => .Moved }
+}
+
+/// Moves `name` in `folder` to the Finder Trash.
+fn finder(folder: host.Folder, name: str, file: host.Identity) -> Trashed needs { host.Held, host.Bins, Disk } fails { Stays } {
+    // Where the folder checked is now, so what goes is the file found there.
+    let place = match (try folder.path()) { .Ok(place) => place, .Err(e) => fail not_trashed(daemon.files.why(e)) }
+    match host.finder_trash(daemon.files.join(place, name)) {
+        .Taken(at) => in_trash(at, folder, name, file)?,
+        .NoTrash | .Busy => fail Stays.For(NO_TRASH),
+        .Failed(why) => fail not_trashed(why),
+    }
+}
+
+/// Moves `name` in `folder` to the Recycle Bin, while it is the file `file`.
+fn recycle_bin(folder: host.Folder, name: str, file: host.Identity) needs { host.Held, host.Bins } fails { Stays } {
+    match (try folder.entry(name)) {
+        .Ok(entry) => if entry.identity != file { fail Stays.For(REPLACED) },
+        .Err(e) => fail not_recycled(daemon.files.why(e)),
+    }
+    let place = match (try folder.path()) { .Ok(place) => place, .Err(e) => fail not_recycled(daemon.files.why(e)) }
+    match host.recycle(daemon.files.join(place, name)) {
+        .Taken(_) => {}
+        .NoTrash => fail Stays.For(NO_TRASH),
+        .Busy => fail Stays.Busy(BUSY),
+        .Failed(why) => fail not_recycled(why),
+    }
+    match (try folder.entry(name)) {
+        .Ok(_) => fail not_recycled("it is still there"),
+        .Err(e) => if e.kind != std.sys.IoKind.NotFound { fail not_recycled("it is still there") },
+    }
+}
+
+fn not_trashed(why: str) -> Stays { .For("it could not go to the Trash: $why") }
+fn not_recycled(why: str) -> Stays { .For("it could not go to the Recycle Bin: $why") }
+
+fn on_disk(path: str, device: u64) -> bool needs { host.Held } {
+    let found: Option<host.Identity> = try host.identity(path)
+    match found { .Some(id) => id.device == device, .None => false }
+}
+
+/// `path`, then each folder above it.
+fn upwards(path: str) -> Vec<str> {
+    let out: Vec<str> = [path.clone()]
+    loop {
+        match daemon.files.parent(out[out.len() - 1]) { .Some(up) => { if up == "" { return out }; out.push(up) }, .None => return out }
+    }
+}
+
+/// The freedesktop trash for a file in `folder` at `path`, and the path to note it came from: `home` when it is on
+/// the same disk, and otherwise the trash at the top of the file's disk, which notes the path from that top folder.
+fn freedesktop(home: str, folder: host.Folder, path: str) -> (host.Folder, str) needs { host.FolderCalls, std.os.Libc, std.sys.Fs, host.Calls } fails { Stays } {
+    let id: Option<host.Identity> = try folder.identity()
+    let device = match id { .Some(id) => id.device, .None => fail Stays.For(NO_TRASH) }
+    for up in upwards(home) {
+        let there: Option<host.Identity> = try host.identity(up)
+        if there is .Some(found) {
+            if found.device != device { break }
+            let made: Option<()> = try daemon.files.make_folders(home, 0o777)
+            if made.is_none() { fail Stays.For(NO_TRASH) }
+            return (opened(home)?, path.clone())
+        }
+    }
+    let real = match host.real_path(daemon.files.parent(path) ?? "") { .Some(real) => real, .None => fail Stays.For(NO_TRASH) }
+    let top = ""
+    for up in upwards(real) { if on_disk(up, device) { top = up.clone() } else { break } }
+    let last = daemon.files.name(path) ?? ""
+    if top == "" || last == "" { fail Stays.For(NO_TRASH) }
+    let below = real[top.len()..real.len()].clone()
+    let from = daemon.files.join(if below.starts_with("/") { below[1..below.len()].clone() } else { below }, last)
+    let at = opened(top)?
+    defer host.Folder.close(move at)
+    let trash = on_that_disk(at)?
+    errdefer host.Folder.close(move trash)
+    let id: Option<host.Identity> = try trash.identity()
+    let owner: Option<(u32, u32)> = try trash.owner()
+    let same = match id { .Some(id) => id.device == device, .None => false }
+    let mine = match owner { .Some(o) => o.0 == host.uid(), .None => false }
+    if !same || !mine { fail Stays.For(NO_TRASH) }
+    (move trash, from)
+}
+
+/// The person's trash folder in `top`, the top folder of a disk.
+fn on_that_disk(top: host.Folder) -> host.Folder needs { host.FolderCalls, std.os.Libc, host.Calls } fails { Stays } {
+    // An administrator's shared .Trash is used only when it is a real folder with the sticky bit.
+    let shared: Option<host.Folder> = try shared_trash(top)
+    match move shared { .Some(made) => move made, .None => made_folder(top, ".Trash-${host.uid()}")? }
+}
+
+fn shared_trash(top: host.Folder) -> host.Folder needs { host.FolderCalls, std.os.Libc, host.Calls } fails { Stays, std.sys.IoError } {
+    let shared = top.open_in(".Trash")?
+    defer host.Folder.close(move shared)
+    if shared.owner()?.1 & 0o1000 == 0 { fail Stays.For(NO_TRASH) }
+    made_folder(shared, "${host.uid()}")?
+}
+
+/// Moves `name` in `folder` into the freedesktop trash `trash`, noting that it came from `from`, and puts it back
+/// when it was not the file `file`.
+fn put_in(trash: host.Folder, folder: host.Folder, name: str, from: str, file: host.Identity) needs { host.FolderCalls, std.os.Libc, std.sys.Clock, std.sys.Fs, Disk } fails { Stays } {
+    // Every move is one step that never replaces what is there. There is no move in two steps, as a second name and then
+    // the first removed, since it would remove for good a file saved at `name` in between.
+    let files = made_folder(trash, "files")?
+    defer host.Folder.close(move files)
+    let info = made_folder(trash, "info")?
+    defer host.Folder.close(move info)
+    let note = "[Trash Info]\nPath=${escaped(from)}\nDeletionDate=${deletion_date()}\n"
+    let n: u64 = 1
+    loop {
+        let named = numbered(name, n)
+        let entry = "$named.trashinfo"
+        n += 1
+        // The name is taken in info first, and only if no one has, as the spec has every trash do.
+        let fd = match (try info.create_new(entry)) {
+            .Ok(fd) => move fd,
+            .Err(e) => { if e.kind == std.sys.IoKind.Exists { continue }; fail stays(e) },
+        }
+        match (try noted_move(move fd, note, folder, name, files, named)) {
+            .Ok(_) => {
+                match check_moved(files, named, folder, name, file) {
+                    .None => return,
+                    .Some(kept) => {
+                        if kept.1 { let _ = try info.remove_file(entry) }
+                        fail Stays.For(kept.0.clone())
+                    },
+                }
+            },
+            .Err(e) => {
+                let _ = try info.remove_file(entry)
+                if e.kind != std.sys.IoKind.Exists { fail stays(e) }
+            },
+        }
+    }
+}
+
+fn noted_move(move fd: std.os.Fd, note: str, folder: host.Folder, name: str, files: host.Folder, named: str) needs { std.sys.Fs, Disk } fails { std.sys.IoError } {
+    let text: [u8] = note
+    let wrote = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close_quiet(move fd)
+    match wrote { .Ok(_) => {}, .Err(e) => fail e }
+    Disk.move_new(folder, name, files, named)?
+}
+
+fn stays(e: std.sys.IoError) -> Stays {
+    if host.is_locked(e) { return .Busy(BUSY) }
+    match e.kind {
+        .Other { code: 18 } => .For(NO_TRASH),
+        .Invalid => .For(NO_SAFE_MOVE),
+        _ => not_trashed(daemon.files.why(e)),
+    }
+}
+
+/// Opens the folder at `path`, never through a link at its last part.
+fn opened(path: str) -> host.Folder needs { host.Held } fails { Stays } {
+    match (try host.Folder.open_nofollow(path)) { .Ok(f) => move f, .Err(_) => fail Stays.For(NO_TRASH) }
+}
+
+/// Opens the folder `name` in `dir`, making it, for the person alone, when it is not there.
+fn made_folder(dir: host.Folder, name: str) -> host.Folder needs { host.Held } fails { Stays } {
+    match (try dir.make(name, 0o700)) { .Ok(_) => {}, .Err(e) => if e.kind != std.sys.IoKind.Exists { fail Stays.For(NO_TRASH) } }
+    match (try dir.open_in(name)) { .Ok(f) => move f, .Err(_) => fail Stays.For(NO_TRASH) }
+}
+
+/// `name` for the `n`th try: `a.mkv`, then `a.2.mkv`, `a.3.mkv`.
+fn numbered(name: str, n: u64) -> str {
+    if n == 1 { return name.clone() }
+    let bytes: [u8] = name
+    let dot = bytes.len
+    let i = bytes.len
+    while i > 1 { i -= 1; if bytes[i] == 46 { dot = i; break } }
+    "${name[0..dot]}.$n${name[dot..name.len()]}"
+}
+
+/// `path` escaped as in a URL, as the spec says a trash info file holds it.
+fn escaped(path: str) -> str {
+    let out = std.text.with_capacity(path.len())
+    let bytes: [u8] = path
+    let digits = "0123456789ABCDEF"
+    let digits: [u8] = digits
+    for b in bytes {
+        // One of -_.!~*'()/
+        let mark = b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b >= 39 && b <= 42 || b == 47
+        let plain = mark || b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122
+        let c = b.to_u32()
+        if plain { std.text.push_scalar(mut out, c) } else {
+            std.text.push(mut out, "%")
+            std.text.push_scalar(mut out, digits[(b >> 4).to_u64()].to_u32())
+            std.text.push_scalar(mut out, digits[(b & 15).to_u64()].to_u32())
+        }
+    }
+    out
+}
+
+/// Now in local time, as YYYY-MM-DDThh:mm:ss.
+fn deletion_date() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset: Option<i64> = try std.sys.Clock.zone_offset(now)
+    let text = core.units.timestamp(now.ns / 1_000_000_000 + (offset ?? 0))
+    text[0..text.len() - 1].clone()
+}

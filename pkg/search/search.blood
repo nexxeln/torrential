@@ -1,0 +1,235 @@
+/// Turns a `core.SearchQuery` into a `core.SearchResult`: every selected source runs at once under the query's
+/// deadline, listings merge by torrent, and one ranking orders them, so a human and an agent see the same list.
+///
+/// The engine owns one `Search`. It never starts a download. What a search leaves for later, such as hashing the
+/// other releases a page lists, is done by `Search.work`, which the engine runs beside everything else.
+namespace search
+
+pub struct Search {
+    /// The sources a search may use, which `Search.reconfigure` replaces whole.
+    registry: std.sync.Mutex<Registry>
+    stores: Stores
+    /// The results this search keeps for later lookups by ID.
+    pub cache: ResultCache
+    /// archive.org's answers about an item's servers, asked for as its `.torrent` file was fetched, so a download
+    /// of it starts from those servers.
+    servers: std.sync.Mutex<Vec<Servers>>
+    jobs: std.sync.Channel<Job>
+}
+
+/// A search under way, with answers merged and ranked like the final result. Pending sources follow the query's
+/// source order, or authority order when it names none.
+@derive(Eq, Show)
+pub struct Progress { pub result: core.SearchResult, pub pending: Vec<str> }
+
+/// Whoever waits for a search. It is only called on the task that searches.
+pub service Watch {
+    /// Whether anyone is told of progress.
+    fn listens() -> bool { true }
+    /// The profile to rank for now, where the query asked for `asked`. Called each time results change, so a
+    /// profile that becomes known during the search applies.
+    fn rank_for(asked: core.Profile) -> core.Profile;
+    /// Sources answered while others are still pending. Answers that arrive together make one call.
+    fn progress(p: Progress);
+}
+
+/// Nobody: ranks for the query's own profile.
+pub layer Watch.Nobody: Watch {
+    fn listens() -> bool { false }
+    fn rank_for(asked: core.Profile) -> core.Profile { asked.clone() }
+    fn progress(p: Progress) {}
+}
+
+/// Fails with `usage` when the config names an unknown source or a bad URL.
+pub fn Search.new(config: SearchConfig, move cache: ResultCache) -> Search needs { std.sys.Fs } fails { core.Error } {
+    let read: Result<Registry, core.Error> = try { Registry.new(config)? }
+    match read {
+        .Ok(registry) => Search {
+            registry: std.sync.Mutex.new<Registry>(registry.clone()), stores: Stores.new(config.cache_dir), cache
+            servers: std.sync.Mutex.new<Vec<Servers>>([]), jobs: std.sync.Channel.new<Job>(0)
+        },
+        .Err(e) => {
+            ResultCache.close(move cache)
+            fail e.clone()
+        }
+    }
+}
+
+/// Ends the search, once its worker has. The cache outlives it.
+pub fn Search.close(move s: Search) -> ResultCache {
+    let Search { registry, stores, cache, servers, jobs } = s
+    let _ = std.sync.Mutex.into_inner(move registry)
+    let _ = std.sync.Mutex.into_inner(move servers)
+    Stores.close(move stores)
+    std.sync.Channel.release(move jobs)
+    cache
+}
+
+fn Search.sources_now(s: Search) -> Registry { s.registry.with { mut r => r.clone() } }
+
+/// Every enabled source, most authoritative first.
+pub fn Search.sources(s: Search) -> Vec<SourceInfo> { [SourceInfo { name: x.meta.name.clone(), lawful: x.meta.lawful } for x in s.sources_now().enabled] }
+
+/// Searches the Torznab indexers and leaves out the sources `config` names from now on. Searches under way finish
+/// with the sources they started with. Fails with `usage`, and changes nothing, when the config names an unknown
+/// source or a bad URL.
+pub fn Search.reconfigure(s: Search, config: SearchConfig) fails { core.Error } {
+    let registry = Registry.new(config)?
+    s.registry.with { mut r => r = registry.clone() }
+}
+
+/// One source asked one query.
+struct Lookup { source: Source, terms: Terms, key: AnswerKey }
+
+struct Finished { at: u64, run: Run }
+
+/// Returns by the query's deadline. A source that has not answered by then is reported as `timeout`. Fails with
+/// `providers_unavailable` when no source answered, and with `usage` for a query without words or an unknown
+/// source. A query with a wanted title searches each of the title's queries at every source, and a source is
+/// pending until all have answered.
+pub fn Search.search(s: Search, query: core.SearchQuery) -> core.SearchResult needs { Web, Watch, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let started = std.sys.Clock.now()
+    let texts: Vec<Terms> = match query.wanted {
+        .Some(wanted) => [Terms.parse(text) for text in wanted.queries()],
+        .None => [Terms.parse(query.text)],
+    }
+    if texts.any({ t => t.words.is_empty() }) {
+        fail core.Error.new(.Usage, "a search needs at least one word").hinted("torrential search <words>")
+    }
+    let deadline = started + query.timeout_ms.to_u64() * MILLISECOND
+    let selected = s.sources_now().select(query.sources)?
+    if query.wanted.is_some() { selected.retain { x => x.video } }
+    // By source, then by text, so runs merge in the same order however they finish.
+    let lookups: Vec<Lookup> = []
+    for source in selected {
+        for terms in texts {
+            let key = AnswerKey { source: source.meta.name.clone(), scope: source.scope(), text: terms.text.clone(), adult: query.adult, title: query.wanted.is_some() }
+            lookups.push(Lookup { source: source.clone(), terms: terms.clone(), key })
+        }
+    }
+    let runs: Vec<Option<Run>> = []
+    for l in lookups {
+        let cached: Option<Vec<Observation>> = if query.fresh { .None } else { s.cache.answer(l.key, started) }
+        runs.push(match cached { .Some(rows) => .Some(Run { source: l.source.meta.clone(), answer: .Cached(rows.clone()), elapsed_ms: 0 }), .None => .None })
+    }
+    let round = Round { query: query.clone(), terms: texts[0].clone(), pending: [x.meta.name.clone() for x in selected], texts: texts.len(), started }
+    let finished: std.sync.Channel<Finished> = std.sync.Channel.new<Finished>(0)
+    let made: Option<Result<Assembled, core.Error>> = .None
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..lookups.len() { if runs[i].is_none() { tasks.push(fork { s.look_up(finished, lookups[i], i, query, started, deadline) }) } }
+        s.gather(finished, round, mut runs)
+        // The first query's words weigh relevance, since it names the title most fully. The lookups put their rows in the cache
+        // meanwhile.
+        let all = answered_runs(std.mem.replace<Vec<Option<Run>>>(mut runs, []))
+        made = .Some(try assemble(query, Watch.rank_for(query.profile), round.terms, all, milliseconds_since(started)))
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move finished)
+    s.stores.save()
+    let out: Assembled = match move made { .Some(.Ok(out)) => out, .Some(.Err(e)) => fail e, .None => fail core.Error.internal("the search was given up") }
+    s.cache.remember(s.saved_links(out.linked))
+    out.result
+}
+
+/// What stays the same while a search's answers come in.
+struct Round { query: core.SearchQuery, terms: Terms, pending: Vec<str>, texts: u64, started: u64 }
+
+fn answered_runs(move runs: Vec<Option<Run>>) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for r in move runs { match move r { .Some(run) => out.push(move run), .None => {} } }
+    out
+}
+
+/// Takes every answer as it comes, and tells of them while others are pending.
+fn Search.gather(s: Search, finished: std.sync.Channel<Finished>, round: Round, mut runs: Vec<Option<Run>>) needs { Watch, std.sys.Clock } {
+    let left: u64 = 0
+    for r in runs { if r.is_none() { left += 1 } }
+    let news = left < runs.len()
+    while left > 0 {
+        if news && Watch.listens() { s.tell(round, runs) }
+        let next: Option<Finished> = try finished.recv()
+        loop {
+            match move next {
+                .Some(f) => { let Finished { at, run } = move f; runs[at] = .Some(run) },
+                .None => break,
+            }
+            left -= 1
+            next = match finished.try_recv() { .Ok(f) => .Some(f), .Err(_) => .None }
+        }
+        news = true
+    }
+}
+
+fn Search.tell(s: Search, round: Round, runs: Vec<Option<Run>>) needs { Watch, std.sys.Clock } {
+    let now = merged(round.query, Watch.rank_for(round.query.profile), round.terms, answered_runs(runs.clone()), milliseconds_since(round.started))
+    s.cache.remember(s.saved_links(now.linked))
+    let pending: Vec<str> = []
+    for i in 0..round.pending.len() {
+        let waits = false
+        for t in 0..round.texts { if runs[i * round.texts + t].is_none() { waits = true } }
+        if waits { pending.push(round.pending[i].clone()) }
+    }
+    Watch.progress(Progress { result: now.result, pending })
+}
+
+fn Search.look_up(s: Search, finished: std.sync.Channel<Finished>, l: Lookup, at: u64, query: core.SearchQuery, started: u64, deadline: u64) needs { Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let c = Ctx { terms: l.terms.clone(), adult: query.adult, fresh: query.fresh, wanted: query.wanted.clone(), started, deadline, partial: std.sync.Atomic.new<bool>(false) }
+    let rows: Result<Vec<Observation>, Failure> = try { s.ask_source(l.source, c)? }
+    let answer: Answer = match move rows {
+        .Ok(rows) => match move vet(c.terms, move rows) { .Some(kept) => .Fresh(move kept), .None => .Failed(.Irrelevant) },
+        .Err(why) => .Failed(why.clone()),
+    }
+    let rows: Option<Vec<Observation>> = if answer is .Fresh(kept) && !c.partial.load(.Relaxed) { .Some(kept.clone()) } else { .None }
+    let now = std.sys.Clock.now()
+    let _ = finished.send(Finished { at, run: Run { source: l.source.meta.clone(), answer, elapsed_ms: milliseconds_since(started) } })
+    if rows is .Some(rows) { s.cache.store(l.key, rows, now) }
+}
+
+fn Search.saved_links(s: Search, linked: Vec<Linked>) -> Vec<Remembered> {
+    let registry = s.sources_now()
+    let out: Vec<Remembered> = []
+    for l in linked {
+        let saved: Option<SavedLink> = .None
+        if l.source is .Some(name) {
+            if registry.named(name) is .Some(source) { if l.release.torrent_url is .Some(url) { saved = source.save_link(url) } }
+        }
+        out.push(Remembered { release: l.release.clone(), saved })
+    }
+    out
+}
+
+/// The `.torrent` link to download `release` from: its own, or the one an earlier engine process saved for it,
+/// with the current API key of the source that issued it. Fails with `usage` when that link needs a key and its
+/// source is gone or has none.
+pub fn Search.torrent_url(s: Search, release: core.Release) -> Option<str> fails { core.Error } {
+    if release.torrent_url.is_some() { return release.torrent_url.clone() }
+    let saved: SavedLink = s.cache.saved_link(release.id) ?? return .None
+    let name = saved.source.clone()
+    let registry = s.sources_now()
+    let source: Source = match registry.named(name) {
+        .Some(source) => source.clone(),
+        .None => fail if registry.disabled.contains(name) {
+            needs_key(name, "is disabled", "remove $name from sources.disabled in the torrential config and run torrential engine stop")
+        } else {
+            needs_key(name, "is not configured", "add $name back with torrential indexers add")
+        },
+    }
+    .Some(source.link(saved) ?? fail needs_key(name, "has none", "give $name its key with torrential indexers add <its address> --key <key>"))
+}
+
+fn needs_key(name: str, why: str, hint: str) -> core.Error {
+    core.Error.new(.Usage, "this result's .torrent link needs an API key for the $name indexer, which $why").hinted("$hint, or search again")
+}
+
+/// The `.torrent` file at `url`, which may be a private link from `ResultCache.find`, so errors never quote it.
+pub fn Search.fetch_torrent(s: Search, url: str) -> Vec<u8> needs { Web, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let url = web_address(url) ?? fail core.Error.new(.InvalidRef, "a .torrent URL must start with http:// or https://")
+    for source in s.sources_now().enabled {
+        if source.adapter == Adapter.ArchiveOrg { if archive_org.item_of_link(source.base, url) is .Some(item) { s.ask_servers(item) } }
+    }
+    let reply = fetch_once(Ask { url, cap: 16 << 20, until: std.sys.Clock.now() + 20 * SECOND }) catch { e =>
+        fail core.Error.new(.FetchFailed, "could not fetch the .torrent file: ${e.reason()}").hinted("check the network connection, or download by magnet link")
+    }
+    reply.body
+}

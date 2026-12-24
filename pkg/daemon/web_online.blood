@@ -1,0 +1,115 @@
+/// Subtitles from online sources for a video the page is playing.
+namespace daemon.web
+
+/// Converted subtitles kept in memory. One film's is some tens of kilobytes.
+const SUBTITLES_KEPT: u64 = 64
+/// Files whose online subtitles are kept. Each is a short list.
+const FOUND_KEPT: u64 = 64
+
+/// What the API remembers between requests.
+pub struct State {
+    /// What the online sources have for each file asked about, with where each subtitle is.
+    found: std.sync.Mutex<daemon.media.Kept<(core.TorrentId, u32), Searched>>
+    /// Online subtitles as WebVTT, by file and subtitle ID.
+    converted: std.sync.Mutex<daemon.media.Kept<(core.TorrentId, u32, str), Vec<u8>>>
+}
+
+pub fn State.new() -> State {
+    State {
+        found: std.sync.Mutex.new<daemon.media.Kept<(core.TorrentId, u32), Searched>>(daemon.media.Kept.new<(core.TorrentId, u32), Searched>(FOUND_KEPT)),
+        converted: std.sync.Mutex.new<daemon.media.Kept<(core.TorrentId, u32, str), Vec<u8>>>(daemon.media.Kept.new<(core.TorrentId, u32, str), Vec<u8>>(SUBTITLES_KEPT)),
+    }
+}
+
+pub fn State.close(move s: State) {
+    let State { found, converted } = s
+    let _ = std.sync.Mutex.into_inner(move found)
+    let _ = std.sync.Mutex.into_inner(move converted)
+}
+
+/// What the sources had for a file, and whether the search knew its hash.
+struct Searched { found: search.FoundSubtitles = search.FoundSubtitles {}, hashed: bool = false }
+
+/// What `GET /api/subtitles/online` answers.
+@derive(core.Wire)
+struct OnlineSubtitles {
+    /// What the names in the torrent say the video is.
+    title: Option<OnlineTitle>
+    subtitles: Vec<OnlineSubtitle>
+    /// The search had the file's hash. Until it does, asking again once both ends of the file have downloaded can find subtitles
+    /// timed for this exact file.
+    hashed: bool
+}
+
+@derive(core.Wire)
+struct OnlineTitle { name: str, year: Option<u16>, season: Option<u32>, episode: Option<u32> }
+
+@derive(core.Wire)
+struct OnlineSubtitle { id: str, language: str, name: Option<str>, exact: bool, source: str }
+
+/// `GET /api/subtitles/online`: what the engine found for the file, by the names in its torrent and, once both of its ends have
+/// downloaded, by its hash.
+fn online_list(ctx: daemon.Ctx, request: daemon.http.Request) -> OnlineSubtitles needs { daemon.Subtitles, std.sys.Fs } fails { core.Error } {
+    let (id, index) = file_of(request)?
+    let searched = online_found(ctx, id, index)?
+    let title: Option<OnlineTitle> = match searched.found.title {
+        .Some(t) => {
+            let (season, episode): (Option<u32>, Option<u32>) = match t.episode { .Some(e) => (.Some(e.season), .Some(e.episode)), .None => (.None, .None) }
+            .Some(OnlineTitle { name: t.name.clone(), year: t.year, season, episode })
+        }
+        .None => .None,
+    }
+    let subtitles = [OnlineSubtitle { id: s.id.clone(), language: s.language.clone(), name: s.name.clone(), exact: s.exact, source: s.source.clone() } for s in searched.found.subtitles]
+    OnlineSubtitles { title, subtitles, hashed: searched.hashed }
+}
+
+/// `GET /api/subtitles/online/fetch`: one of those subtitles as WebVTT. The page names it by the ID `online_list` gave, and the
+/// engine downloads it from the address the source gave with it.
+fn online_vtt(ctx: daemon.Ctx, request: daemon.http.Request) -> Vec<u8> needs { daemon.Subtitles, std.sys.Fs } fails { core.Error } {
+    let (id, index) = file_of(request)?
+    let wanted = required(request, "subtitle")?
+    let kept: Option<Vec<u8>> = ctx.web.converted.with { mut k => k.get((id, index, wanted.clone())) }
+    if kept is .Some(vtt) { return vtt }
+    let listed = online_found(ctx, id, index)?.found.subtitles
+    let at = listed.find_index({ s => s.id == wanted }) ?? fail core.Error.new(.NotFound, "no subtitle $wanted was found for this file")
+        .hinted("ask for the file's online subtitles again, and pick one of those")
+    let subtitle = listed[at].clone()
+    let bytes = daemon.Subtitles.fetch(subtitle)?
+    let text: [u8] = daemon.playback.to_vtt(daemon.playback.decode_subtitles(bytes)) ?? fail core.Error.new(.FetchFailed, "${subtitle.source} did not send a subtitle with timed lines")
+        .hinted("pick another subtitle")
+    let vtt = text.to_vec()
+    ctx.web.converted.with { mut k => k.put((id, index, wanted.clone()), vtt) }
+    vtt
+}
+
+/// What the sources have for the file. An answer is kept for as long as the engine runs, and replaced once by a search with the
+/// file's hash when both of its ends have downloaded. No answer, as when the sources are down, is not kept, so the next request
+/// asks again.
+fn online_found(ctx: daemon.Ctx, id: core.TorrentId, index: u32) -> Searched needs { daemon.Subtitles, std.sys.Fs } fails { core.Error } {
+    let kept: Option<Searched> = ctx.web.found.with { mut k => k.get((id, index)) }
+    if kept is .Some(k) { if k.hashed { return k.clone() } }
+    let file = ctx.stream_file(id, index)?
+    let hash = file_hash(ctx, id, index, file)
+    if hash.is_none() { if kept is .Some(k) { return k.clone() } }
+    let video = search.Video { titles: core.read_titles(file.inside, file.torrent), file_name: daemon.media.name(file), hash }
+    let found = daemon.Subtitles.find(video) ?? return kept ?? Searched {}
+    let searched = Searched { found, hashed: hash.is_some() }
+    ctx.web.found.with { mut k => k.put((id, index), searched) }
+    searched
+}
+
+/// The file's hash, if both of its ends are on disk already. Subtitles are not worth fetching pieces out of order for, and a
+/// search without the hash still finds them by title.
+fn file_hash(ctx: daemon.Ctx, id: core.TorrentId, index: u32, file: daemon.StreamFile) -> Option<search.FileHash> needs { std.sys.Fs } {
+    let reach = search.FileHash.reach(file.size)
+    if reach == 0 { return .None }
+    let tail = file.size - reach
+    if !file.complete && !(ctx.on_disk(id, index, 0, reach) && ctx.on_disk(id, index, tail, reach)) { return .None }
+    let ends: Option<(Vec<u8>, Vec<u8>)> = try {
+        let disk = std.sys.Fs.open(file.path, .Read)?
+        defer std.sys.Fs.close_quiet(move disk)
+        (std.sys.Fs.read_exact_at(disk, 0, reach)?, std.sys.Fs.read_exact_at(disk, tail, reach)?)
+    }
+    let (head, tail) = ends?
+    .Some(search.FileHash.of(file.size, head, tail))
+}

@@ -1,0 +1,301 @@
+/// Films and series for the web app: finding one, its page, its pictures, its sources, playing it, where the person stopped, and
+/// what they saved.
+namespace daemon.web
+
+/// How long a browser keeps a picture. A title's pictures rarely change.
+const ART_CACHE: str = "Cache-Control: private, max-age=2592000\r\n"
+/// No video runs longer, in seconds.
+const LONGEST: f64 = 3_600_000.0
+
+/// What `GET /api/titles` answers.
+@derive(core.Wire)
+struct TitlesFound {
+    titles: Vec<core.TitleCard>
+    /// True when title lookups are off in config.yaml, and else left out.
+    @core.Wire(omit_empty: true) offline: Option<bool> = .None
+}
+
+/// `GET /api/titles?q=`: films and series named like the words. With title lookups off in config.yaml it finds none, and says it
+/// is offline.
+fn titles_named(request: daemon.http.Request) -> str needs { daemon.titles.Catalog } fails { core.Error } {
+    let words = required(request, "q")?
+    if !daemon.titles.Catalog.online() { return core.json.encode(TitlesFound { titles: [], offline: .Some(true) }) }
+    core.json.encode(TitlesFound { titles: daemon.titles.Catalog.search(core.text.trim(words))? })
+}
+
+/// `GET /api/title?id=`.
+fn title_page(ctx: daemon.Ctx, request: daemon.http.Request) -> str needs { daemon.http.Serving } fails { core.Error } {
+    core.json.encode(daemon.titles.page(ctx, core.TitleId.parse(required(request, "id")?)?)?)
+}
+
+/// `GET /api/title/art?id=&kind=[&season=&episode=]`: a picture, which the browser keeps.
+fn art(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request) -> bool needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    let (id, kind) = match (try art_of(request)) { .Ok(asked) => asked, .Err(error) => return c.failure(ctx, request, error)? }
+    match c.during<Result<search.Picture, core.Error>>(ctx, { => try daemon.titles.Catalog.art(id, kind) })? {
+        .Ok(picture) => c.send(ctx, "200 OK", picture.format.mime(), ART_CACHE, picture.bytes, request)?,
+        // A missing picture, a failed fetch, and lookups turned off all leave the page to draw a plain card.
+        .Err(error) => c.json(ctx, "404 Not Found", failed(error), request)?,
+    }
+}
+
+fn usage(message: str) -> core.Error { core.Error.new(.Usage, message) }
+
+fn not_a_number(name: str, text: str) -> core.Error { usage("$name=$text is not a number this route takes") }
+
+/// A whole number the request may carry.
+fn count(request: daemon.http.Request, name: str) -> Option<u32> fails { core.Error } {
+    let text = request.param(name) ?? return .None
+    .Some(core.text.parse_u32(text) ?? fail not_a_number(name, text))
+}
+
+fn art_of(request: daemon.http.Request) -> (core.TitleId, core.ArtKind) fails { core.Error } {
+    let id = core.TitleId.parse(required(request, "id")?)?
+    let kind: core.ArtKind = match required(request, "kind")? {
+        "poster" => .Poster,
+        "background" => .Background,
+        "logo" => .Logo,
+        "thumbnail" => .Thumbnail(core.Episode { season: thumbnail_of(request, "season")?, episode: thumbnail_of(request, "episode")? }),
+        other => fail usage("$other is not a kind of picture: use poster, background, logo, or thumbnail"),
+    }
+    (id, kind)
+}
+
+fn thumbnail_of(request: daemon.http.Request, name: str) -> u32 fails { core.Error } { count(request, name)? ?? fail usage("a thumbnail needs the $name parameter") }
+
+/// What a list of sources is made from.
+struct Listing {
+    query: core.SearchQuery
+    video: core.VideoRef
+    jobs: Vec<core.Job>
+    /// What the TV plays, when they are for one.
+    plays: Option<core.Plays>
+}
+
+/// `GET /api/title/sources?video=[&width=&height=&scale=&playback=]`: the title's releases as `/api/search` streams them, in the
+/// order a play from that browser tries them. With `tv=`, the ones that TV decodes, in the order a cast to it tries them.
+fn sources(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, asker: daemon.devices.Asker) -> bool
+    needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    match c.during<Result<Listing, core.Error>>(ctx, { => try listing(ctx, request, asker) })? {
+        .Ok(l) => {
+            let ffmpeg = ctx.ffmpeg.converts()
+            results(mut c, ctx, request, l.query, { releases => l.line(ctx, releases, ffmpeg) })?
+        }
+        .Err(error) => c.failure(ctx, request, error)?,
+    }
+}
+
+fn listing(ctx: daemon.Ctx, request: daemon.http.Request, asker: daemon.devices.Asker) -> Listing needs { daemon.http.Serving } fails { core.Error } {
+    let video = core.VideoRef.parse(required(request, "video")?)?
+    let tv: Option<core.Tv> = match request.param("tv") { .Some(id) => .Some(ctx.casts.tv(id)?), .None => .None }
+    let player = match tv { .Some(tv) => daemon.cast.player(tv), .None => listed_for(request, asker)? }
+    let title = ctx.titles.resolve(video, daemon.log.now())?
+    let jobs = ctx.jobs([])?
+    Listing { query: daemon.titles.query(title, ctx.preferences(), player)?, video: title.video.clone(), jobs, plays: match tv { .Some(tv) => .Some(core.Plays.tv(tv)), .None => .None } }
+}
+
+fn Listing.line(l: Listing, ctx: daemon.Ctx, releases: Vec<core.Release>, ffmpeg: bool) -> Vec<core.Release> needs { std.sys.Fs, std.sys.Clock } {
+    let line = ctx.titles.line(l.jobs, l.video, releases, l.query.profile.player, ffmpeg)
+    match l.plays { .Some(plays) => [r.clone() for r in line if plays.takes_quality(r.quality())], .None => line }
+}
+
+/// The screen that pressed play and what its player decodes, as the web app measures them.
+@derive(core.Wire)
+struct Measured {
+    /// The screen in device pixels.
+    width: u32
+    height: u32
+    /// Device pixels to a CSS pixel.
+    scale: f64
+    playback: core.Playback
+    /// How the browser decodes each codec, from its `mediaCapabilities`.
+    decoders: Option<core.Decoders> = .None
+}
+
+fn Measured.viewer(m: Measured) -> core.Viewer fails { core.Error } {
+    if m.width == 0 || m.height == 0 { fail usage("a ${m.width}x${m.height} screen has no pixels") }
+    if !(std.f64.is_finite(m.scale) && m.scale > 0.0) { fail usage("scale ${daemon.media.decimal(m.scale)} is not a number of device pixels to a CSS pixel") }
+    core.Viewer { decoders: m.decoders, ..core.Viewer.measured(m.width, m.height, m.scale, m.playback) }
+}
+
+/// Who a source listing ranks for, from its `width`, `height`, `scale`, and `playback` parameters, and `h264`, `hevc` and `av1` for
+/// how the browser decodes each. The screen's three come with `playback` or not at all, and the codecs all three or none.
+fn listed_for(request: daemon.http.Request, asker: daemon.devices.Asker) -> core.Player fails { core.Error } {
+    let (width, height) = (count(request, "width")?, count(request, "height")?)
+    let scale: Option<f64> = match request.param("scale") {
+        .Some(text) => { let read: Option<f64> = try std.num.parse_f64(text); .Some(read ?? fail not_a_number("scale", text)) },
+        .None => .None,
+    }
+    let playback: Option<core.Playback> = match request.param("playback") {
+        .Some(text) => .Some(core.codec.of_word<core.Playback>(text) ?? fail usage("$text is not a playback: use hevc-hdr, hevc, h264")),
+        .None => .None,
+    }
+    let decoders: Option<core.Decoders> = match (decoding(request, "h264")?, decoding(request, "hevc")?, decoding(request, "av1")?) {
+        (.Some(h264), .Some(hevc), .Some(av1)) => .Some(core.Decoders { h264, hevc, av1 }),
+        (.None, .None, .None) => .None,
+        _ => fail usage("how a browser decodes needs all of h264, hevc, and av1"),
+    }
+    let viewer: Option<core.Viewer> = match (width, height, scale, playback) {
+        (.Some(width), .Some(height), .Some(scale), .Some(playback)) => .Some((Measured { width, height, scale, playback, decoders }).viewer()?),
+        (.None, .None, .None, _) => .None,
+        _ => fail usage("a viewer needs all of width, height, scale, and playback"),
+    }
+    player(viewer, playback, asker)
+}
+
+fn decoding(request: daemon.http.Request, codec: str) -> Option<core.Decoding> fails { core.Error } {
+    let text = request.param(codec) ?? return .None
+    .Some(core.codec.of_word<core.Decoding>(text) ?? fail usage("$text is not a decoding: use hardware, software, no"))
+}
+
+/// Who a web play or source listing ranks for. Every browser decodes what it reports. A browser on this Mac shows this Mac's
+/// display, so a paired device's screen counts, and this one's only on a machine without a display. A tab opened before browsers
+/// reported their screen reports only what it decodes. A request that reports neither ranks as `torrential play` does.
+fn player(viewer: Option<core.Viewer>, playback: Option<core.Playback>, asker: daemon.devices.Asker) -> core.Player {
+    match (viewer, playback) {
+        (.Some(viewer), _) => if asker is .Local { .Browser { playback: viewer.playback, measured: .Some(viewer.screen), decoders: viewer.decoders } } else { .Device(viewer) },
+        (.None, .Some(playback)) => .Browser { playback, measured: .None, decoders: .None },
+        (.None, .None) => .External,
+    }
+}
+
+/// What `POST /api/title/play` takes.
+@derive(core.Wire)
+struct TitleStart {
+    /// `tt0063350`, `tt0903747:3:5`, or a series for its next episode.
+    video: core.VideoRef
+    /// The screen that pressed play and what its browser decodes.
+    viewer: Option<Measured> = .None
+    /// What the browser decodes, from a tab opened before browsers reported their screen.
+    playback: Option<core.Playback> = .None
+    /// Play only this release.
+    source: Option<core.ReleaseId> = .None
+    /// The download that stalled.
+    replace: Option<core.TorrentId> = .None
+    /// The download the person switches away from to `source`, which stops once the new one plays.
+    leaving: Option<core.TorrentId> = .None
+}
+
+/// `POST /api/title/play`: a line of JSON for each step of the play, the last being `playing` or `failed`. Closing the connection
+/// stops the play and gives up the source under test.
+fn title_play(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, asker: daemon.devices.Asker) -> bool
+    needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    let opened: Result<(), core.Error> = ctx.hub.with { h => try h.playing.open() }
+    if opened is .Err(updating) { return c.failure(ctx, request, updating)? }
+    let answered: Result<bool, daemon.http.Gone> = try title_lines(mut c, ctx, request, asker)
+    ctx.hub.with { h => h.playing.over() }
+    answered?
+}
+
+fn asked_to_play(request: daemon.http.Request, asker: daemon.devices.Asker) -> daemon.titles.PlayTitle fails { core.Error } {
+    let asked = body<TitleStart>(request)?
+    let viewer: Option<core.Viewer> = match asked.viewer { .Some(m) => .Some(m.viewer()?), .None => .None }
+    daemon.titles.PlayTitle {
+        video: asked.video.clone(), pin: asked.source, replace: asked.replace, leaving: asked.leaving, player: player(viewer, asked.playback, asker), plays: core.Plays.browser(),
+    }
+}
+
+fn title_lines(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, asker: daemon.devices.Asker) -> bool
+    needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    let ask = match (try asked_to_play(request, asker)) { .Ok(ask) => ask, .Err(error) => return c.failure(ctx, request, error)? }
+    c.begin(ctx, NDJSON, request)?
+    let feed: std.sync.Shared<daemon.Feed<core.AttemptEvent>> = std.sync.Shared.new(daemon.Feed.new<core.AttemptEvent>())
+    let played: Result<Vec<u8>, daemon.http.Gone> = try c.steps<core.AttemptEvent, Vec<u8>>(ctx, feed, { => last(ctx, play_into(ctx, ask, feed)) }, { step => line(step) })
+    std.sync.Shared.release_with(move feed, { move f => f.close() })
+    c.chunk(ctx, played?)?
+    c.end(ctx)?
+}
+
+/// Plays `ask`, with each step but the last in `feed`. The last line comes from how the play ended.
+fn play_into(ctx: daemon.Ctx, ask: daemon.titles.PlayTitle, feed: std.sync.Shared<daemon.Feed<core.AttemptEvent>>) -> daemon.titles.Outcome needs { daemon.titles.Finding } {
+    daemon.titles.play(ctx, ask, { step => if !(step is .Playing { .. } | .Failed { .. }) { daemon.tell(feed, step) } })
+}
+
+/// The last line of a title play as the web app reads it. Once a source plays, the player gets where the video is served in place
+/// of the download and file that play.
+fn last(ctx: daemon.Ctx, outcome: daemon.titles.Outcome) -> Vec<u8> needs { std.sys.Clock } {
+    match outcome {
+        .Played(p) => match (try playing_file(ctx, p.job, p.file)) {
+            .Ok(play) => line(PlayingLine.Playing { video: p.video.clone(), release: p.release.clone(), play, resume_at: p.resume_at, hears: p.hears.clone() }),
+            .Err(error) => line(core.AttemptEvent.Failed { error, tried: p.tried.clone() }),
+        },
+        .Failed { error, tried } => line(core.AttemptEvent.Failed { error: error.clone(), tried: tried.clone() }),
+    }
+}
+
+/// The `playing` line of a title play: the video, and where the player gets it.
+@derive(core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
+enum PlayingLine {
+    Playing {
+        video: core.VideoRef
+        release: core.Release
+        play: PlayInfo
+        resume_at: Option<f64>
+        /// The languages its audio should be in, best first. Empty when they are not known.
+        hears: Vec<core.Language>
+    }
+}
+
+/// What `POST /api/watched` takes.
+@derive(core.Wire)
+struct Position {
+    video: core.VideoRef
+    /// Seconds.
+    position: f64
+    duration: Option<f64> = .None
+    release: Option<core.ReleaseId> = .None
+    /// A word the tab made up for the video it plays. A tab that sends none is one tab.
+    tab: str = ""
+    /// The tab started or resumed the video since its last save, so it keeps the place.
+    starts: bool = false
+}
+
+/// What `POST /api/watched` answers.
+@derive(core.Wire)
+struct Kept {
+    watched: core.Watched
+    /// False while another screen keeps the place.
+    kept: bool
+}
+
+/// `POST /api/watched`: where a film or episode stopped. The player sends it every few seconds, and when it starts, resumes or
+/// pauses. `kept` is false while another screen that started or resumed the video since keeps its place.
+fn watched(ctx: daemon.Ctx, asked: Position) -> str needs { daemon.titles.Catalog, std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    check_times(asked.position, asked.duration)?
+    let now = daemon.log.now()
+    let _ = daemon.titles.playable(daemon.titles.Catalog.title(asked.video.title)?, asked.video.episode, now)?
+    let screen: daemon.titles.Screen = .Tab(asked.tab.clone())
+    if asked.starts { ctx.titles.start(screen, asked.video) }
+    let watched = core.Watched { video: asked.video.clone(), position: asked.position, duration: asked.duration, release: asked.release, at: now }
+    core.json.encode(Kept { kept: ctx.titles.save(screen, watched)?, watched })
+}
+
+@derive(core.Wire)
+struct Forget { video: core.VideoRef }
+
+/// `POST /api/watched/forget`: forgets where a film or episode stopped, so it plays from the beginning and leaves Continue.
+fn forget(ctx: daemon.Ctx, asked: Forget) -> str needs { std.sys.Fs } fails { core.Error } {
+    ctx.titles.forget(asked.video)?
+    "{}"
+}
+
+/// Fails with `usage` unless a video can stop at `position` and run for `duration`: both are finite, neither is negative or over
+/// 1,000 hours, and the position is not past the duration.
+fn check_times(position: f64, duration: Option<f64>) fails { core.Error } {
+    if !(position >= 0.0 && position <= LONGEST) { fail usage("position ${daemon.media.decimal(position)} is not a time in a video") }
+    let length = duration ?? return
+    if !(length > 0.0 && length <= LONGEST) { fail usage("duration ${daemon.media.decimal(length)} is not the length of a video") }
+    if position > length { fail usage("position ${daemon.media.decimal(position)} is past the end of a video ${daemon.media.decimal(length)} seconds long") }
+}
+
+@derive(core.Wire)
+struct Shelve { title: core.TitleId, saved: bool }
+
+/// What `POST /api/library` answers.
+@derive(core.Wire)
+struct Shelved { saved: bool }
+
+/// `POST /api/library`: saves a title, or takes it out.
+fn shelve(ctx: daemon.Ctx, asked: Shelve) -> str needs { daemon.titles.Catalog } fails { core.Error } {
+    ctx.shelve(if asked.saved { .Save(daemon.titles.Catalog.title(asked.title)?.card) } else { .Unsave(asked.title.clone()) })?
+    core.json.encode(Shelved { saved: asked.saved })
+}

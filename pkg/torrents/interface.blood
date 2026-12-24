@@ -1,0 +1,48 @@
+/// The network interface torrents are bound to.
+namespace torrents
+
+/// Whether the interface exists, is up, and has an address peers can reach it on.
+fn interface_up(name: str) -> bool needs { host.NetworkCalls } {
+    // config.yaml may not name one on Windows.
+    if std.os.target() is .Windows { false } else {
+        let list: Option<std.ffi.Ptr<u8>> = .None
+        let asked: Option<i32> = try host.NetworkCalls.getifaddrs(mut list)
+        if asked.is_none() { return false }
+        let first = match list { .Some(first) => first, .None => return false }
+        let up = false
+        let at = first.raw()
+        while at != 0 {
+            // On Linux and macOS alike: the next entry, the name, 4 bytes of flags, and the address, each at a multiple of 8
+            // bytes.
+            let entry: [u8; 32] = [0; 32]
+            let _ = host.NetworkCalls.memcpy(mut entry, at, 32)
+            at = std.bytes.load_u64_le(entry, 0)
+            // Up is 1 and running is 64.
+            let running = entry[16] & 65 == 65
+            let address = std.bytes.load_u64_le(entry, 24)
+            if !running || address == 0 || !is_named(std.bytes.load_u64_le(entry, 8), name) { continue }
+            let sa: [u8; 24] = [0; 24]
+            let _ = host.NetworkCalls.memcpy(mut sa, address, 2)
+            // macOS puts the length before the family.
+            let family = if std.os.macos() { sa[1].to_u32() } else { sa[0].to_u32() | sa[1].to_u32() << 8 }
+            if family == 2 { up = true }
+            if family == (if std.os.macos() { 30 } else { 10 }) {
+                let _ = host.NetworkCalls.memcpy(mut sa, address, 24)
+                // Peers cannot reach an address that is only good on the link.
+                if !(sa[8] == 0xfe && sa[9] & 0xc0 == 0x80) { up = true }
+            }
+        }
+        host.NetworkCalls.freeifaddrs(first)
+        up
+    }
+}
+
+/// Whether the text at `at` is `name`. The name of an interface has 15 bytes at most.
+fn is_named(at: u64, name: str) -> bool needs { host.NetworkCalls } {
+    if at == 0 || name.len() > 15 { return false }
+    let got: [u8; 16] = [0; 16]
+    let _ = host.NetworkCalls.strncpy(mut got, at, 16)
+    let wanted: [u8] = name
+    for i in 0..16u64 { if got[i] != (if i < wanted.len() { wanted[i] } else { 0 }) { return false } }
+    true
+}

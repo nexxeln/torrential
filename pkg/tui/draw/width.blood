@@ -1,0 +1,219 @@
+/// How many cells text takes in a terminal, by the rules of unicode-width 0.2.2.
+namespace tui.draw
+
+/// What the text after a character asks of it. Text is read from its end, because a ligature, a skin tone, or
+/// a variation selector changes the width of what stands before it. The bits are unicode-width's.
+const DEFAULT: u32 = 0
+const LINE_FEED: u32 = 1
+const EMOJI_MODIFIER: u32 = 2
+const REGIONAL: u32 = 3
+const SEVERAL_REGIONAL: u32 = 4
+const EMOJI: u32 = 5
+const ZWJ_EMOJI: u32 = 0x1006
+const VS16_ZWJ_EMOJI: u32 = 0x9006
+const KEYCAP_ZWJ_EMOJI: u32 = 0x1007
+const VS16_KEYCAP_ZWJ_EMOJI: u32 = 0x9007
+const REGIONAL_ZWJ: u32 = 9
+const EVEN_REGIONAL_ZWJ: u32 = 10
+const ODD_REGIONAL_ZWJ: u32 = 11
+const TAG_END: u32 = 0x10
+const TAG_D1: u32 = 0x11
+const TAG_D2: u32 = 0x12
+const TAG_D3: u32 = 0x13
+const TAG_A1: u32 = 0x19
+const TAG_A3: u32 = 0x1b
+const TAG_A4: u32 = 0x1c
+const TAG_A6: u32 = 0x1e
+const KIRAT_E: u32 = 0x20
+const KIRAT_AI: u32 = 0x21
+const VS1_2_3: u32 = 0x200
+const VS15: u32 = 0x4000
+const VS16: u32 = 0x8000
+const ALEF: u32 = 0x30ff
+const LAMED: u32 = 0x3800
+const ZWJ_LAMED: u32 = 0x3c00
+const BUGINESE_YA: u32 = 0x3801
+const ZWJ_BUGINESE_YA: u32 = 0x3c01
+const BUGINESE_I_ZWJ_YA: u32 = 0x3c02
+const TIFINAGH: u32 = 0x3803
+const ZWJ_TIFINAGH: u32 = 0x3c03
+const TIFINAGH_JOINER: u32 = 0x3c04
+const LISU_TONE: u32 = 0x3c05
+const ORKHON_I: u32 = 0x3806
+const ZWJ_ORKHON_I: u32 = 0x3c06
+const KHMER_COENG: u32 = 0x3c07
+
+/// A state that keeps through characters that do not break a ligature.
+const LIGATURE: u32 = 0x2000
+
+fn lookup(c: u32) -> (i32, u32) {
+    let width = width_bits(c) & 3
+    if width < 3 { return (width.to_i32(), DEFAULT) }
+    special(c)
+}
+
+fn special(c: u32) -> (i32, u32) {
+    if c == 0xa { return (1, LINE_FEED) }
+    if c == 0x5dc { return (1, LAMED) }
+    if c >= 0x622 && c <= 0x882 { return (1, ALEF) }
+    if c >= 0x1780 && c <= 0x17af { return (1, KHMER_COENG) }
+    if c == 0x17d8 { return (3, DEFAULT) }
+    if c == 0x1a10 { return (1, BUGINESE_YA) }
+    if c >= 0x2d31 && c <= 0x2d6f { return (1, TIFINAGH) }
+    if c == 0xa4fc || c == 0xa4fd { return (1, LISU_TONE) }
+    if c == 0xfe01 { return (0, VS1_2_3) }
+    if c == 0xfe0e { return (0, VS15) }
+    if c == 0xfe0f { return (0, VS16) }
+    if c == 0x10c03 { return (1, ORKHON_I) }
+    if c == 0x16d67 { return (1, KIRAT_E) }
+    if c == 0x16d68 { return (1, KIRAT_AI) }
+    if is_regional(c) { return (1, REGIONAL) }
+    if is_skin_tone(c) { return (2, EMOJI_MODIFIER) }
+    (2, EMOJI)
+}
+
+fn is_regional(c: u32) -> bool { c >= 0x1f1e6 && c <= 0x1f1ff }
+
+fn is_skin_tone(c: u32) -> bool { c >= 0x1f3fb && c <= 0x1f3ff }
+
+fn is_tifinagh(c: u32) -> bool { c >= 0x2d31 && c <= 0x2d65 || c == 0x2d6f }
+
+/// A default-ignorable mark, which does not interrupt a ligature.
+fn is_ligature_transparent(c: u32) -> bool {
+    c == 0x34f || c == 0x17b4 || c == 0x17b5 || c >= 0x180b && c <= 0x180d || c == 0x180f || c == 0x200d || c >= 0xfe00 && c <= 0xfe0f
+        || c >= 0xe0100 && c <= 0xe01ef
+}
+
+/// `info` once U+FE0F stands after the character.
+fn with_emoji(info: u32) -> u32 { if info & LIGATURE != 0 || info & 0x9000 == 0x1000 { info | VS16 } else { VS16 } }
+
+/// The width that `c` adds before the text `info` describes, and what the two together ask of the character
+/// before them.
+fn step(c: u32, info: u32) -> (i32, u32) {
+    let next = info
+    if next & VS16 != 0 {
+        if width_bits(c) & 4 != 0 { return (if next & 0xb000 == 0x9000 { 0 } else { 2 }, EMOJI) }
+        next = if next & LIGATURE != 0 { next & ~VS16 } else { DEFAULT }
+    }
+    if c <= 0xa0 {
+        if c == '\n' { return (1, LINE_FEED) }
+        return (if c == '\r' && next == LINE_FEED { 0 } else { 1 }, DEFAULT)
+    }
+    if next == DEFAULT { return lookup(c) }
+    if c == 0xfe0f { return (0, with_emoji(next)) }
+    if c == 0xfe01 { return (0, if next & LIGATURE != 0 { next | VS1_2_3 } else { VS1_2_3 }) }
+    if c == 0xfe0e { return (0, if next & LIGATURE != 0 { next | VS15 } else { VS15 }) }
+    if next & VS15 != 0 {
+        if width_bits(c) & 8 != 0 { return (1, DEFAULT) }
+        next = next & ~VS15
+    } else if next & VS1_2_3 != 0 {
+        if c == 0x2018 || c == 0x2019 || c == 0x201c || c == 0x201d { return (2, DEFAULT) }
+        next = next & ~VS1_2_3
+    }
+    if next & 0x800 != 0 {
+        if c == 0x200d { return (0, next | 0x400) }
+        if is_ligature_transparent(c) { return (0, next) }
+    }
+    joined(c, next)
+}
+
+/// The sequences that take fewer cells together than apart: script ligatures, flags, and emoji joined by
+/// U+200D.
+fn joined(c: u32, next: u32) -> (i32, u32) {
+    if next == ALEF {
+        if c == 0x644 || c >= 0x6b5 && c <= 0x6b8 || c == 0x76a || c == 0x8a6 || c == 0x8c7 { return (0, DEFAULT) }
+        let bits = width_bits(c)
+        if bits & 3 == 0 && bits & 32 == 0 { return (0, ALEF) }
+    }
+    if next == ZWJ_LAMED && c == 0x5d0 { return (0, DEFAULT) }
+    if next == KHMER_COENG && c == 0x17d2 { return (-1, DEFAULT) }
+    if next == ZWJ_BUGINESE_YA && c == 0x1a17 { return (0, BUGINESE_I_ZWJ_YA) }
+    if next == BUGINESE_I_ZWJ_YA && c == 0x1a15 { return (0, DEFAULT) }
+    if (next == TIFINAGH || next == ZWJ_TIFINAGH) && c == 0x2d7f { return (1, TIFINAGH_JOINER) }
+    if next == ZWJ_TIFINAGH && is_tifinagh(c) { return (0, DEFAULT) }
+    if next == TIFINAGH_JOINER && is_tifinagh(c) { return (-1, DEFAULT) }
+    if next == LISU_TONE && c >= 0xa4f8 && c <= 0xa4fb { return (0, DEFAULT) }
+    if next == ZWJ_ORKHON_I && c == 0x10c32 { return (0, DEFAULT) }
+    if next == EMOJI_MODIFIER && width_bits(c) & 16 != 0 { return (0, EMOJI) }
+    if (next == REGIONAL || next == SEVERAL_REGIONAL) && is_regional(c) { return (1, SEVERAL_REGIONAL) }
+    if c == 0x200d && (next == EMOJI || next == SEVERAL_REGIONAL || next == EVEN_REGIONAL_ZWJ || next == ODD_REGIONAL_ZWJ || next == EMOJI_MODIFIER) {
+        return (0, ZWJ_EMOJI)
+    }
+    if next == VS16_ZWJ_EMOJI && width_bits(c) & 4 != 0 { return (0, EMOJI) }
+    if next == VS16_KEYCAP_ZWJ_EMOJI && (c >= '0' && c <= '9' || c == '#' || c == '*') { return (0, EMOJI) }
+    if is_regional(c) {
+        if next == ZWJ_EMOJI { return (1, REGIONAL_ZWJ) }
+        if next == REGIONAL_ZWJ || next == ODD_REGIONAL_ZWJ { return (-1, EVEN_REGIONAL_ZWJ) }
+        if next == EVEN_REGIONAL_ZWJ { return (3, ODD_REGIONAL_ZWJ) }
+    }
+    if next == ZWJ_EMOJI {
+        if c == 0x20e3 { return (0, KEYCAP_ZWJ_EMOJI) }
+        if is_skin_tone(c) { return (0, EMOJI_MODIFIER) }
+        if c == 0xe007f { return (0, TAG_END) }
+        if lookup(c).1 == EMOJI { return (0, EMOJI) }
+    }
+    if next >= TAG_END && next <= TAG_A6 {
+        let tag = tagged(c, next)
+        if tag != DEFAULT { return (0, tag) }
+    }
+    if next == KIRAT_E {
+        if c == 0x16d63 || c == 0x16d69 { return (0, DEFAULT) }
+        if c == 0x16d67 { return (0, KIRAT_AI) }
+        if c == 0x16d68 { return (1, KIRAT_E) }
+    }
+    if next == KIRAT_AI && c == 0x16d63 { return (0, DEFAULT) }
+    lookup(c)
+}
+
+/// One more tag character of a flag such as Scotland's, read from its end, or the black flag that starts it.
+fn tagged(c: u32, next: u32) -> u32 {
+    if c >= 0xe0061 && c <= 0xe007a {
+        if next == TAG_END { return TAG_A1 }
+        if next >= TAG_A1 && next < TAG_A6 { return next + 1 }
+    }
+    if c >= 0xe0030 && c <= 0xe0039 {
+        if next == TAG_END || next >= TAG_A1 && next <= TAG_A4 { return TAG_D1 }
+        if next == TAG_D1 { return TAG_D2 }
+        if next == TAG_D2 { return TAG_D3 }
+    }
+    if c == 0x1f3f4 && (next >= TAG_A3 || next == TAG_D3) { return EMOJI }
+    DEFAULT
+}
+
+/// The cells `s` takes. A control character counts as one.
+pub fn width(s: str) -> u64 {
+    let ascii = true
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b < 0x20 || b >= 0x7f {
+            ascii = false
+            break
+        }
+    }
+    if ascii { return s.len() }
+    let sum: i64 = 0
+    let info = DEFAULT
+    let at = s.len()
+    while at > 0 {
+        at = std.text.char_start_before(s, at)
+        let (add, then) = step(std.text.scalar_at(s, at), info)
+        sum += add.to_i64()
+        info = then
+    }
+    sum.to_u64()
+}
+
+/// The cells one character takes on its own.
+pub fn char_width(c: u32) -> u64 { if c <= 0xa0 { 1 } else { step(c, DEFAULT).0.to_u64() } }
+
+/// The cells a grapheme cluster takes in a cell buffer. Terminals draw the halfwidth katakana sound marks in a
+/// cell of their own, though Unicode gives them no width.
+pub fn cluster_width(s: str) -> u64 {
+    if s.len() == 1 || is_box(s) { return 1 }
+    let marks: u64 = 0
+    for c in s.chars() { if c == 0xff9e || c == 0xff9f { marks += 1 } }
+    width(s) + marks
+}
+
+/// Whether `s` is one of the box drawings from U+2500 to U+257F, which rules and shares are drawn with.
+fn is_box(s: str) -> bool { s.len() == 3 && s.byte(0) == 0xe2 && (s.byte(1) == 0x94 || s.byte(1) == 0x95) }

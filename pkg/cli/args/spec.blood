@@ -1,0 +1,138 @@
+/// What torrential takes on its command line. The parser, the help, the shell completions and the schema all
+/// read the one table that `cli.args.program` gives.
+namespace cli.args
+
+/// One of the words an argument takes.
+pub struct Choice { pub name: str, pub help: str }
+
+/// How the text of a value is read.
+@derive(Copy, Eq, Show)
+pub enum Reads {
+    /// `--help`.
+    Help,
+    /// `--version`.
+    Version,
+    /// A flag, which takes no value.
+    Flag,
+    Text,
+    /// A path, which cannot be empty.
+    Path,
+    /// One of the argument's choices.
+    Word,
+    /// A whole number from the first to the last.
+    Whole(i64, i64),
+    Size,
+    /// A size, or `none`.
+    Limit,
+    Language,
+    Duration,
+    /// A time in a video.
+    Time,
+}
+
+pub struct Arg {
+    pub id: str
+    /// Empty for an argument that its place names.
+    pub long: str = ""
+    pub short: str = ""
+    pub value_name: str = ""
+    pub help: str = ""
+    /// What `--help` says in place of `help`, when it says something else.
+    pub long_help: str = ""
+    pub reads: Reads = .Text
+    pub choices: Vec<Choice> = []
+    pub default: str = ""
+    pub required: bool = false
+    /// Given again, it adds to what it had.
+    pub repeats: bool = false
+    /// How many values one use of it takes at most.
+    pub most: u64 = 1
+    /// The argument that makes up for this one when it is missing.
+    pub unless: str = ""
+    /// The argument this one cannot be used with.
+    pub conflicts: str = ""
+    /// Shells complete it with the IDs of the downloads.
+    pub downloads: bool = false
+    /// Every command takes it.
+    pub everywhere: bool = false
+    /// Where the help lists it. Arguments with the same number go by name.
+    pub order: u64 = 999
+}
+
+pub fn Arg.is_placed(a: Arg) -> bool { a.long.is_empty() }
+
+pub fn Arg.takes_value(a: Arg) -> bool { !(a.reads is .Help | .Version | .Flag) }
+
+/// Whether it takes more than one value by its place.
+pub fn Arg.is_many(a: Arg) -> bool { a.is_placed() && a.most > 1 }
+
+/// The argument as usage lines and errors write it, such as `--limit <N>` or `[ID]...`.
+pub fn Arg.text(a: Arg) -> str {
+    if !a.is_placed() { return if a.takes_value() { "--${a.long} <${a.value_name}>" } else { "--${a.long}" } }
+    let more = if a.is_many() { "..." } else { "" }
+    if a.required { "<${a.value_name}>$more" } else { "[${a.value_name}]$more" }
+}
+
+pub struct Spec {
+    pub name: str
+    pub alias: str = ""
+    pub about: str
+    pub after: str = ""
+    pub hidden: bool = false
+    /// It does nothing without one of its commands.
+    pub needs_command: bool = false
+    pub args: Vec<Arg> = []
+    pub commands: Vec<Spec> = []
+}
+
+pub fn Spec.command(s: Spec, name: str) -> Option<view Spec> {
+    for i in 0..s.commands.len() { if s.commands[i].name == name || !name.is_empty() && s.commands[i].alias == name { return .Some(s.commands[i]) } }
+    .None
+}
+
+pub fn Spec.placed(s: Spec, n: u64) -> Option<view Arg> {
+    let at: u64 = 0
+    for i in 0..s.args.len() {
+        if !s.args[i].is_placed() { continue }
+        if at == n { return .Some(s.args[i]) }
+        at += 1
+    }
+    .None
+}
+
+/// Whether `--help` says more than `-h`.
+pub fn Spec.has_long_help(s: Spec) -> bool {
+    for a in s.args { if !a.long_help.is_empty() || explains(a) { return true } }
+    false
+}
+
+/// Whether the choices of `a` say what each means.
+pub fn explains(a: Arg) -> bool {
+    for c in a.choices { if !c.help.is_empty() { return true } }
+    false
+}
+
+/// `s` with the arguments every command has, and the place each option takes in the help.
+fn finish(move s: Spec, top: bool) -> Spec {
+    let next: u64 = 0
+    for a in mut s.args {
+        if a.is_placed() { continue }
+        a.order = next
+        next += 1
+    }
+    let json = flag("json")
+    json.help = "Print JSON on stdout instead of text"
+    json.everywhere = true
+    json.order = 0
+    if top { s.args.push(json.clone()) }
+    let longer = s.has_long_help()
+    s.args.push(Arg {
+        id: "help", long: "help", short: "h", reads: .Help,
+        help: if longer { "Print help (see more with '--help')" } else { "Print help" },
+        long_help: if longer { "Print help (see a summary with '-h')" } else { "" },
+    })
+    if top { s.args.push(Arg { id: "version", long: "version", short: "V", reads: .Version, help: "Print version" }) }
+    else { s.args.push(move json) }
+    s.commands = [finish(c.clone(), false) for c in s.commands]
+    move s
+}

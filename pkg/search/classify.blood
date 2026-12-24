@@ -1,0 +1,79 @@
+/// What a name says a release is: a camera recording, an extra, or adult.
+namespace search
+
+/// The last five name an Indian film recorded in a cinema before its DVD came out.
+const CAM_ANY_CASE: [str; 12] = [
+    "hdcam", "camrip", "hdcamrip", "telesync", "telecine", "hdts", "hdtc", "predvd", "predvdrip", "pdvd", "pdvdrip",
+    "desipdvd",
+]
+
+const ADULT: [str; 17] = [
+    "bangbros", "brazzers", "camwhores", "chaturbate", "digitalplayground", "evilangel", "fansly", "javhd", "manyvids",
+    "myfreecams", "naughtyamerica", "onlyfans", "porn", "pornhub", "realitykings", "xnxx", "xvideos",
+]
+
+pub fn is_cam(name: str, category: Option<core.Category>) -> bool {
+    if category is .Some(c) { if c != core.Category.Video { return false } }
+    let after_year = false
+    let small = core.text.ascii_lower(name)
+    let lower = core.name.word_views(small)
+    let words = core.name.word_views(name)
+    for i in 0..words.len() {
+        if core.text.has(CAM_ANY_CASE, lower[i]) { return true }
+        if after_year {
+            let previous: view str = lower[i - 1]
+            if (words[i] == "CAM" || words[i] == "TS") && previous != "mpeg" { return true }
+            if (lower[i] == "dvd" || lower[i] == "dvdrip") && previous == "pre" { return true }
+        } else if core.name.year(words[i]).is_some() {
+            after_year = true
+        }
+    }
+    false
+}
+
+/// What a name calls a piece of a film, or something made around it, as a run of words.
+const EXTRAS: [str; 14] = [
+    "trailer", "trailers", "teaser", "teasers", "promo", "clip", "clips", "snippet", "sample", "featurette",
+    "featurettes", "preview", "soundtrack", "ost",
+]
+
+const MAKING_OF: [str; 2] = ["making", "of"]
+const BEHIND_THE_SCENES: [str; 3] = ["behind", "the", "scenes"]
+
+/// Whether a name is a trailer, a clip, or another extra rather than the work itself. Words the query holds do
+/// not count, so Trailer Park Boys is no trailer.
+pub fn is_extra(name: str, terms: Terms) -> bool {
+    let flat = folded(name)
+    are_extra(tokens(flat), terms)
+}
+
+fn are_extra(words: Vec<view str>, terms: Terms) -> bool {
+    for i in 0..words.len() {
+        if core.text.has(EXTRAS, words[i]) && !core.text.has(terms.words, words[i]) { return true }
+        if stands(words, i, MAKING_OF) && !holds_all(terms, MAKING_OF) { return true }
+        if stands(words, i, BEHIND_THE_SCENES) && !holds_all(terms, BEHIND_THE_SCENES) { return true }
+    }
+    false
+}
+
+/// Whether `run` stands in `words` from `at` on.
+fn stands(words: Vec<view str>, at: u64, run: [str]) -> bool {
+    if at + run.len > words.len() { return false }
+    for i in 0..run.len { if words[at + i] != run[i] { return false } }
+    true
+}
+
+fn holds_all(terms: Terms, run: [str]) -> bool {
+    for word in run { if !core.text.has(terms.words, word) { return false } }
+    true
+}
+
+pub fn is_adult(name: str) -> bool {
+    let flat = folded(name)
+    are_adult(tokens(flat))
+}
+
+fn are_adult(words: Vec<view str>) -> bool {
+    for word in words { if core.text.has(ADULT, word) { return true } }
+    false
+}

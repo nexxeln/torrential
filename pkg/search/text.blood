@@ -1,0 +1,38 @@
+/// Text as the Rust standard library and `serde_json` read it, where Blood's differs.
+namespace search
+
+/// Why a document did not read.
+@derive(Eq, Show)
+pub struct Unread { pub why: str }
+
+/// `s` without the whitespace around it, in any script.
+pub fn trim(s: str) -> str { core.text.trim(s) }
+
+/// A whole number as Rust reads one: digits, which one sign may lead.
+pub fn parse_i64(s: str) -> Option<i64> {
+    let negative = s.starts_with("-")
+    let digits = if negative || s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    if !core.text.is_digits(digits) { return .None }
+    let n: Option<u64> = try std.text.parse_u64(digits)
+    let limit: u64 = 0x7FFF_FFFF_FFFF_FFFF
+    match n {
+        .Some(v) => {
+            if negative && v == limit + 1 { return .Some(std.i64.MIN) }
+            if v > limit { .None } else if negative { .Some(0 - v.to_i64()) } else { .Some(v.to_i64()) }
+        }
+        .None => .None,
+    }
+}
+
+/// `s` without the whitespace after it, in any script.
+pub fn trim_end(s: str) -> str {
+    let to: u64 = 0
+    for (at, c) in s.char_indices() { if !std.text.is_whitespace(c) { to = at + std.text.from_scalar(c).len() } }
+    s[0..to].clone()
+}
+
+/// `s` without the whitespace before it, in any script.
+pub fn trim_start(s: str) -> str {
+    for (at, c) in s.char_indices() { if !std.text.is_whitespace(c) { return s[at..s.len()].clone() } }
+    ""
+}

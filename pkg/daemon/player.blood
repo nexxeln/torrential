@@ -1,0 +1,264 @@
+/// The media player on this machine: which one, and how each is told what to play.
+namespace daemon.player
+
+/// The `player` key of config.yaml.
+@derive(Eq, Show)
+pub enum Choice {
+    Iina,
+    Mpv,
+    Vlc,
+    /// Called with the video's URL as its last argument. One named as a known player also gets that
+    /// player's flag for where to start.
+    Program { path: str },
+}
+
+pub fn Choice.parse(value: str) -> Option<Choice> {
+    match value {
+        "iina" => .Some(.Iina),
+        "mpv" => .Some(.Mpv),
+        "vlc" => .Some(.Vlc),
+        _ => if daemon.files.is_absolute(value) { .Some(.Program { path: value.clone() }) } else { .None },
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Iina,
+    Mpv,
+    Vlc,
+    /// `xdg-open`, which hands the URL to the desktop's default player.
+    Opener,
+    Program,
+}
+
+@derive(Eq, Show)
+pub struct Player { priv kind: Kind, priv program: str }
+
+/// What to play, as `PlayReply` serves it.
+pub struct Launch {
+    pub video: str
+    pub subtitles: Vec<str> = []
+    /// The codes of the audio to play when the video has it, best first.
+    pub audio: Vec<str> = []
+    /// An ISO 639 code for the subtitles to show first.
+    pub language: Option<str> = .None
+    pub title: str
+    /// Where to start, as a person resumes a video. Players get whole seconds, since VLC may read a
+    /// fraction in the system's locale.
+    pub start: Option<std.time.Duration> = .None
+    /// Where the player opens a socket that says where it is, for a player that opens one.
+    pub socket: Option<str> = .None
+}
+
+pub fn Player.name(p: Player) -> str {
+    match p.kind {
+        .Iina => "IINA",
+        .Mpv => "mpv",
+        .Vlc => "VLC",
+        .Opener => "the default player",
+        .Program => daemon.files.name(p.program) ?? "",
+    }
+}
+
+/// Whether the player opens a socket that says where it is: mpv and IINA do.
+pub fn Player.says_where(p: Player) -> bool { socket_flag(acts_as(p), "").is_some() }
+
+/// The known player this one takes the flags of. A program named as a known player is that player.
+priv fn acts_as(p: Player) -> Kind { if p.kind is .Program { named(p.program) ?? Kind.Program } else { p.kind } }
+
+/// Starts the player on its own, so it outlives torrential and never holds the terminal.
+pub fn Player.launch(p: Player, launch: Launch) needs { std.sys.Process } fails { core.Error } {
+    let (program, args) = command(p, launch)
+    // In a group of its own, a Ctrl-C in torrential's terminal does not reach it.
+    try { spawn(program, args, true)? } catch {
+        std.sys.IoError { kind, path } => fail core.Error.new(.Usage, "cannot start $program: ${daemon.files.why(std.sys.IoError { kind, path })}")
+            .hinted("set player: in config.yaml to iina, mpv, vlc, or the absolute path of a player"),
+    }
+}
+
+/// Starts `program` with nothing to read and its output dropped, and lets go of it.
+priv fn spawn(program: str, move args: Vec<str>, own_group: bool) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    // On Windows Blood ends a group with the program that started it. There the player has a console of its own instead, which
+    // the terminal's Ctrl-C does not reach either.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: own_group && !(std.os.target() is .Windows), reset_sigpipe: true }
+    let _ = daemon.process.let_go(std.sys.spawn_io(cmd, options)?)?
+}
+
+/// The configured player, or the first one installed: IINA, mpv, then VLC on macOS, and mpv, VLC, then the
+/// desktop's default elsewhere.
+pub fn find(choice: Option<Choice>, env: daemon.Env) -> Option<Player> needs { std.sys.Fs } {
+    if choice is .Some(chosen) {
+        return match chosen {
+            .Iina => iina(env),
+            .Mpv => mpv(env),
+            .Vlc => vlc(env),
+            .Program { path } => .Some(Player { kind: .Program, program: path.clone() }),
+        }
+    }
+    if std.os.macos() {
+        if iina(env) is .Some(p) { return .Some(p) }
+        if mpv(env) is .Some(p) { return .Some(p) }
+        return vlc(env)
+    }
+    if mpv(env) is .Some(p) { return .Some(p) }
+    if vlc(env) is .Some(p) { return .Some(p) }
+    // Windows has no program that hands a stream to the default player.
+    if std.os.target() is .Windows { .None } else { player(.Opener, on_path("xdg-open", env)) }
+}
+
+priv fn player(kind: Kind, program: Option<str>) -> Option<Player> {
+    match program { .Some(p) => .Some(Player { kind, program: p.clone() }), .None => .None }
+}
+
+priv fn iina(env: daemon.Env) -> Option<Player> needs { std.sys.Fs } {
+    let apps: Vec<str> = ["/Applications/IINA.app"]
+    if env.home() is .Some(home) { apps.push(daemon.files.join(home, "Applications/IINA.app")) }
+    for app in apps {
+        let cli = daemon.files.join(app, "Contents/MacOS/iina-cli")
+        if daemon.files.is_file(cli) { return player(.Iina, .Some(cli)) }
+    }
+    .None
+}
+
+priv fn mpv(env: daemon.Env) -> Option<Player> needs { std.sys.Fs } {
+    if on_path("mpv", env) is .Some(p) { return player(.Mpv, .Some(p)) }
+    player(.Mpv, installed(env, "mpv/mpv.exe"))
+}
+
+priv fn vlc(env: daemon.Env) -> Option<Player> needs { std.sys.Fs } {
+    let app = "/Applications/VLC.app/Contents/MacOS/VLC"
+    if std.os.macos() && daemon.files.is_file(app) { return player(.Vlc, .Some(app)) }
+    if on_path("vlc", env) is .Some(p) { return player(.Vlc, .Some(p)) }
+    player(.Vlc, installed(env, "VideoLAN/VLC/vlc.exe"))
+}
+
+/// `program` where the Windows installers put it: under Program Files, or under the person's own programs
+/// folder.
+priv fn installed(env: daemon.Env, program: str) -> Option<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    if env.get("ProgramFiles") is .Some(dir) { folders.push(dir) }
+    if env.get("ProgramFiles(x86)") is .Some(dir) { folders.push(dir) }
+    if env.get("ProgramW6432") is .Some(dir) { folders.push(dir) }
+    if env.get("LOCALAPPDATA") is .Some(local) { folders.push(daemon.files.join(local, "Programs")) }
+    for folder in folders {
+        let path = daemon.files.join(folder, program)
+        if daemon.files.is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// Opens `url`, or a folder, in the default app. A test names a program in `OPENER` to run in its place.
+pub fn open_url(url: str, env: daemon.Env) needs { std.sys.Process } fails { core.Error } {
+    let program = env.hook(daemon.hooks.OPENER) ?? (match std.os.target() { .MacOs => "/usr/bin/open", .Windows => "explorer.exe", _ => "xdg-open" })
+    try { spawn(program, [url.clone()], false)? } catch {
+        std.sys.IoError { kind, path } => fail core.Error.new(.NotFound, "cannot open a browser with $program: ${daemon.files.why(std.sys.IoError { kind, path })}")
+            .hinted("open $url in your browser"),
+    }
+}
+
+/// The error for no player, which names the URL so any player can open it.
+pub fn missing(choice: Option<Choice>, url: str, config: str) -> core.Error {
+    let nothing = "no media player found (looked for IINA, mpv, and VLC)"
+    let message = match choice {
+        .Some(chosen) => match chosen {
+            .Iina => "config.yaml sets player: iina, but IINA is not installed",
+            .Mpv => "config.yaml sets player: mpv, but mpv is not on PATH",
+            .Vlc => "config.yaml sets player: vlc, but VLC is not installed",
+            .Program { .. } => nothing,
+        },
+        .None => nothing,
+    }
+    core.Error.new(.NotFound, message).hinted("open $url in any player, or set player: in $config to the player's absolute path")
+}
+
+priv fn on_path(name: str, env: daemon.Env) -> Option<str> needs { std.sys.Fs } {
+    let path = match env.get("PATH") { .Some(path) => path, .None => return .None }
+    for dir in daemon.files.folders_of(path) {
+        let program = daemon.files.join(dir, daemon.files.program(name))
+        if runnable(program) { return .Some(program) }
+    }
+    .None
+}
+
+priv fn runnable(path: str) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return daemon.files.is_file(path) }
+    try {
+        let found = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        found.kind == std.sys.FileKind.File && found.mode & 0o111 != 0
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The program and arguments that open `launch` in the player `p`.
+priv fn command(p: Player, launch: Launch) -> (str, Vec<str>) {
+    let args: Vec<str> = []
+    let audio: Option<str> = if launch.audio.is_empty() { .None } else { .Some(core.text.join(launch.audio, ",")) }
+    match p.kind {
+        .Iina => {
+            args.push("--no-stdin")
+            // IINA sets each --mpv- option as a property, so a repeated one replaces the one before.
+            // sub-files takes the whole list, split at `:` unless a backslash escapes it.
+            if !launch.subtitles.is_empty() {
+                let escaped = [url.replace(":", "\\:") for url in launch.subtitles]
+                args.push("--mpv-sub-files=${core.text.join(escaped, ":")}")
+            }
+            if audio is .Some(codes) { args.push("--mpv-alang=$codes") }
+            if launch.language is .Some(code) { args.push("--mpv-slang=$code") }
+            args.push("--mpv-force-media-title=${launch.title}")
+        }
+        .Mpv => {
+            for url in launch.subtitles { args.push("--sub-file=$url") }
+            if audio is .Some(codes) { args.push("--alang=$codes") }
+            if launch.language is .Some(code) { args.push("--slang=$code") }
+            args.push("--force-media-title=${launch.title}")
+        }
+        .Vlc => {
+            // --sub-file reads its value as a local path, while each input slave may be a URL.
+            if !launch.subtitles.is_empty() { args.push("--input-slave=${core.text.join(launch.subtitles, "#")}") }
+            if audio is .Some(codes) { args.push("--audio-language=$codes") }
+            if launch.language is .Some(code) { args.push("--sub-language=$code") }
+            args.push("--meta-title=${launch.title}")
+        }
+        .Opener | .Program => {}
+    }
+    let acting = acts_as(p)
+    if launch.start is .Some(at) { if start_flag(acting, at) is .Some(flag) { args.push(flag) } }
+    if launch.socket is .Some(path) { if socket_flag(acting, path) is .Some(flag) { args.push(flag) } }
+    args.push(launch.video.clone())
+    (p.program.clone(), args)
+}
+
+/// The known player a program's file name names, in any case: `mpv`, `iina` or its `iina-cli`, or `vlc`.
+/// An app's program inside its bundle is named as the app.
+priv fn named(program: str) -> Option<Kind> {
+    let name = core.text.ascii_lower(daemon.files.name(program) ?? "")
+    if name.ends_with(".exe") { name = name[0..name.len() - 4].clone() }
+    match name {
+        "mpv" => .Some(.Mpv),
+        "iina" | "iina-cli" => .Some(.Iina),
+        "vlc" => .Some(.Vlc),
+        _ => .None,
+    }
+}
+
+/// The argument that starts a player of `kind` at `at`, for the players that have one.
+priv fn start_flag(kind: Kind, at: std.time.Duration) -> Option<str> {
+    let seconds = at.ns / 1_000_000_000
+    match kind {
+        .Iina => .Some("--mpv-start=$seconds"),
+        .Mpv => .Some("--start=$seconds"),
+        .Vlc => .Some("--start-time=$seconds"),
+        .Opener | .Program => .None,
+    }
+}
+
+/// The argument that has a player of `kind` open a socket at `path` that says where it is, for the players
+/// that have one.
+priv fn socket_flag(kind: Kind, path: str) -> Option<str> {
+    match kind {
+        .Iina => .Some("--mpv-input-ipc-server=$path"),
+        .Mpv => .Some("--input-ipc-server=$path"),
+        .Vlc | .Opener | .Program => .None,
+    }
+}

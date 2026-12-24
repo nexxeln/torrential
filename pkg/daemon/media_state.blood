@@ -1,0 +1,130 @@
+namespace daemon.media
+
+/// What the engine remembers of the videos it has read.
+pub struct State {
+    probes: std.sync.Mutex<Kept<(core.TorrentId, u32), Media>>
+    /// Thumbnails, by file and the start of the seconds each stands for.
+    thumbnails: std.sync.Mutex<Kept<(core.TorrentId, u32, u32), Vec<u8>>>
+    thumbnailing: std.sync.Semaphore
+    /// Whether each ffmpeg run here can pace its reading.
+    paced: std.sync.Mutex<Map<str, bool>>
+}
+
+pub fn State.new() -> State {
+    State {
+        probes: std.sync.Mutex.new<Kept<(core.TorrentId, u32), Media>>(Kept.new<(core.TorrentId, u32), Media>(PROBES_KEPT)),
+        thumbnails: std.sync.Mutex.new<Kept<(core.TorrentId, u32, u32), Vec<u8>>>(Kept.new<(core.TorrentId, u32, u32), Vec<u8>>(daemon.media.thumbnail.KEPT)),
+        thumbnailing: std.sync.Semaphore.new(daemon.media.thumbnail.AT_ONCE), paced: std.sync.Mutex.new<Map<str, bool>>(Map.new()),
+    }
+}
+
+pub fn State.close(move s: State) {
+    let State { probes, thumbnails, paced, .. } = s
+    let _ = std.sync.Mutex.into_inner(move probes)
+    let _ = std.sync.Mutex.into_inner(move thumbnails)
+    let _ = std.sync.Mutex.into_inner(move paced)
+}
+
+/// The tracks of file `index` of download `id`, if they have been read already, without reading them now.
+pub fn State.probed(s: State, id: core.TorrentId, index: u32) -> Option<Media> { s.probes.with { mut p => p.get((id, index)) } }
+
+/// The thumbnail kept for the seconds from `slot` on.
+pub fn State.thumbnail(s: State, id: core.TorrentId, index: u32, slot: u32) -> Option<Vec<u8>> { s.thumbnails.with { mut t => t.get((id, index, slot)) } }
+
+pub fn State.keep_thumbnail(s: State, id: core.TorrentId, index: u32, slot: u32, jpeg: Vec<u8>) { s.thumbnails.with { mut t => t.put((id, index, slot), jpeg) } }
+
+/// Waits up to `within` nanoseconds for a turn to make a thumbnail, which `end_turn` gives back. False when none came, or the
+/// task is cancelled.
+pub fn State.take_turn(s: State, within: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + within
+    loop {
+        if std.tasks.scope_cancelled() { return false }
+        let left = until.saturating_sub(std.sys.Clock.now())
+        if s.thumbnailing.acquire_timeout(1, std.time.nanos(std.num.min<u64>(left, TURN_SLICE))) { return true }
+        if left == 0 { return false }
+    }
+}
+
+const TURN_SLICE: u64 = 50_000_000
+
+pub fn State.end_turn(s: State) { s.thumbnailing.release(1) }
+
+/// Whether the ffmpeg at `program` paces its reading. Each program is asked until it answers.
+fn State.is_paced(s: State, program: str) -> bool needs { std.sys.Process } {
+    let known: Option<bool> = s.paced.with { mut p => p.get_cloned(program) }
+    if known is .Some(paced) { return paced }
+    let paced = daemon.media.paces(program) ?? return false
+    s.paced.with { mut p => let _ = p.put(program.clone(), paced) }
+    paced
+}
+
+/// How long the file plays in nanoseconds, once something has read it.
+pub fn State.runtime(s: State, id: core.TorrentId, index: u32) -> Option<u64> {
+    let seconds = s.probed(id, index)?.duration?
+    if !(seconds >= 0.0) || seconds >= 18446744073.0 { return .None }
+    .Some((seconds * 1e9).to_u64())
+}
+
+/// All that reading and converting the video of a download takes.
+pub bundle Reading = { host.Calls, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+
+/// The file's name, which gives ffmpeg its extension.
+pub fn name(file: daemon.StreamFile) -> str { daemon.files.name(file.path) ?? "" }
+
+/// What is inside file `index` of a download. ffprobe reads the file from the engine's own HTTP server, which fetches the pieces
+/// it asks for first.
+pub fn tracks_of(ctx: daemon.Ctx, id: core.TorrentId, index: u32) -> Media needs { Reading } fails { core.Error } {
+    if ctx.media.probed(id, index) is .Some(media) { return media }
+    let file = ctx.stream_file(id, index)?
+    let name = name(file)
+    let found = ctx.ffmpeg.found()
+    match found {
+        .Installed(programs) | .Fetched(programs) => {
+            let media = probe(programs.ffprobe, daemon.http.url(ctx.http_port, id, index, name), name)?
+            ctx.media.probes.with { mut p => p.put((id, index), media) }
+            media
+        }
+        .Missing(_) => {
+            let end = std.num.min<u64>(file.size, daemon.playback.RUNTIME_BYTES)
+            let head: Vec<u8> = daemon.http.read(ctx, id, index, file, 0, end) ?? []
+            let tail: Vec<u8> = daemon.http.read(ctx, id, index, file, file.size - end, file.size) ?? []
+            let duration: Option<f64> = match daemon.playback.duration(head, tail) { .Some(d) => .Some(d.ns.to_f64() / 1e9), .None => .None }
+            Media.without_ffprobe(name, duration, found.readiness())
+        }
+    }
+}
+
+/// The command that converts file `index` of a download to a fragmented MP4 from `t` seconds on, with audio track `audio` or
+/// the default one, and the picture copied or made H.264.
+pub fn stream_of(ctx: daemon.Ctx, id: core.TorrentId, index: u32, t: f64, audio: Option<u32>, picture: daemon.media.ffmpeg.Picture) -> Conversion
+    needs { Reading } fails { core.Error } {
+    let program = ctx.ffmpeg.now()?.ffmpeg
+    let media = tracks_of(ctx, id, index)?
+    let name = name(ctx.stream_file(id, index)?)
+    let url = daemon.http.url(ctx.http_port, id, index, name)
+    let conversion = stream(program, url, name, media, t, audio, picture, true)?
+    if ctx.media.is_paced(program) { conversion } else { stream(program, url, name, media, t, audio, picture, false)? }
+}
+
+/// The command that writes WebVTT of the subtitle track at `stream` inside file `index` of a download from `t` seconds on, or
+/// with no stream, of that file itself, a subtitle file.
+pub fn subtitles_of(ctx: daemon.Ctx, id: core.TorrentId, index: u32, stream: Option<u32>, t: f64) -> Conversion needs { Reading } fails { core.Error } {
+    let program = ctx.ffmpeg.now()?.ffmpeg
+    let file = ctx.stream_file(id, index)?
+    let name = name(file)
+    match stream {
+        .None => {
+            check_subtitle_size(name, file.size)?
+            match (try daemon.http.read(ctx, id, index, file, 0, file.size)) {
+                .Ok(bytes) => subtitle_file(program, name, bytes),
+                .Err(e) => fail core.Error.new(.StorageError, "cannot read $name: ${e.why}"),
+            }
+        }
+        .Some(track) => {
+            let media = tracks_of(ctx, id, index)?
+            let url = daemon.http.url(ctx.http_port, id, index, name)
+            let conversion = subtitles(program, url, name, media, track, t, true)?
+            if ctx.media.is_paced(program) { conversion } else { subtitles(program, url, name, media, track, t, false)? }
+        }
+    }
+}

@@ -1,0 +1,241 @@
+/// How the engine follows its own updates: the news it shows the web app, the watcher that installs releases, and the
+/// one sequence that stops this engine for the next.
+namespace daemon.switch
+
+/// What the web app says about versions.
+@derive(Eq, Show)
+pub enum News {
+    /// This engine started after an update installed `to` in place of `from`.
+    Updated { from: str, to: str }
+    /// Release `latest` is installed, and the login service starts it once nothing is playing.
+    Waiting { latest: daemon.update.Version }
+    /// Release `latest` is installed, and starts the next time the engine starts.
+    Installed { latest: daemon.update.Version }
+    /// A newer release that `torrential update` installs.
+    Available { current: str, latest: daemon.update.Version }
+}
+
+pub fn News.of(policy: daemon.config.Policy, checked: daemon.update.Checked, current: str, updated_from: Option<str>) -> Option<News> {
+    if policy == daemon.config.Policy.Off { return .None }
+    match checked.newer(current) {
+        .Some(latest) => .Some(News.Available { current: current.clone(), latest }),
+        .None => match updated_from { .Some(from) => .Some(News.Updated { from: from.clone(), to: current.clone() }), .None => .None },
+    }
+}
+
+pub fn News.line(n: News) -> str {
+    match n {
+        .Updated { from, to } => daemon.update.Audience.Person.updated(from, to),
+        .Waiting { latest } => "torrential ${latest.text()} is installed and starts when nothing is playing.",
+        .Installed { latest } => "torrential ${latest.text()} is installed and starts the next time the engine starts.",
+        .Available { current, latest } => daemon.update.Audience.Person.out(current, latest),
+    }
+}
+
+/// The news the update watcher keeps for the web app.
+pub struct Board { news: std.sync.Mutex<Option<News>> }
+
+pub fn Board.new() -> Board { Board { news: std.sync.Mutex.new<Option<News>>(.None) } }
+
+pub fn Board.close(move b: Board) {
+    let Board { news } = b
+    let _ = std.sync.Mutex.into_inner(move news)
+}
+
+pub fn Board.post(b: Board, news: Option<News>) { b.news.with { mut n => n = news.clone() } }
+
+pub fn Board.line(b: Board) -> Option<str> { b.news.with { mut n => match n { .Some(n) => .Some(n.line()), .None => .None } } }
+
+/// What the web app says the moment an engine starts, before the update watcher has looked at the network: that this
+/// engine is the release just installed, unless updates are off.
+pub fn opening(env: daemon.Env, paths: daemon.Paths) -> Option<News> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let policy: Option<daemon.config.Policy> = try daemon.config.updates(paths)
+    if policy? == daemon.config.Policy.Off { return .None }
+    let current = env.version()
+    .Some(News.Updated { from: replaced(paths, current)?, to: current })
+}
+
+/// The release this engine replaced, when an update installed the one it runs.
+fn replaced(paths: daemon.Paths, current: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let updated = daemon.update.read_json<daemon.update.Updated>(daemon.files.join(paths.state, daemon.update.UPDATED))?
+    if updated.to == current { .Some(updated.from.clone()) } else { .None }
+}
+
+/// Returns only when the task is cancelled.
+fn forever() needs { std.tasks.Tasks } {
+    loop {
+        let slept: Option<()> = try std.tasks.sleep(std.time.seconds(daemon.update.DAY))
+        if slept.is_none() { return }
+    }
+}
+
+/// What putting a release in place found or did.
+@derive(Eq, Show)
+pub enum Put {
+    Installed
+    /// This release or a newer one is installed already, by another torrential that runs from the same executable,
+    /// such as the engine of another home.
+    Current { version: daemon.update.Version }
+    /// `updates` was no longer `auto` before the download or before the binary went in.
+    NotWanted
+    /// The release's binary does not run here, says it is another release, or fails as an engine.
+    Refused { error: core.Error }
+}
+
+/// Where the watcher finds releases, as `update/release.rs` does.
+pub shareable service Releases {
+    /// Whether this torrential looks for releases at all. A container image and most tests do not.
+    fn any() -> bool;
+    /// Asks for the latest release, and keeps the answer or that there was none in `paths`' `update.json`.
+    fn check(paths: daemon.Paths, now: i64) -> daemon.update.Version fails { core.Error };
+    /// Puts the binary of release `latest` in place of the installed one. It asks `wants_auto(paths)` right before
+    /// the download and right before the binary goes in.
+    fn put(paths: daemon.Paths, latest: daemon.update.Version) -> Put fails { core.Error };
+}
+
+/// Whether the updates setting is `auto` now.
+pub fn wants_auto(paths: daemon.Paths) -> bool needs { std.sys.Fs } {
+    let policy: Option<daemon.config.Policy> = try daemon.config.updates(paths)
+    policy == Option.Some(daemon.config.Policy.Auto)
+}
+
+/// Looks for newer releases, posts what it finds on `board`, and under `updates: auto` installs one. Returns the
+/// release the engine should switch to once one is installed, or None when the task is cancelled.
+pub fn watch(env: daemon.Env, paths: daemon.Paths, board: Board) -> Option<daemon.update.Version>
+    needs { Releases, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let current = env.version()
+    let updated_from = replaced(paths, current)
+    if !Releases.any() {
+        board.post(match updated_from { .Some(from) => .Some(News.Updated { from: from.clone(), to: current.clone() }), .None => .None })
+        forever()
+        return .None
+    }
+    loop {
+        let now = daemon.log.now()
+        let wait = daemon.update.HOUR
+        match (try daemon.config.updates(paths)) {
+            .Ok(policy) => {
+                if policy == daemon.config.Policy.Off { board.post(.None) } else {
+                    if look(paths, board, policy, current, updated_from, now) is .Some(to) { return .Some(to) }
+                    // The wait wraps when nothing was ever checked, which happens where update.json cannot be written.
+                    wait = std.num.clamp(daemon.update.Checked.read(paths).next_check().wrapping_sub(now), 60, daemon.update.HOUR)
+                }
+            }
+            .Err(e) => {
+                daemon.log.say("no update check, for the updates setting cannot be read: ${e.message}")
+                board.post(.None)
+            }
+        }
+        let slept: Option<()> = try std.tasks.sleep(std.time.seconds(wait))
+        if slept.is_none() { return .None }
+    }
+}
+
+/// Looks once, and returns the release to switch to when one is installed.
+fn look(paths: daemon.Paths, board: Board, policy: daemon.config.Policy, current: str, updated_from: Option<str>, now: i64) -> Option<daemon.update.Version>
+    needs { Releases, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if daemon.update.Checked.read(paths).next_check() <= now {
+        match (try Releases.check(paths, now)) { .Ok(_) => {}, .Err(e) => daemon.log.say("update check failed: ${e.message}") }
+    }
+    let checked = daemon.update.Checked.read(paths)
+    if policy == daemon.config.Policy.Auto && checked.install_due(current, now) && checked.newer(current) is .Some(latest) {
+        match (try Releases.put(paths, latest)) {
+            .Ok(.Installed) => {
+                daemon.log.say("installed torrential ${latest.text()}")
+                daemon.update.write_json(daemon.files.join(paths.state, daemon.update.UPDATED), daemon.update.Updated { from: current.clone(), to: latest.text() })
+                return .Some(latest)
+            }
+            .Ok(.Current { version }) => {
+                daemon.log.say("torrential ${version.text()} is already installed")
+                return .Some(version)
+            }
+            .Ok(.NotWanted) => daemon.log.say("updates is no longer auto, so torrential ${latest.text()} is not installed")
+            .Ok(.Refused { error }) => {
+                daemon.log.say("update failed: ${error.message}")
+                let checked = daemon.update.Checked.read(paths)
+                checked.refused = .Some(latest.text())
+                checked.write(paths)
+            }
+            .Err(e) => {
+                daemon.log.say("update failed: ${e.message}")
+                let checked = daemon.update.Checked.read(paths)
+                checked.install_failed_at = .Some(now)
+                checked.write(paths)
+            }
+        }
+    }
+    board.post(News.of(policy, daemon.update.Checked.read(paths), current, updated_from))
+    .None
+}
+
+/// What a switch needs of the engine it stops: `playing.rs` and the owner's restart.
+pub shareable service Running {
+    /// Whether a stream is open.
+    fn playing() -> bool;
+    /// Waits until no stream is open, then refuses new ones, in the same step as it looks. False when the task is
+    /// cancelled first.
+    fn close() -> bool;
+    /// Lets streams start again.
+    fn reopen();
+    /// Saves every download and stops the engine for the next one to start.
+    fn restart() fails { core.Error };
+}
+
+/// The engine whose parts share `hub`.
+pub layer daemon.Restarts(hub: std.sync.Shared<daemon.Hub>): Running {
+    fn playing() -> bool { hub.with { h => h.playing.any() } }
+    fn close() -> bool { hub.with { h => h.playing.shut() } }
+    fn reopen() { hub.with { h => h.playing.reopen() } }
+    fn restart() fails { core.Error } {
+        let stopped: Result<(), core.Error> = hub.with { h => try h.ask<()>({ move reply => daemon.Command.Restart { reply: move reply } }) }
+        stopped?
+    }
+}
+
+/// Installs updates as `watch` finds them, then switches to the release it installed. True once the engine has
+/// stopped for it, and false when the task is cancelled.
+pub fn follow_updates(env: daemon.Env, paths: daemon.Paths, board: Board, service: bool) -> bool
+    needs { Releases, Running, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    match watch(env, paths, board) { .Some(to) => switch_to(board, to, service, std.time.seconds(SWITCH_RETRY)), .None => false }
+}
+
+/// How long a switch to an installed update waits after the engine could not save every download, in seconds.
+const SWITCH_RETRY: i64 = 60
+
+/// Stops the engine for the login service to start release `to` once nothing plays and every download is saved. An
+/// engine without a login service keeps running until it next starts.
+fn switch_to(board: Board, to: daemon.update.Version, service: bool, retry: std.time.Duration) -> bool needs { Running, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if !service {
+        daemon.log.say("torrential ${to.text()} starts the next time the engine starts")
+        board.post(.Some(News.Installed { latest: to }))
+        forever()
+        return false
+    }
+    loop {
+        if Running.playing() {
+            daemon.log.say("torrential ${to.text()} starts when nothing is playing")
+            board.post(.Some(News.Waiting { latest: to }))
+        }
+        if !Running.close() { return false }
+        match (try stop_for_next()) {
+            .Ok(_) => return true
+            .Err(e) => {
+                daemon.log.say("torrential ${to.text()} waits: ${e.message}")
+                let slept: Option<()> = try std.tasks.sleep(retry)
+                if slept.is_none() { return false }
+            }
+        }
+    }
+}
+
+/// Stops the engine for the next one to start, once every download is saved. Streams are refused before it is called,
+/// and stay refused until the engine exits; a stop that fails lets them start again.
+pub fn stop_for_next() needs { Running } fails { core.Error } {
+    match (try Running.restart()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            Running.reopen()
+            fail e
+        }
+    }
+}

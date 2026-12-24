@@ -1,0 +1,934 @@
+/// The one task that decides what happens to downloads. Every command and every event of the engine reaches it in turn, so
+/// nothing else changes a download or what is on record of it.
+namespace daemon
+
+pub struct OwnerConfig {
+    pub default_dir: str
+    pub probe_dir: str
+    pub max_active: u64
+    /// Times are in nanoseconds.
+    pub save_resume_every: u64
+    pub stall_after: u64
+    pub writes_stop_within: u64
+    pub plays: Plays
+    /// Where the files of a download in a folder the person chose go when they delete them.
+    pub trash: Trash
+    /// How long a play leaving the plays folder waits before it goes: no time, except in a test that does something in
+    /// between.
+    pub deletion_pause: u64 = 0
+}
+
+/// Reads `.torrent` files.
+pub shareable service Torrents {
+    fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error };
+    /// The same, without the bytes, which can be large.
+    fn list(bytes: Vec<u8>) -> Metainfo fails { core.Error };
+}
+
+pub bundle Owning = { Disk, Torrents, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+
+/// How long the engine waits as it starts for the folders of its downloads to answer. Those that take longer start once
+/// they do.
+const FOLDERS_AT_START: u64 = SECOND
+
+const TICK: u64 = 100_000_000
+
+/// How long the owner sleeps at most while only a letter can give it something to do.
+const SLEEP: u64 = 3600 * SECOND
+
+/// What `rm` takes off the list: a download, or one already removed, which it answers for.
+@derive(Eq, Show)
+enum Removing { Download(core.TorrentId), Gone(Tombstone) }
+
+/// A command waiting for a folder it looks in to answer.
+linear struct Parked { dir: str, since: u64, command: Command }
+
+linear struct MetadataWaiter { id: core.TorrentId, deadline: u64, reply: Reply<FilesInfo> }
+
+linear struct PendingPause { waiting: std.BTreeSet<core.TorrentId>, changes: Vec<core.Change>, deadline: u64, reply: Option<Reply<Vec<core.Change>>> }
+
+/// How the engine's stop goes, once `on`.
+linear struct Stop {
+    on: bool
+    waiting: std.BTreeSet<core.TorrentId>
+    deadline: u64
+    replies: Vec<Reply<()>>
+    /// An update's restart, which happens only if the stop saves everything and no one else asked the engine to stop
+    /// meanwhile.
+    restart: Option<Reply<()>>
+    /// A download's progress failed to save during the stop.
+    unsaved: bool
+}
+
+linear enum Stopper {
+    /// A person, a signal, or the idle timeout. The engine stops whatever the last saves did.
+    Exit(Option<Reply<()>>),
+    /// An update, which restarts the engine only once every download's progress is saved. Otherwise the engine carries on
+    /// and the update tries again later.
+    Update(Reply<()>),
+}
+
+pub linear struct Owner {
+    hub: std.sync.Shared<Hub>
+    store: Store
+    shelf: Shelf
+    /// The titles in the library. Every save goes through the owner, so this is the library.
+    saved: Vec<core.TitleId>
+    /// In the order of their IDs. Their file lists are without the `.torrent` they came from, which the store has.
+    jobs: Vec<JobEntry>
+    tombstones: Vec<Tombstone>
+    probes: std.BTreeSet<core.TorrentId>
+    draining: std.BTreeSet<core.TorrentId>
+    /// Played downloads, which run in order and take no download slot until the engine exits.
+    streamed: std.BTreeSet<core.TorrentId>
+    others: Others
+    /// The downloads the engine holds to a trickle.
+    slowed: std.BTreeSet<core.TorrentId>
+    decided_at: Option<u64>
+    holds: Holds
+    waiters: Vec<MetadataWaiter>
+    pauses: Vec<PendingPause>
+    deleter: Deleter
+    tending: Tending
+    /// `rm`s that answer once their deletions are done.
+    removals: Vec<Removal>
+    stop: Stop
+    ended: Option<Ended>
+    /// The disk, and which folders on it answer now. The owner looks in a folder only through it.
+    reach: Reach
+    parked: Vec<Parked>
+    /// Downloads whose file list came while their folder did not answer. The engine downloads none of their files until
+    /// the folder answers and they are admitted.
+    unadmitted: std.BTreeSet<core.TorrentId>
+    /// Finished downloads to look for where 0.8.1 put them, once their folder answers.
+    unfound: std.BTreeSet<core.TorrentId>
+    config: OwnerConfig
+    resume_saved_at: u64
+    /// The network interface torrents are bound to, while it is missing or down.
+    waiting_for: Option<str>
+    /// When a letter last came.
+    stirred_at: u64
+}
+
+/// `m` without the `.torrent` it came from, which can be large.
+fn Metainfo.slim(m: Metainfo) -> Metainfo {
+    Metainfo { info_hash: m.info_hash, name: m.name.clone(), files: m.files.clone(), single_file: m.single_file, bytes: [], web_seeds: m.web_seeds.clone() }
+}
+
+fn short(id: core.TorrentId) -> str { daemon.admission.short(id) }
+
+fn no_ids() -> std.BTreeSet<core.TorrentId> { std.BTreeSet.new() }
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Opens the owner of the downloads on record in `db`. It hands the parts it was given back when it cannot.
+pub fn Owner.new(move hub: std.sync.Shared<Hub>, db: Connections, move reach: Reach, config: OwnerConfig) -> Owner needs { host.FolderCalls, Owning } fails { core.Error } {
+    Owner.with(move hub, db, move reach, config, .None)?
+}
+
+/// The same, for downloads that may have been read already.
+fn Owner.with(move hub: std.sync.Shared<Hub>, db: Connections, move reach: Reach, config: OwnerConfig, move read: Option<Vec<JobEntry>>) -> Owner needs { host.FolderCalls, Owning } fails { core.Error } {
+    let o = match (try open_records(db, config)) {
+        .Ok(parts) => Owner.of(move hub, move parts, move reach, config.clone()),
+        .Err(e) => {
+            reach.close()
+            std.sync.Shared.release_with(move hub, { move h => h.close() })
+            fail e
+        },
+    }
+    match (try o.load(move read)) { .Ok(_) => {}, .Err(e) => { o.close(); fail e } }
+    // A download in a folder that has not answered yet starts once it does.
+    let folders: Vec<str> = [job.record.dir.clone() for job in o.jobs]
+    o.reach.wait(folders, FOLDERS_AT_START)
+    if daemon.layout.renames() {
+        for i in 0..o.jobs.len() { if o.jobs[i].metainfo is .Some(m) { o.jobs[i].metainfo = .Some(daemon.layout.numbered(m.clone())) } }
+        for id in o.ids() { o.find_old(id) }
+    }
+    // Nothing is in the engine yet, so what a removal cut short by a crash left goes now.
+    o.finish_deletions()
+    o.schedule()
+    move o
+}
+
+fn Owner.of(move hub: std.sync.Shared<Hub>, move records: Records, move reach: Reach, move config: OwnerConfig) -> Owner needs { std.sys.Clock } {
+    let Records { store, shelf, deleter } = move records
+    Owner {
+        hub: move hub, store: move store, shelf: move shelf, saved: [], jobs: [], tombstones: [], probes: no_ids(), draining: no_ids(), streamed: no_ids(),
+        others: .Free, slowed: no_ids(), decided_at: .None, holds: Holds {}, waiters: Vec.new_linear<MetadataWaiter>(), pauses: Vec.new_linear<PendingPause>(),
+        deleter: move deleter, tending: Tending {}, removals: Vec.new_linear<Removal>(),
+        stop: Stop { on: false, waiting: no_ids(), deadline: 0, replies: Vec.new_linear<Reply<()>>(), restart: .None, unsaved: false }, ended: .None,
+        reach: move reach, parked: Vec.new_linear<Parked>(), unadmitted: no_ids(), unfound: no_ids(), config, resume_saved_at: std.sys.Clock.now(), waiting_for: .None, stirred_at: std.sys.Clock.now(),
+    }
+}
+
+linear struct Records { store: Store, shelf: Shelf, deleter: Deleter }
+
+/// The deleter is opened first, for a plays folder other than the one used before changes what the plays are.
+fn open_records(db: Connections, config: OwnerConfig) -> Records needs { host.FolderCalls, Owning } fails { core.Error } {
+    let store = Store.on(db.open(), db.db)
+    let shelf = Shelf.on(db.open(), db.db)
+    match (try Deleter.open(config.plays.root, config.trash, mut store)) {
+        .Ok(d) => Records { store: move store, shelf: move shelf, deleter: move d },
+        .Err(e) => { store.close(); shelf.close(); fail e },
+    }
+}
+
+fn Owner.load(mut o: Owner, move read: Option<Vec<JobEntry>>) needs { Owning } fails { core.Error } {
+    o.jobs = match move read { .Some(jobs) => jobs, .None => in_order([entry_of(stored)? for stored in o.store.jobs()?]) }
+    o.tombstones = o.store.tombstones(daemon.log.now())?
+    o.saved = [card.id.clone() for card in o.shelf.saved()?]
+}
+
+/// A download on record, as the engine starts with it.
+fn entry_of(stored: StoredJob) -> JobEntry needs { Torrents } fails { core.Error } {
+    let metainfo: Option<Metainfo> = match stored.metainfo {
+        .Some(bytes) => match (try Torrents.list(bytes)) {
+            .Ok(m) => .Some(m),
+            .Err(e) => fail core.Error.new(.StateCorrupt, "the stored file list of ${stored.record.id.hex()} does not parse: ${e.message}"),
+        },
+        .None => .None,
+    }
+    JobEntry.new(stored.record.clone(), metainfo, .Absent)
+}
+
+fn in_order(move jobs: Vec<JobEntry>) -> Vec<JobEntry> {
+    jobs.sort_by { a, b => a.record.id.cmp(b.record.id) }
+    jobs
+}
+
+/// Ends the owner. Whoever still waits for it hears that the engine stops.
+pub fn Owner.close(move o: Owner) needs { host.FolderCalls, std.os.Libc, std.sys.Fs } {
+    let Owner { hub, store, shelf, waiters, pauses, deleter, removals, stop, reach, parked, .. } = move o
+    waiters.drain_with({ move w => { let MetadataWaiter { reply, .. } = move w; reply.drop() } })
+    pauses.drain_with({ move p => { let PendingPause { reply, .. } = move p; drop_reply(move reply) } })
+    removals.drain_with({ move r => { let Removal { reply, .. } = move r; reply.drop() } })
+    parked.drain_with({ move p => { let Parked { command, .. } = move p; command.refuse(stopping()) } })
+    let Stop { replies, restart, .. } = move stop
+    replies.drain_with({ move r => r.drop() })
+    match move restart { .Some(r) => r.drop(), .None => {} }
+    deleter.close()
+    reach.close()
+    store.close()
+    shelf.close()
+    std.sync.Shared.release_with(move hub, { move h => h.close() })
+}
+
+fn drop_reply(move reply: Option<Reply<Vec<core.Change>>>) { match move reply { .Some(r) => r.drop(), .None => {} } }
+
+fn Owner.order(o: Owner, order: Order) { o.hub.with { h => h.order(order) } }
+
+/// The position of `id` in the list.
+fn Owner.at(o: Owner, id: core.TorrentId) -> Option<u64> {
+    let place = o.place(id)
+    if place < o.jobs.len() && o.jobs[place].record.id == id { .Some(place) } else { .None }
+}
+
+/// Where `id` is in the list, or would be: after every ID before it.
+fn Owner.place(o: Owner, id: core.TorrentId) -> u64 {
+    let (low, high) = (0u64, o.jobs.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if o.jobs[middle].record.id.cmp(id) == .Less { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The position of `id`, which is on the list.
+fn Owner.index(o: Owner, id: core.TorrentId) -> u64 { o.at(id) ?? o.jobs.len() }
+
+fn Owner.has(o: Owner, id: core.TorrentId) -> bool { o.at(id).is_some() }
+
+fn Owner.ids(o: Owner) -> Vec<core.TorrentId> { [job.record.id for job in o.jobs] }
+
+fn Owner.enter(mut o: Owner, job: JobEntry) { let _ = try o.jobs.insert(o.place(job.record.id), job.clone()) }
+
+/// Has the engine take `id` out, which is draining until it has.
+fn Owner.take_out(mut o: Owner, id: core.TorrentId) {
+    o.order(.Remove(id))
+    let _ = o.draining.insert(id)
+}
+
+/// Runs until the engine stops.
+pub fn Owner.run(mut o: Owner) -> Ended needs { host.FolderCalls, Owning } {
+    let ticked = std.sys.Clock.now()
+    loop {
+        if o.ended is .Some(ended) {
+            o.hub.with { h => h.updates.end() }
+            return ended
+        }
+        let due = ticked + TICK
+        if o.rests() { due = std.num.max<u64>(due, std.sys.Clock.now() + SLEEP) }
+        for w in o.waiters.view_linear() { due = std.num.min<u64>(due, w.deadline) }
+        let now = std.sys.Clock.now()
+        if now < due {
+            let came: Option<Mail> = o.hub.with { h => h.next_mail(due - now) }
+            match move came { .Some(m) => o.receive(move m), .None => {} }
+            continue
+        }
+        // What came while the owner was busy counts before a deadline is judged.
+        let waiting: u64 = o.hub.with { h => h.mail.len() }
+        for _ in 0..waiting {
+            let came: Option<Mail> = o.hub.with { h => h.next_mail(0) }
+            match move came { .Some(m) => o.receive(move m), .None => break }
+        }
+        let now = std.sys.Clock.now()
+        if now >= ticked + TICK { ticked = now; o.tick() } else { o.expire_metadata(now) }
+    }
+}
+
+fn Hub.seek_seeds(h: Hub, ask: SeedAsk) { let _ = hand(h.seeds, ask.clone()) }
+
+fn Hub.next_mail(h: Hub, within: u64) -> Option<Mail> {
+    if within == 0 { return match h.mail.try_recv() { .Ok(m) => .Some(move m), .Err(_) => .None } }
+    match h.mail.recv_timeout(within) { .Ok(m) => .Some(move m), .Err(_) => .None }
+}
+
+/// Whether nothing the owner has to do comes with time alone: no download runs, no one streams or did within the last minute,
+/// no folder, engine or deletion is waited for, and each part of `Owner.tick` has run since the last letter.
+fn Owner.rests(o: Owner) -> bool {
+    if (o.decided_at ?? 0) < o.stirred_at || (o.tending.tended_at ?? 0) < o.stirred_at { return false }
+    if o.ended.is_some() || o.stop.on || !o.waiters.is_empty_linear() || !o.pauses.is_empty_linear() || !o.removals.is_empty_linear() || !o.parked.is_empty_linear() { return false }
+    if !o.probes.is_empty() || !o.draining.is_empty() || !o.slowed.is_empty() || !o.tending.leaving.is_empty() || o.tending.refused.is_some() { return false }
+    let streamed: bool = o.hub.with { h => !h.leases.is_empty() }
+    if streamed || o.reach.waits() || !o.deleter.pending.is_empty() { return false }
+    for job in o.jobs { if job.record.intent is .Running || job.observed is .InEngine(.Metadata | .Checking | .Downloading | .Pausing | .Finishing { .. }) { return false } }
+    true
+}
+
+fn Owner.receive(mut o: Owner, move m: Mail) needs { host.FolderCalls, Owning } {
+    o.stirred_at = std.sys.Clock.now()
+    match move m {
+        .Command(c) => if o.ended.is_some() { c.refuse(stopping()) } else { o.run_or_park(move c, std.sys.Clock.now()) },
+        .Event(e) => if o.ended.is_none() { o.engine_event(e) },
+        .EngineOver => {
+            daemon.log.say("the engine thread stopped, so the engine process is exiting")
+            o.ended = .Some(.Stopped)
+        },
+    }
+}
+
+/// Runs `command` once every folder it looks in has answered, which it may have waited for since `since`.
+fn Owner.run_or_park(mut o: Owner, move command: Command, since: u64) needs { host.FolderCalls, Owning } {
+    let folders = o.folders(command)
+    for dir in folders {
+        if !o.reach.reach(dir) {
+            o.parked.push_linear(Parked { dir: dir.clone(), since, command: move command })
+            return
+        }
+    }
+    o.obey(move command)
+}
+
+fn Owner.obey(mut o: Owner, move command: Command) needs { host.FolderCalls, Owning } {
+    match move command {
+        .Resolve { prefix, results, command, reply } => { let _ = reply.send(try o.resolve_any(prefix, results, command)) },
+        .Get { get, reply } => { let _ = reply.send(try o.get_by_hand(get)) },
+        .Play { play, reply } => {
+            // A play that is gone cannot give its source up, so the owner does.
+            if !reply.send(try o.play(play)) && play.title is .Some(title) { o.release(title.hold) }
+        },
+        .Played { id, reply } => { let _ = reply.send(try o.played(id)) },
+        .LetGo { id } => { let _ = o.tending.left.insert(id) },
+        .Release { hold, reply } => {
+            o.release(hold)
+            let _ = reply.send(.Ok(()))
+        },
+        .Metadata { target, deadline, reply } => o.metadata(target, deadline, move reply),
+        .Cache { metainfo } => o.cache(metainfo.info_hash.id(), metainfo),
+        .Cached { id, reply } => { let _ = reply.send(try o.cached(id)) },
+        .Status { refs, reply } => { let _ = reply.send(try o.status(refs)) },
+        .WaitingFor { reply } => { let _ = reply.send(.Ok(o.waiting_for.clone())) },
+        .Pause { refs, reply } => match (try o.resolve_jobs(refs, "pause")) {
+            .Ok(ids) => {
+                if !refs.is_empty() { o.adopt(ids) }
+                o.pause(ids, .Some(move reply))
+            },
+            .Err(e) => { let _ = reply.send(.Err(e)) },
+        },
+        .Resume { refs, all, reply } => { let _ = reply.send(try o.resume_named(refs, all)) },
+        .Remove { refs, delete, reply } => match (try o.removals_of(refs)) {
+            .Ok(removing) => o.rm(removing, delete, move reply),
+            .Err(e) => { let _ = reply.send(.Err(e)) },
+        },
+        .Verify { reference, repair, reply } => { let _ = reply.send(try o.verify_named(reference, repair)) },
+        .Watch { refs, reply } => {
+            match (try o.status(refs)) {
+                .Ok(jobs) => {
+                    let seat: u64 = o.hub.with { h => h.updates.join() }
+                    if !reply.send(.Ok((jobs, seat))) { o.hub.with { h => h.updates.leave(seat) } }
+                },
+                .Err(e) => { let _ = reply.send(.Err(e)) },
+            }
+        },
+        .StreamFile { id, index, reply } => { let _ = reply.send(try o.stream_file(id, index)) },
+        .Stream { id, index, reply } => {
+            match (try o.stream(id, index)) {
+                .Ok(streaming) => { let lease = streaming.1; if !reply.send(.Ok(streaming)) { o.hub.with { h => h.end_lease(lease) } } },
+                .Err(e) => { let _ = reply.send(.Err(e)) },
+            }
+        },
+        .Library { shelving, reply } => { let _ = reply.send(try o.library(shelving)) },
+        .RecordResults(saved) => match (try o.store.record_results(saved, daemon.log.now())) { .Ok(_) => {}, .Err(e) => daemon.log.lost("save the search results", e.line()) },
+        .Shutdown { reply } => o.begin_stop(.Exit(.Some(move reply))),
+        .Restart { reply } => o.begin_stop(.Update(move reply)),
+    }
+}
+
+fn Owner.dir_of(o: Owner, id: Option<core.TorrentId>) -> Vec<str> {
+    match id { .Some(id) => match o.at(id) { .Some(i) => [o.jobs[i].record.dir.clone()], .None => [] }, .None => [] }
+}
+
+fn Owner.folder_or_default(o: Owner, dir: Option<str>) -> str { match dir { .Some(dir) => dir.clone(), .None => o.config.default_dir.clone() } }
+
+/// The download a source is of, if it is on the list.
+fn Owner.existing(mut o: Owner, source: Source) -> Option<core.TorrentId> needs { std.sys.Fs } {
+    let found: Option<Option<core.TorrentId>> = match source {
+        .Download(id) => .Some(.Some(id)),
+        .Magnet(m) => try o.find_job(m.info_hash),
+        .Torrent { metainfo, .. } => try o.find_job(metainfo.info_hash),
+    }
+    found ?? .None
+}
+
+/// The folders `command` looks in: where a download it makes goes, and where the downloads it names are.
+fn Owner.folders(mut o: Owner, command: Command) -> Vec<str> needs { std.sys.Fs } {
+    match command {
+        .Get { get, .. } => {
+            let id = o.existing(get.source)
+            let out = o.dir_of(id)
+            out.push(o.folder_or_default(get.dir))
+            out
+        },
+        .Play { play, .. } => {
+            let id = o.existing(play.source)
+            let out = o.dir_of(id)
+            if play.to is .Folder(dir) { out.push(o.folder_or_default(dir)) }
+            out
+        },
+        .Remove { refs, delete, .. } => {
+            let out: Vec<str> = []
+            if delete {
+                for r in refs {
+                    let id: Option<core.TorrentId> = try o.resolve_job(r, "rm")
+                    for dir in o.dir_of(id) { out.push(dir.clone()) }
+                }
+            }
+            out
+        },
+        .Verify { reference, .. } => {
+            let id: Option<core.TorrentId> = try o.resolve_job(reference, "verify")
+            o.dir_of(id)
+        },
+        _ => [],
+    }
+}
+
+/// Notes the folders that answered and runs the commands and the downloads that waited for them. A command that has waited
+/// `SAY_AFTER` for a folder answers that it is waiting.
+fn Owner.reached_folders(mut o: Owner, now: u64) needs { host.FolderCalls, Owning } {
+    let answered = o.reach.catch_up(now)
+    let parked = std.mem.replace<Vec<Parked>>(mut o.parked, Vec.new_linear<Parked>())
+    for p in move parked {
+        let Parked { dir, since, command } = move p
+        if o.reach.reached(dir) { o.run_or_park(move command, since) }
+        else if less(now, since) >= SAY_AFTER { command.refuse(waiting_for(dir)) }
+        else { o.parked.push_linear(Parked { dir, since, command: move command }) }
+    }
+    if answered {
+        let unfound = o.unfound.to_vec_cloned()
+        o.unfound = no_ids()
+        for id in unfound { if o.has(id) { o.find_old(id) } }
+        let waiting = o.unadmitted.to_vec_cloned()
+        o.unadmitted = no_ids()
+        for id in waiting { if o.has(id) { o.admit(id) } }
+        o.put_back_all()
+        o.schedule()
+    }
+}
+
+fn Owner.view(o: Owner, id: core.TorrentId) -> core.Job needs { Disk } { o.jobs[o.index(id)].view(o.waiting_for) }
+
+fn Owner.status(mut o: Owner, refs: Vec<str>) -> Vec<core.Job> needs { Disk, std.sys.Fs } fails { core.Error } {
+    let ids = o.resolve_jobs(refs, "status")?
+    [o.view(id) for id in ids]
+}
+
+fn Owner.stream_file(o: Owner, id: core.TorrentId, index: u32) -> StreamFile needs { Disk } fails { core.Error } {
+    if o.at(id) is .Some(i) {
+        let job = o.jobs[i]
+        let n = index.to_u64()
+        if job.metainfo is .Some(m) && job.wanted() is .Some(wanted) && n < m.files.len() && wanted[n] {
+            let file = m.files[n]
+            return StreamFile {
+                path: daemon.layout.path(m, file, job.record.dir), torrent: m.name.clone(), inside: file.path.clone(), size: file.size,
+                complete: job.record.intent is .Done { .. },
+            }
+        }
+    }
+    fail core.Error.new(.NotFound, "no download has file $index of ${id.hex()} selected")
+}
+
+/// Someone starts streaming a file, until the lease ends, unless the engine is stopping for an update.
+fn Owner.stream(mut o: Owner, id: core.TorrentId, index: u32) -> (StreamFile, u64) needs { Owning } fails { core.Error } {
+    let file = o.stream_file(id, index)?
+    let open: Result<(), core.Error> = o.hub.with { h => try h.playing.open() }
+    if open is .Err(e) { fail e }
+    let first = !o.streamed_now(id)
+    let lease: u64 = o.hub.with { h => h.leases.add(id) }
+    if first { o.first_stream(id) }
+    (file, lease)
+}
+
+fn Owner.streamed_now(o: Owner, id: core.TorrentId) -> bool { o.hub.with { h => h.leases.streamed().contains(id) } }
+
+fn Owner.publish(o: Owner, id: core.TorrentId) needs { Disk } {
+    if o.has(id) { let update: Update = .Job(o.view(id)); o.hub.with { h => h.updates.post(update) } }
+}
+
+fn Owner.resolve_jobs(mut o: Owner, refs: Vec<str>, command: str) -> Vec<core.TorrentId> needs { std.sys.Fs } fails { core.Error } {
+    if refs.is_empty() {
+        let all: Vec<(i64, core.TorrentId)> = [(job.record.added_at, job.record.id) for job in o.jobs]
+        all.sort()
+        return [x.1 for x in all]
+    }
+    let ids: Vec<core.TorrentId> = []
+    for reference in refs {
+        let id = o.resolve_job(reference, command)?
+        if !ids.contains(id) { ids.push(id) }
+    }
+    ids
+}
+
+fn Owner.named_jobs(o: Owner) -> Vec<(core.TorrentId, Option<str>)> { [(job.record.id, job.record.name.clone()) for job in o.jobs] }
+
+fn Owner.resolve_job(mut o: Owner, reference: str, command: str) -> core.TorrentId needs { std.sys.Fs } fails { core.Error } {
+    match core.Target.parse(reference, "/", { path => daemon.files.is_file(path) })? {
+        .Prefix(prefix) => match daemon.resolve.prefix(core.HexPrefix.parse(prefix)?, o.named_jobs(), [], .Downloads, command)? {
+            .Job(id) => id,
+            .Release(_) => fail core.Error.internal("a search among downloads found a search result"),
+        },
+        .InfoHash(hash) => match o.find_job(hash)? { .Some(id) => id, .None => fail daemon.resolve.no_download(reference) },
+        .Magnet(uri) => {
+            let hash = Magnet.parse(uri)?.info_hash
+            match o.find_job(hash)? { .Some(id) => id, .None => fail daemon.resolve.no_download(hash.id().hex()) }
+        },
+        .TorrentUrl(_) | .TorrentFile(_) => fail core.Error.new(.InvalidRef, "$command takes a download ID, not a .torrent file or URL")
+            .hinted("run torrential status to list download IDs").then("torrential status"),
+        .Title(video) => fail core.not_a_torrent(video, command),
+    }
+}
+
+/// Adds `torrent` to the engine. One added from its file list also gets the web seeds that serve every file, once they are
+/// looked up.
+fn Owner.add(o: Owner, torrent: AddTorrent, metainfo: Option<Metainfo>) {
+    let id = torrent.id
+    o.order(.Add(torrent.clone()))
+    if metainfo is .Some(m) && !m.web_seeds.is_empty() {
+        // The engine follows the redirect of a torrent's only file to a seed that has all of it.
+        let file: Option<str> = if m.files.len() > 1 { .Some(daemon.files.join(m.name, m.files[0].path)) } else { .None }
+        let ask = SeedAsk { id, name: m.name.clone(), file, web_seeds: m.web_seeds.clone() }
+        o.hub.with { h => h.seek_seeds(ask) }
+    }
+}
+
+fn Owner.find_job(mut o: Owner, hash: core.InfoHash) -> Option<core.TorrentId> needs { std.sys.Fs } fails { core.Error } {
+    if o.has(hash.id()) { return .Some(hash.id()) }
+    for id in o.store.alias_owners(hash)? { if o.has(id) { return .Some(id) } }
+    .None
+}
+
+fn Owner.resolve_any(mut o: Owner, prefix: core.HexPrefix, results: Vec<core.Release>, command: str) -> Resolved needs { Torrents, std.sys.Fs } fails { core.Error } {
+    match daemon.resolve.prefix(prefix, o.named_jobs(), results, .DownloadsAndResults, command)? {
+        .Job(id) => .Job(id),
+        .Release(release) => {
+            let cached: Option<Metainfo> = match release.id { .Torrent(id) => o.cached(id)?, .Locator(_) => .None }
+            .Release { release: release.clone(), cached }
+        },
+    }
+}
+
+/// The file list kept from an earlier fetch, if it is there and still parses.
+fn Owner.cached(mut o: Owner, id: core.TorrentId) -> Option<Metainfo> needs { Torrents, std.sys.Fs } fails { core.Error } {
+    match o.store.metainfo(id)? { .Some(bytes) => { let m: Option<Metainfo> = try Torrents.read(bytes); m }, .None => .None }
+}
+
+fn Owner.cache(mut o: Owner, id: core.TorrentId, m: Metainfo) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    match (try o.store.cache_metainfo(id, m.bytes, daemon.log.now())) { .Ok(_) => {}, .Err(e) => daemon.log.lost("save the file list of ${short(id)}", e.line()) }
+}
+
+/// What to look up of `job`: its files, and which it wants.
+fn JobEntry.chosen(j: JobEntry) -> Option<Chosen> {
+    match (j.metainfo, j.wanted()) { (.Some(m), .Some(wanted)) => .Some(Chosen { metainfo: m.clone(), wanted }), _ => .None }
+}
+
+/// The disk the download at `i` goes to, what its selected files take up on it already, and the links on the way to them,
+/// which the engine would write through.
+fn Owner.measured(mut o: Owner, i: u64) -> Measured needs { std.sys.Clock } fails { core.Error } {
+    let dir = o.jobs[i].record.dir.clone()
+    match o.reach.ask(dir, .Measure(o.jobs[i].chosen()))? { .Measure(m) => m, _ => fail other_answer() }
+}
+
+/// Notes which files of the finished download `id` are where 0.8.1 put them, so they are played, checked and deleted there.
+fn Owner.find_old(mut o: Owner, id: core.TorrentId) needs { Disk, std.sys.Clock } {
+    let i = o.index(id)
+    let r = o.jobs[i].record.clone()
+    let finished = match r.intent { .Done { .. } => true, .Failed { error } => error.code == core.ErrorCode.VerificationFailed, _ => false }
+    if !finished || o.jobs[i].observed.in_engine() { return }
+    let c = match o.jobs[i].chosen() { .Some(c) => c, .None => return }
+    if !daemon.old_places.possible(c.metainfo, r.dir) { return }
+    let found: Option<Found> = try o.reach.ask(r.dir, .Old(c))
+    match found {
+        .Some(.Old(old)) => if o.jobs[i].metainfo is .Some(m) {
+            let found = m.clone()
+            for n in 0..old.len() { found.files[n].old = old[n] }
+            if old.contains(true) { o.reach.answered(daemon.layout.folder(found, r.dir)) }
+            o.jobs[i].metainfo = .Some(found)
+        },
+        _ => { let _ = o.unfound.insert(id) },
+    }
+}
+
+/// Where the engine finds the files of the download at `i`, when some are where 0.8.1 put them.
+fn Owner.places(mut o: Owner, i: u64) -> Option<daemon.old_places.Places> needs { std.sys.Clock } fails { core.Error } {
+    let m = match o.jobs[i].metainfo { .Some(m) => m.clone(), .None => return .None }
+    if !m.files.any({ f => f.old }) { return .None }
+    let dir = o.jobs[i].record.dir.clone()
+    match o.reach.ask(dir, .Places(m))? {
+        .Places(.Some(p)) => .Some(p),
+        .Places(.None) => fail core.Error.new(.StorageError, "torrential 0.8.1 put files of this download outside $dir, where the engine cannot check them")
+            .hinted("the files still play; they were not changed"),
+        _ => fail other_answer(),
+    }
+}
+
+fn other_answer() -> core.Error { core.Error.internal("a folder answered something else") }
+
+/// What `job` still needs on its disk, with `allocated` bytes of its selected files there already.
+fn JobEntry.space_needed(j: JobEntry, allocated: u64) -> u64 {
+    if j.metainfo.is_some() && j.wanted().is_some() { less(j.selected_size() ?? 0, std.num.max<u64>(allocated, j.verified())) } else { j.remaining() }
+}
+
+/// What the running downloads other than `except` still need on the disk `device`. One in a folder that does not answer
+/// counts once it does.
+fn Owner.others_remaining(mut o: Owner, device: u64, except: core.TorrentId) -> u64 needs { std.sys.Clock } {
+    let sum: u64 = 0
+    for i in 0..o.jobs.len() {
+        let id = o.jobs[i].record.id
+        if id == except || !(o.jobs[i].record.intent is .Running) || o.leaving(id) { continue }
+        let m: Option<Measured> = try o.measured(i)
+        if m is .Some(m) && m.space is .Some(space) && space.device == device { sum += o.jobs[i].space_needed(m.allocated) }
+    }
+    sum
+}
+
+/// What `m`'s `selection` takes in `dir`, looked up there.
+fn Owner.plan(mut o: Owner, m: Metainfo, selection: core.Selection, dir: str) -> daemon.admission.Plan needs { std.sys.Clock } fails { core.Error } {
+    match o.reach.ask(dir, .Plan { metainfo: m.slim(), selection: selection.clone() })? { .Plan(.Ok(plan)) => plan, .Plan(.Err(e)) => fail e, _ => fail other_answer() }
+}
+
+/// The disk `dir` is on, unless it does not answer.
+fn Owner.space(mut o: Owner, dir: str) -> Option<Space> needs { std.sys.Clock } {
+    let found: Option<Found> = try o.reach.ask(dir, .Measure(.None))
+    if found is .Some(.Measure(m)) { m.space } else { .None }
+}
+
+/// `get` as a person runs it, which makes a download under test theirs.
+fn Owner.get_by_hand(mut o: Owner, get: GetCommand) -> core.GetReply needs { host.FolderCalls, Owning } fails { core.Error } {
+    let reply = o.get(get, .None, .Folder)?
+    if !get.dry_run {
+        o.adopt([reply.job.id])
+        o.keep_play(reply.job.id)?
+    }
+    reply
+}
+
+/// Makes the downloads a person named in a command theirs. The plays testing one leave it as the person has it, whatever it
+/// was before. A command for every download adopts none.
+fn Owner.adopt(mut o: Owner, ids: Vec<core.TorrentId>) { for id in ids { o.holds.adopt(id) } }
+
+/// `title` links a download this creates to the title it is for, and `home` says where its files live.
+fn Owner.get(mut o: Owner, g: GetCommand, title: Option<Linked>, home: Home) -> core.GetReply needs { host.FolderCalls, Owning } fails { core.Error } {
+    if !g.files.is_empty() { let _ = daemon.selection.compile(g.files)? }
+    let selection: core.Selection = if g.files.is_empty() { .All } else { .Patterns(g.files.clone()) }
+    let hash: core.InfoHash = match g.source {
+        .Download(id) => {
+            if !o.has(id) { fail daemon.resolve.no_download(id.hex()) }
+            return o.get_existing(id, g.source, selection, g.max_size, g.dry_run)?
+        },
+        .Magnet(m) => m.info_hash,
+        .Torrent { metainfo, .. } => metainfo.info_hash,
+    }
+    if o.find_job(hash)? is .Some(id) { return o.get_existing(id, g.source, selection, g.max_size, g.dry_run)? }
+    let id = hash.id()
+    let full: Option<Metainfo> = match g.source { .Torrent { metainfo, .. } => .Some(metainfo.clone()), _ => o.cached(id)? }
+    let magnet: Option<Magnet> = match g.source { .Magnet(m) => .Some(m.clone()), _ => .None }
+    let name: Option<str> = match full { .Some(m) => .Some(m.name.clone()), .None => match magnet { .Some(m) => m.name.clone(), .None => .None } }
+    let dir = o.folder_or_default(g.dir)
+    if home is .Folder {
+        match o.reach.ask(dir, .Lineage)? { .Lineage(all) => o.deleter.outside_plays(dir, all)?, _ => fail other_answer() }
+    }
+    let cap = daemon.admission.Cap.of(g.max_size, g.setup_max_size)
+    let plan: Option<daemon.admission.Plan> = match full { .Some(m) => .Some(o.plan(m, selection, dir)?), .None => .None }
+    if plan is .Some(plan) && full is .Some(m) {
+        daemon.admission.check_size(plan.selected_size, cap, .None)?
+        if !g.dry_run {
+            daemon.admission.check_conflicts(plan)?
+            o.check_claims(id, m, dir, plan.wanted, .None)?
+        }
+        // A new play makes room in the plays folder only once nothing but the disk refuses it. The plays the engine did not
+        // hold are gone by then, so the disk is measured again.
+        let space = plan.space
+        if home is .Plays(_) && !g.dry_run {
+            o.make_room_for(id, plan.selected_size)
+            space = o.space(dir) ?? plan.space
+        }
+        let others = o.others_remaining(space.device, id)
+        daemon.admission.check_disk(o.reclaimable(space), plan.needed(0), others)?
+    }
+    let record = JobRecord {
+        id, info_hash: match full { .Some(m) => m.info_hash, .None => hash }, name, dir, selection, cap,
+        magnet: match magnet { .Some(m) => .Some(m.uri.clone()), .None => .None },
+        added_at: daemon.log.now(), intent: .Running, verified: 0, piece_map: .None, files_verified: .None, title: title.clone(), home,
+    }
+    let public: Option<core.DownloadPlan> = match plan { .Some(p) => .Some(p.public(cap)), .None => .None }
+    let slim: Option<Metainfo> = match full { .Some(m) => .Some(daemon.layout.numbered(m.slim())), .None => .None }
+    if g.dry_run { return core.GetReply { outcome: .Planned, job: JobEntry.new(record, slim, .Absent).view(.None), plan: public } }
+    o.store.insert(record, match full { .Some(m) => .Some(m.bytes.clone()), .None => .None }, record.added_at)?
+    o.tombstones.retain({ t => t.id != id })
+    if o.probes.remove(id) { o.take_out(id) }
+    o.enter(JobEntry.new(record, slim, .Absent))
+    o.schedule()
+    o.publish(id)
+    let started = o.jobs[o.index(id)].observed.in_engine()
+    core.GetReply { outcome: if started { .Started } else { .Queued }, job: o.view(id), plan: public }
+}
+
+fn Owner.get_existing(mut o: Owner, id: core.TorrentId, source: Source, asked: core.Selection, max_size: Option<u64>, dry_run: bool) -> core.GetReply
+    needs { Owning } fails { core.Error }
+{
+    let i = o.index(id)
+    let cap = match max_size { .Some(bytes) => daemon.admission.Cap { bytes, from_setup: false }, .None => o.jobs[i].record.cap }
+    if !dry_run && o.jobs[i].metainfo.is_none() && cap != o.jobs[i].record.cap {
+        o.store.set_cap(id, cap)?
+        o.jobs[i].record.cap = cap
+    }
+    if source is .Torrent { metainfo, .. } && o.jobs[i].metainfo.is_none() {
+        o.job_metadata(id, metainfo)
+        // The torrent can turn out to be one that is on the list under another ID.
+        if !o.has(id) {
+            if o.find_job(metainfo.info_hash)? is .Some(original) { return o.get_existing(original, .Download(original), asked, max_size, dry_run)? }
+            fail daemon.resolve.no_download(id.hex())
+        }
+    }
+    let i = o.index(id)
+    let too_large = match o.jobs[i].record.intent { .Failed { error } => error.code == core.ErrorCode.TooLarge, _ => false }
+    let recheck = o.jobs[i].record.intent is .Done { .. } && o.jobs[i].verify.is_none() && o.lost_files(i)?
+    let unchanged = asked is .All || asked == o.jobs[i].record.selection
+    if unchanged && cap == o.jobs[i].record.cap && !too_large && !recheck {
+        let plan = o.current_plan(i)
+        return core.GetReply { outcome: .Existing, job: o.view(id), plan }
+    }
+    let previous: Option<core.Selection> = if unchanged { .None } else { .Some(o.jobs[i].record.selection.clone()) }
+    let selection = if unchanged { o.jobs[i].record.selection.clone() } else { asked.clone() }
+    let m = match o.jobs[i].metainfo {
+        .Some(m) => m.clone(),
+        .None => {
+            if dry_run { return core.GetReply { outcome: .Planned, job: o.view(id), plan: .None, previous_selection: previous } }
+            o.store.set_selection(id, selection)?
+            o.jobs[i].record.selection = selection
+            o.publish(id)
+            return core.GetReply { outcome: .Updated, job: o.view(id), plan: .None, previous_selection: previous }
+        },
+    }
+    let dir = o.jobs[i].record.dir.clone()
+    let plan = o.plan(m, selection, dir)?
+    daemon.admission.check_size(plan.selected_size, cap, .None)?
+    if !dry_run {
+        daemon.admission.check_conflicts(plan)?
+        o.check_claims(id, m, dir, plan.wanted, .None)?
+    }
+    let needed = plan.needed(if recheck { 0 } else { o.jobs[i].verified() })
+    // A running download gets the files at once, so only room the disk has now counts.
+    let others = o.others_remaining(plan.space.device, id)
+    daemon.admission.check_disk(plan.space, needed, others)?
+    if dry_run {
+        let preview = o.jobs[i].clone()
+        preview.record.selection = selection
+        return core.GetReply { outcome: .Planned, job: preview.view(.None), plan: .Some(plan.public(cap)), previous_selection: previous }
+    }
+    let new_cap = cap != o.jobs[i].record.cap
+    let reopen = too_large || recheck || previous.is_some() && o.jobs[i].record.intent is .Done { .. }
+    if previous.is_some() { o.store.set_selection(id, selection)? }
+    if new_cap { o.store.set_cap(id, cap)? }
+    // The resume data still claims the lost files' pieces, so without dropping it the engine would skip them.
+    if recheck { o.store.record_check(id, .None, 0, .None, Vec.filled(m.files.len(), 0))? }
+    if reopen { o.store.set_intent(id, .Running)? }
+    o.jobs[i].record.selection = selection
+    o.jobs[i].record.cap = cap
+    if recheck {
+        o.jobs[i].record.verified = 0
+        o.jobs[i].record.piece_map = .None
+        o.jobs[i].record.files_verified = .Some(Vec.filled(m.files.len(), 0))
+        o.jobs[i].stats.verified = 0
+        o.jobs[i].stats.piece_map = .None
+    }
+    if reopen { o.jobs[i].record.intent = .Running }
+    if previous.is_some() && o.jobs[i].observed.in_engine() { o.order(.Select { id, wanted: plan.wanted.clone() }) }
+    o.schedule()
+    o.publish(id)
+    let outcome: core.GetOutcome = if previous.is_some() { .Updated } else if too_large || recheck {
+        if o.jobs[o.index(id)].observed.in_engine() { .Started } else { .Queued }
+    } else { .Existing }
+    core.GetReply { outcome, job: o.view(id), plan: .Some(plan.public(cap)), previous_selection: previous }
+}
+
+/// Whether a selected file of the download at `i` is gone from disk or shorter than the torrent says.
+fn Owner.lost_files(mut o: Owner, i: u64) -> bool needs { std.sys.Clock } fails { core.Error } {
+    let dir = o.jobs[i].record.dir.clone()
+    match o.jobs[i].chosen() {
+        .Some(chosen) => match o.reach.ask(dir, .Lost(chosen))? { .Yes(lost) => lost, _ => fail other_answer() },
+        .None => false,
+    }
+}
+
+fn Owner.play(mut o: Owner, p: PlayCommand) -> (core.Job, Metainfo) needs { host.FolderCalls, Owning } fails { core.Error } {
+    let id: core.TorrentId = match p.source {
+        .Download(id) => { if !o.has(id) { fail daemon.resolve.no_download(id.hex()) }; id },
+        .Magnet(m) => o.find_job(m.info_hash)? ?? m.info_hash.id(),
+        .Torrent { metainfo, .. } => o.find_job(metainfo.info_hash)? ?? metainfo.info_hash.id(),
+    }
+    let at = o.at(id)
+    let before: Before = match at {
+        .None => .Absent,
+        .Some(i) => match o.jobs[i].record.intent { .Paused => .Paused, .Failed { error } => .Failed(error.clone()), .Running | .Done { .. } => .Kept },
+    }
+    let known: Option<Metainfo> = match at { .Some(i) => o.jobs[i].metainfo.clone(), .None => .None }
+    if known.is_none() { known = match p.source { .Torrent { metainfo, .. } => .Some(metainfo.slim()), _ => match o.cached(id)? { .Some(m) => .Some(m.slim()), .None => .None } } }
+    let name = short(id)
+    let m = match known { .Some(m) => m, .None => fail see_files(name, "$name has no file list yet, so it cannot be played") }
+    let count = m.files.len()
+    for f in p.files { if f.to_u64() >= count { fail see_files(name, "$name has $count files, so it has no file $f") } }
+    if p.files.is_empty() { fail see_files(name, "play needs at least one file") }
+    let patterns: Vec<str> = []
+    let wanted: Vec<bool> = Vec.filled(count, false)
+    if at is .Some(i) {
+        match o.jobs[i].record.selection {
+            .All => wanted = Vec.filled(count, true),
+            .Patterns(chosen) => { patterns = chosen.clone(); wanted = o.jobs[i].wanted() ?? Vec.filled(count, false) },
+        }
+    }
+    for f in p.files {
+        let n = f.to_u64()
+        let pattern = daemon.glob.escape(core.text.sanitize(m.files[n].path))
+        if !wanted[n] && !patterns.contains(pattern) { patterns.push(pattern) }
+    }
+    let absent = at.is_none()
+    let (dir, home): (Option<str>, Home) = if absent { o.destination(id, p.to)? } else { (.None, .Folder) }
+    let made: Option<Linked> = if absent { match p.title { .Some(t) => .Some(Linked { link: t.link.clone(), played: false }), .None => .None } } else { .None }
+    let get = GetCommand { source: p.source.clone(), dir: dir.clone(), files: patterns, setup_max_size: p.setup_max_size }
+    let id = match (try o.start_play(id, m, get, made, home)) {
+        .Ok(id) => id,
+        .Err(e) => {
+            // Nothing is in the folder made for a play that did not start.
+            if dir is .Some(dir) && home is .Plays(_) { o.deleter.unmake_play(dir) }
+            fail e
+        },
+    }
+    o.pressed_play(id, p.finish)?
+    match p.title {
+        // A download played by hand is being watched, so no title play puts it back.
+        .None => o.played(id)?,
+        .Some(t) => {
+            if o.jobs[o.index(id)].record.title.is_none() {
+                o.store.link(id, t.link, daemon.log.now())?
+                o.jobs[o.index(id)].record.title = .Some(Linked { link: t.link.clone(), played: false })
+            }
+        },
+    }
+    if o.jobs[o.index(id)].record.intent is .Paused | .Failed { .. } { let _ = o.resume(.Some([id]))? }
+    if p.title is .Some(t) { o.holds.test(id, t.hold, before) }
+    if p.finish == Finish.Stream {
+        let _ = o.streamed.insert(id)
+        if o.jobs[o.index(id)].observed.in_engine() { o.order(.Stream(id)) }
+    }
+    o.schedule()
+    o.publish(id)
+    (o.view(id), m)
+}
+
+fn see_files(name: str, message: str) -> core.Error { core.Error.new(.Usage, message).hinted("run torrential files $name first").then("torrential files $name") }
+
+/// Starts or joins the download of a play. A title play's new download starts only where nothing is in its way.
+fn Owner.start_play(mut o: Owner, id: core.TorrentId, m: Metainfo, get: GetCommand, made: Option<Linked>, home: Home) -> core.TorrentId needs { host.FolderCalls, Owning } fails { core.Error } {
+    if made.is_some() {
+        let into = o.folder_or_default(get.dir)
+        match o.reach.ask(into, .Free { paths: daemon.layout.footprint(m, into), id })? { .Free(.None) => {}, .Free(.Some(e)) => fail e, _ => fail other_answer() }
+    }
+    o.get(get, made, home)?.job.id
+}
+
+/// Marks a download as having played. Every test of it is over, and it stays as it is. The plays keep their holds until that
+/// is on record, so one whose record fails can still give the download up.
+fn Owner.played(mut o: Owner, id: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
+    let i = match o.at(id) { .Some(i) => i, .None => fail daemon.resolve.no_download(id.hex()) }
+    if o.jobs[i].record.title is .Some(linked) && !linked.played {
+        o.store.played(id)?
+        o.jobs[i].record.title = .Some(Linked { link: linked.link.clone(), played: true })
+    }
+    o.holds.end(id)
+}
+
+/// Ends a title play's test of a download that did not play. While another play still tests the download, nothing changes.
+/// The last play to give up puts the download back.
+fn Owner.release(mut o: Owner, hold: u64) needs { Owning } {
+    o.holds.release(hold)
+    o.put_back_all()
+    o.schedule()
+}
+
+/// Tries again whatever is still owed to the downloads no play tests.
+fn Owner.put_back_all(mut o: Owner) needs { Owning } { for id in o.holds.ids() { o.put_back(id) } }
+
+/// What `id` is owed now that no play tests it, or None while one still does. A download no longer on the list is owed
+/// nothing.
+fn Owner.owed(mut o: Owner, id: core.TorrentId) -> Option<PutBack> needs { Disk, std.sys.Clock } {
+    let before = match o.holds.given_up(id) { .Some(b) => b, .None => return .None }
+    let i = match o.at(id) { .Some(i) => i, .None => return .Some(.Nothing) }
+    if before.put_back(o.jobs[i]) is .Some(owed) { return .Some(owed.clone()) }
+    let running = o.jobs[i].record.intent is .Running
+    .Some(made_by_a_play(o.on_disk(i), running))
+}
+
+/// Does what `id` is owed once no play tests it. What fails or has to wait for the engine stays owed, and is tried again when
+/// the engine lets go of the download, at the next release, and when the engine stops.
+fn Owner.put_back(mut o: Owner, id: core.TorrentId) needs { Owning } {
+    match o.owed(id) {
+        .None => {},
+        .Some(.Nothing) => {},
+        .Some(.Wait) => {},
+        .Some(.Pause) => o.pause([id], .None),
+        .Some(.Fail(e)) => o.fail_job(id, e),
+        .Some(.Remove) => match (try o.remove([.Download(id)], false)) { .Ok(_) => {}, .Err(e) => daemon.log.say("${id.hex()} stays, for it could not be removed: ${e.message}") },
+    }
+    if o.owed(id) == Option.Some(PutBack.Nothing) { o.holds.end(id) }
+}
+
+/// What the download at `i` has on disk: bytes the engine verified, or anything at all where the download writes, whoever put
+/// it there. Nothing is known to be there only once the engine has stopped writing.
+fn Owner.on_disk(mut o: Owner, i: u64) -> OnDisk needs { Disk, std.sys.Clock } {
+    if o.jobs[i].verified() > 0 { return .Something }
+    let settled = match o.jobs[i].observed { .InEngine(phase) => phase == Phase.Paused, .Absent => !o.draining.contains(o.jobs[i].record.id) }
+    if !settled { return .Unsettled }
+    let dir = o.jobs[i].record.dir.clone()
+    let paths = match o.jobs[i].metainfo { .Some(m) => daemon.layout.footprint(m, dir), .None => return .Nothing }
+    let found: Option<Found> = try o.reach.ask(dir, .Taken(paths))
+    // What is in a folder that does not answer is not known yet.
+    match found { .Some(.Yes(taken)) => if taken { .Something } else { .Nothing }, _ => .Unsettled }
+}
+
+fn Owner.current_plan(mut o: Owner, i: u64) -> Option<core.DownloadPlan> needs { std.sys.Clock } {
+    let m = match o.jobs[i].metainfo { .Some(m) => m.clone(), .None => return .None }
+    let (selection, dir, cap) = (o.jobs[i].record.selection.clone(), o.jobs[i].record.dir.clone(), o.jobs[i].record.cap)
+    let plan: Option<daemon.admission.Plan> = try o.plan(m, selection, dir)
+    match plan { .Some(p) => .Some(p.public(cap)), .None => .None }
+}

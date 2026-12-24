@@ -1,0 +1,99 @@
+/// What is inside a video and what ffmpeg makes of it: its tracks, the video and subtitles converted for a browser,
+/// and thumbnails for the seek bar.
+namespace daemon.media
+
+/// Files whose tracks are kept. Each is about a kilobyte.
+pub const PROBES_KEPT: u64 = 256
+/// ffmpeg prints its version at once. One that has not in this long converts unpaced this time and is asked again
+/// the next.
+const VERSION_WITHIN: u64 = 2_000_000_000
+/// A subtitle file is text. Anything larger is something else with a subtitle's name.
+pub const LARGEST_SUBTITLE_FILE: u64 = 16777216
+
+/// A program to run, its arguments, and what to write to its stdin.
+pub struct Conversion { pub program: str, pub args: Vec<str>, pub input: Option<Vec<u8>> = .None }
+
+/// A number as Rust writes one: the shortest that reads back as it, with every digit written out, such as `12.5`, or
+/// `12` for a whole one.
+pub fn decimal(x: f64) -> str {
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text, x)
+    let (digits, power) = core.text.split_once(text, "e") ?? return text
+    let sign = if digits.starts_with("-") { "-" } else { "" }
+    let (whole, rest) = core.text.split_once(digits[sign.len()..digits.len()], ".") ?? (digits[sign.len()..digits.len()].clone(), "")
+    let n = std.text.parse_i64(power) ?? 0
+    // The zeros are the ones between the digits and the point.
+    if n < 0 { "${sign}0.${std.text.repeat("0", (-n - 1).to_u64())}$whole$rest" } else { "$sign$whole$rest${std.text.repeat("0", n.to_u64().saturating_sub(rest.len()))}" }
+}
+
+/// The last `most` values put in, by key. Putting one more drops the oldest.
+pub struct Kept<K, V> { priv most: u64, priv values: Map<K, V>, priv order: Vec<K> }
+
+pub fn Kept.new<K, V>(most: u64) -> Kept<K, V> { Kept { most, values: Map.new(), order: [] } }
+
+pub fn Kept.get<K: std.Hash + std.Eq + Clone, V: Clone>(k: Kept<K, V>, key: K) -> Option<V> {
+    match (try k.values.get(key)) { .Ok(v) => .Some(v.clone()), .Err(_) => .None }
+}
+
+pub fn Kept.put<K: std.Hash + std.Eq + Clone, V: Clone>(mut k: Kept<K, V>, key: K, value: V) {
+    if !k.values.contains(key) { k.order.push(key.clone()) }
+    let _ = k.values.put(key.clone(), value.clone())
+    while k.order.len() > k.most {
+        let oldest = k.order.remove(0) ?? break
+        let _ = k.values.remove(oldest)
+    }
+}
+
+/// Whether the ffmpeg at `program` paces its reading. None when it did not answer in time, and is to be asked again.
+pub fn paces(program: str) -> Option<bool> needs { std.sys.Process } {
+    try {
+        let ran = daemon.process.run(program, ["-version"], .Some(VERSION_WITHIN))?
+        .Some(daemon.media.ffmpeg.paces(std.text.from_utf8_lossy(ran.out)))
+    } catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(false) } }
+}
+
+/// What `ffprobe` says is inside the file at `url`, named `name`.
+pub fn probe(ffprobe: str, url: str, name: str) -> Media needs { std.sys.Process } fails { core.Error } {
+    let ran = match (try daemon.process.run(ffprobe, daemon.media.ffmpeg.probe(url), .None)) {
+        .Ok(ran) => ran,
+        .Err(e) => fail daemon.ffmpeg.cannot_run(ffprobe, e),
+    }
+    if !ran.succeeded() {
+        fail core.Error.new(.Internal, "ffprobe cannot read $name: ${daemon.ffmpeg.complaint(std.text.from_utf8_lossy(ran.err))}")
+            .hinted("the file may not be a video, or its download may be damaged")
+    }
+    Media.from_ffprobe(ran.out, name)?
+}
+
+/// The command that converts the file at `url`, named `name`, to a fragmented MP4 from `t` seconds on, with audio
+/// track `audio` or the default one, and the picture copied or made H.264.
+pub fn stream(program: str, url: str, name: str, media: Media, t: f64, audio: Option<u32>, picture: daemon.media.ffmpeg.Picture, paced: bool) -> Conversion fails { core.Error } {
+    if media.video.is_none() { fail core.Error.new(.NoSelection, "$name has no video track") }
+    if audio is .Some(n) {
+        if media.audio_track(audio).is_none() { fail core.Error.new(.Usage, "$name has no audio track at stream $n") }
+    }
+    Conversion { program: program.clone(), args: daemon.media.ffmpeg.stream(url, media, t, audio, picture, daemon.media.ffmpeg.Encoder.of_host(), paced) }
+}
+
+/// The command that writes WebVTT of the subtitle track at `stream` inside the file at `url` from `t` seconds on.
+pub fn subtitles(program: str, url: str, name: str, media: Media, stream: u32, t: f64, paced: bool) -> Conversion fails { core.Error } {
+    let at = media.subtitles.find_index { track => track.stream == stream }
+    match at {
+        .None => fail core.Error.new(.NotFound, "$name has no subtitle track at stream $stream"),
+        .Some(i) => if !media.subtitles[i].text {
+            fail core.Error.new(.Usage, "stream $stream of $name holds pictures, not text").hinted("picture subtitles cannot be shown in the web player yet")
+        },
+    }
+    Conversion { program: program.clone(), args: daemon.media.ffmpeg.embedded_subtitles(url, stream, t, paced) }
+}
+
+/// The error for a subtitle file of `size` bytes that is too large to be one.
+pub fn check_subtitle_size(name: str, size: u64) fails { core.Error } {
+    if size > LARGEST_SUBTITLE_FILE { fail core.Error.new(.Usage, "$name is too large to be a subtitle file") }
+}
+
+/// The command that writes WebVTT of the subtitle file named `name` that holds `bytes`.
+pub fn subtitle_file(program: str, name: str, bytes: [u8]) -> Conversion {
+    let text: [u8] = daemon.playback.decode_subtitles(bytes)
+    Conversion { program: program.clone(), args: daemon.media.ffmpeg.subtitle_file(daemon.media.ffmpeg.subtitle_format(name)), input: .Some(text.to_vec()) }
+}

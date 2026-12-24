@@ -1,0 +1,45 @@
+/// `POST /api/play`: starts or joins a download and fetches one video first, in playing order.
+namespace daemon.web
+
+@derive(core.Wire)
+struct Play {
+    /// A download or search result ID, an infohash, a magnet link, or the URL of a .torrent file.
+    @core.Wire(rename: "ref") reference: str
+    /// The index of the file to watch. Without it, the engine picks the main video.
+    file: Option<u32> = .None
+}
+
+@derive(core.Wire)
+pub struct PlayInfo {
+    pub id: str
+    pub name: str
+    pub job: core.Job
+    pub files: Vec<core.TorrentFile>
+    pub total_size: u64
+    pub video: daemon.StreamedFile
+    pub subtitles: Vec<daemon.StreamedFile>
+}
+
+fn play(ctx: daemon.Ctx, request: Play) -> PlayInfo needs { daemon.Working } fails { core.Error } {
+    let deadline = std.sys.Clock.now() + daemon.METADATA_WAIT
+    let (source, _, playable) = ctx.prepare(target(request.reference)?, request.file, deadline)?
+    let (job, info) = ctx.begin(source, playable, deadline)?
+    playing(ctx, job, info, playable)
+}
+
+/// How the web player plays `file` of a download that is already playing, as a title play answers once a source starts.
+pub fn playing_file(ctx: daemon.Ctx, id: core.TorrentId, file: u32) -> PlayInfo needs { std.sys.Clock } fails { core.Error } {
+    let info = ctx.metadata(.Job(id), std.sys.Clock.now() + daemon.METADATA_WAIT)?
+    let playable = daemon.choose(info.metainfo, .Some(file))?
+    playing(ctx, ctx.job(id)?, info, playable)
+}
+
+/// Where a download's video and its subtitles are served, and its files. `POST /api/play` and a title play's `playing` line both
+/// answer with it.
+fn playing(ctx: daemon.Ctx, job: core.Job, info: daemon.FilesInfo, playable: daemon.playback.Playable) -> PlayInfo {
+    let m = info.metainfo.clone()
+    PlayInfo {
+        id: job.id.hex(), name: core.text.sanitize(m.name), files: ctx.listed(info), total_size: m.total(), video: daemon.served(job.id, m, playable.video),
+        subtitles: [daemon.served(job.id, m, s) for s in playable.subtitles], job: job.clone(),
+    }
+}

@@ -1,0 +1,143 @@
+/// Subtitle files as text: their encoding, and SubRip as the WebVTT browsers show.
+namespace daemon.playback
+
+/// A subtitle file's text as UTF-8. Files that are not UTF-8 are read by their byte-order mark, or else as
+/// Windows-1252, the usual encoding of old subtitle files.
+pub fn decode_subtitles(bytes: [u8]) -> str {
+    let n = bytes.len
+    if n >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { return std.text.from_utf8_lossy(bytes[3..n]) }
+    if n >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe {
+        let units: Vec<u16> = [std.bytes.load_u16_le(bytes, 2 * i) for i in 1..n / 2]
+        return std.utf16.utf16_to_utf8_lossy(units)
+    }
+    if n >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff {
+        let units: Vec<u16> = [std.bytes.load_u16_be(bytes, 2 * i) for i in 1..n / 2]
+        return std.utf16.utf16_to_utf8_lossy(units)
+    }
+    let utf8: Option<str> = try std.text.from_utf8_slice(bytes)
+    match utf8 { .Some(text) => text.clone(), .None => std.text.from_windows_1252(bytes) }
+}
+
+struct Cue { from: u64, to: u64, said: Vec<str> }
+
+/// WebVTT of a SubRip (`.srt`) file's text, or the text itself when it already is WebVTT. None when it holds no cue,
+/// as when a server sent an error page in its place.
+///
+/// SubRip in the wild ends lines with CRLF, leaves out the blank line between cues or after the last one, and writes
+/// milliseconds after a `,` or a `.`. Each cue becomes its times as `HH:MM:SS.mmm` and its lines, without the cue
+/// number, `<font>` tags, or `{\an8}` placement codes, which WebVTT does not have.
+pub fn to_vtt(raw: str) -> Option<str> {
+    let from: u64 = 0
+    while std.text.matches_at(raw, from, "\u{feff}") { from += 3 }
+    let text = raw[from..raw.len()].clone().replace("\r\n", "\n").replace("\r", "\n")
+    let trimmed = trim_start(text)
+    if trimmed.starts_with("WEBVTT") { return if text.contains("-->") { .Some(trimmed) } else { .None } }
+    let cues: Vec<Cue> = []
+    let lines = core.text.split(text, "\n")
+    for i in 0..lines.len() {
+        // The end of the last line is not one more line.
+        if i + 1 == lines.len() && lines[i] == "" { break }
+        let n = cues.len()
+        match times(lines[i]) {
+            .Some(t) => {
+                // The line before a cue's times is its number, which the cue before it does not say.
+                if n > 0 { without_number(mut cues[n - 1].said) }
+                cues.push(Cue { from: t.0, to: t.1, said: [] })
+            }
+            .None => if n > 0 { cues[n - 1].said.push(plain(lines[i])) },
+        }
+    }
+    if cues.is_empty() { return .None }
+    let vtt = "WEBVTT\n"
+    for cue in cues {
+        vtt.push("\n${stamp(cue.from)} --> ${stamp(cue.to)}\n")
+        for line in cue.said {
+            if line == "" { continue }
+            vtt.push(line)
+            vtt.push("\n")
+        }
+    }
+    .Some(vtt)
+}
+
+/// Drops the blank lines at the end of `said`, then a line of digits.
+fn without_number(mut said: Vec<str>) {
+    let n = said.len()
+    while n > 0 && said[n - 1] == "" { n -= 1 }
+    if n > 0 && core.text.is_digits(said[n - 1]) { n -= 1 }
+    said.truncate(n)
+}
+
+fn trim_start(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() && std.text.is_whitespace(std.text.Char(std.text.scalar_at(s, at))) { at += std.text.scalar_len(std.text.byte(s, at)) }
+    s[at..s.len()].clone()
+}
+
+/// The start and end of a cue in milliseconds, from a line such as `00:01:47,250 --> 00:01:50,500`.
+fn times(line: str) -> Option<(u64, u64)> {
+    let (from, to) = core.text.split_once(line, "-->")?
+    // Some files put the cue's position after the end time.
+    let words = core.text.split_space(to)
+    let from = time(core.text.trim(from))?
+    if words.is_empty() { return .None }
+    .Some((from, time(words[0])?))
+}
+
+/// `HH:MM:SS,mmm`, `MM:SS.mmm`, and the like, as milliseconds. A time too long for 64 bits wraps, as in 0.8.1.
+fn time(text: str) -> Option<u64> {
+    let at = std.text.find_byte_from(text, 0, |b| b == ',' || b == '.')
+    let (clock, fraction) = match at { .Some(i) => (text[0..i].clone(), text[i + 1..text.len()].clone()), .None => (text.clone(), "0") }
+    let parts: Vec<u64> = []
+    for part in core.text.split(clock, ":") { parts.push(digits(part)?) }
+    let n = parts.len()
+    if n != 2 && n != 3 { return .None }
+    let seconds = parts[n - 2].wrapping_mul(60).wrapping_add(parts[n - 1])
+    if n == 3 { seconds = seconds.wrapping_add(parts[0].wrapping_mul(3600)) }
+    if fraction.len() > 3 && std.text.is_char_boundary(fraction, 3) { fraction = fraction[0..3].clone() }
+    let millis = digits(fraction)?
+    if fraction.len() == 1 { millis *= 100 }
+    if fraction.len() == 2 { millis *= 10 }
+    .Some(seconds.wrapping_mul(1000).wrapping_add(millis))
+}
+
+fn digits(part: str) -> Option<u64> { if core.text.is_digits(part) { core.text.parse_u64(part) } else { .None } }
+
+fn stamp(millis: u64) -> str {
+    let seconds = millis / 1000
+    let out = "${core.text.two(seconds / 3600)}:${core.text.two(seconds / 60 % 60)}:${core.text.two(seconds % 60)}."
+    std.text.push_u64_pad_start(mut out, millis % 1000, 3, std.text.Char('0'))
+    out
+}
+
+/// A cue's line without what WebVTT has no word for, and without an arrow that would read as times.
+fn plain(line: str) -> str {
+    let rest = core.text.trim(line)
+    let out = ""
+    let at: u64 = 0
+    while std.text.find_byte_from(rest, at, |b| b == '<' || b == '{') is .Some(open) {
+        out.push(rest[at..open])
+        let code = std.text.matches_at(rest, open, "{\\")
+        let close: Option<u64> = if code { try std.text.find_from(rest, "}", open) }
+            else if starts_fold(rest, open, "<font") || starts_fold(rest, open, "</font") { try std.text.find_from(rest, ">", open) }
+            else { .None }
+        match close {
+            .Some(end) => at = end + 1,
+            .None => {
+                out.push(rest[open..open + 1])
+                at = open + 1
+            }
+        }
+    }
+    out.push(rest[at..rest.len()])
+    core.text.trim(out.replace("-->", "->"))
+}
+
+/// Whether `s` goes on with `word` at `at`, in any case.
+fn starts_fold(s: str, at: u64, word: str) -> bool {
+    if s.len() - at < word.len() { return false }
+    for i in 0..word.len() {
+        if std.text.ascii_lower(std.text.byte(s, at + i)) != std.text.byte(word, i) { return false }
+    }
+    true
+}

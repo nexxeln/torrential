@@ -1,0 +1,169 @@
+/// What the owner of the downloads is asked, and what it answers.
+namespace daemon
+
+@derive(Eq, Show)
+pub enum Source {
+    Download(core.TorrentId),
+    Magnet(Magnet),
+    Torrent { metainfo: Metainfo, origin: Origin },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Origin { File, Url, Cache, Peers }
+
+pub fn Origin.source(o: Origin) -> core.MetadataSource { match o { .File => .TorrentFile, .Url => .TorrentUrl, .Cache => .Cache, .Peers => .Peers } }
+
+@derive(Eq, Show)
+pub enum Resolved {
+    Job(core.TorrentId),
+    Release { release: core.Release, cached: Option<Metainfo> },
+}
+
+@derive(Eq, Show)
+pub struct FilesInfo {
+    pub id: core.TorrentId
+    /// Without its `bytes` when `download` is there.
+    pub metainfo: Metainfo
+    pub source: core.MetadataSource
+    pub download: Option<DownloadFiles>
+}
+
+@derive(Eq, Show)
+pub struct DownloadFiles { pub wanted: Vec<bool>, pub verified: FileBytes }
+
+@derive(Eq, Show)
+pub enum FileBytes {
+    Known(Vec<u64>),
+    /// The engine knows, and `saved` is the last it said.
+    Engine { saved: Vec<u64> },
+}
+
+@derive(Eq, Show)
+pub enum MetaTarget { Job(core.TorrentId), Magnet(Magnet) }
+
+@derive(Eq, Show)
+pub struct GetCommand {
+    pub source: Source
+    pub dir: Option<str> = .None
+    pub files: Vec<str> = []
+    pub max_size: Option<u64> = .None
+    pub setup_max_size: Option<u64> = .None
+    pub dry_run: bool = false
+}
+
+@derive(Eq, Show)
+pub struct PlayCommand {
+    pub source: Source
+    /// Where the download goes, if the play starts one.
+    pub to: Destination
+    /// Indexes into the torrent's file list.
+    pub files: Vec<u32>
+    pub setup_max_size: Option<u64> = .None
+    /// The title play this is part of. A play by hand has none.
+    pub title: Option<TitlePlay> = .None
+    pub finish: Finish
+}
+
+/// Where a play's new download goes. A play that joins a download leaves it where it is.
+@derive(Eq, Show)
+pub enum Destination {
+    /// A new folder in the plays folder.
+    Plays,
+    /// This folder, or the downloads folder.
+    Folder(Option<str>),
+}
+
+/// A title play's test of one source. `hold` is its claim on the download it is testing, one from `Hub.fresh_hold` for
+/// each source it tries. `Command.Played` ends every hold on a download, which then stays. `Command.Release` gives one
+/// up, and the owner alone decides what becomes of the download.
+@derive(Eq, Show)
+pub struct TitlePlay { pub link: core.TitleLink, pub hold: u64 }
+
+/// What the caller does with a play's download once it starts.
+@derive(Copy, Eq, Show)
+pub enum Finish {
+    /// Watches it as it arrives, so it downloads in playing order and takes no download slot.
+    Stream,
+    /// Keeps it, so it downloads as `get` downloads.
+    Keep,
+}
+
+/// A selected file of a download, for the HTTP server.
+@derive(Eq, Show)
+pub struct StreamFile {
+    pub path: str
+    /// The torrent's name and the file's path inside it, which say what a video is.
+    pub torrent: str
+    pub inside: str
+    pub size: u64
+    /// The download is done, so every byte is on disk.
+    pub complete: bool
+}
+
+/// A change to the library.
+@derive(Eq, Show)
+pub enum Shelving { Save(core.TitleCard), Unsave(core.TitleId) }
+
+pub linear enum Command {
+    Resolve { prefix: core.HexPrefix, results: Vec<core.Release>, command: str, reply: Reply<Resolved> },
+    Get { get: GetCommand, reply: Reply<core.GetReply> },
+    Play { play: PlayCommand, reply: Reply<(core.Job, Metainfo)> },
+    Played { id: core.TorrentId, reply: Reply<()> },
+    /// The person switched from the download to another source.
+    LetGo { id: core.TorrentId },
+    Release { hold: u64, reply: Reply<()> },
+    /// `deadline` is a reading of `std.sys.Clock.now`.
+    Metadata { target: MetaTarget, deadline: u64, reply: Reply<FilesInfo> },
+    Cache { metainfo: Metainfo },
+    Cached { id: core.TorrentId, reply: Reply<Option<Metainfo>> },
+    Status { refs: Vec<str>, reply: Reply<Vec<core.Job>> },
+    WaitingFor { reply: Reply<Option<str>> },
+    Pause { refs: Vec<str>, reply: Reply<Vec<core.Change>> },
+    Resume { refs: Vec<str>, all: bool, reply: Reply<Vec<core.Change>> },
+    Remove { refs: Vec<str>, delete: bool, reply: Reply<Vec<core.Change>> },
+    Verify { reference: str, repair: bool, reply: Reply<Vec<core.Change>> },
+    /// Answers the downloads, and the seat in `Hub.updates` that gets each change from then on.
+    Watch { refs: Vec<str>, reply: Reply<(Vec<core.Job>, u64)> },
+    StreamFile { id: core.TorrentId, index: u32, reply: Reply<StreamFile> },
+    /// Answers the file and a lease, which `Hub.end_lease` ends.
+    Stream { id: core.TorrentId, index: u32, reply: Reply<(StreamFile, u64)> },
+    Library { shelving: Shelving, reply: Reply<()> },
+    RecordResults(Vec<(core.Release, Option<search.SavedLink>)>),
+    Shutdown { reply: Reply<()> },
+    Restart { reply: Reply<()> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ended {
+    Stopped,
+    /// Stopped with every download saved, to start again from an installed update.
+    Restart,
+}
+
+/// Answers a command that did not run with `e`.
+pub fn Command.refuse(move c: Command, e: core.Error) {
+    match move c {
+        .Resolve { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Get { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Play { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Played { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Release { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Metadata { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Cached { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Status { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .WaitingFor { reply } => { let _ = reply.send(.Err(e.clone())) },
+        .Pause { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Resume { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Remove { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Verify { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Watch { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .StreamFile { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Stream { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Library { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
+        .Shutdown { reply } => { let _ = reply.send(.Err(e.clone())) },
+        .Restart { reply } => { let _ = reply.send(.Err(e.clone())) },
+        .LetGo { .. } => {},
+        .Cache { .. } => {},
+        .RecordResults(_) => {},
+    }
+}

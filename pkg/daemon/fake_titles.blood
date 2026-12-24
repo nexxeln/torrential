@@ -1,0 +1,107 @@
+/// The made-up catalogue of the test engine.
+namespace daemon.fake
+
+/// A 1 by 1 pixel PNG picture.
+const PIXEL: [u8; 67] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49,
+    0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00,
+    0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+]
+/// Never, as far as a test runs.
+const UNAIRED: i64 = 4_102_444_800
+
+fn made_up_id(id: str) -> core.TitleId { match core.TitleId.of_text(id) { .Some(id) => id, .None => made_up_id("tt0000001") } }
+
+fn card(id: str, kind: core.TitleKind, name: str, year: u16, rating: f64) -> core.TitleCard {
+    core.TitleCard { id: made_up_id(id), kind, name: name.clone(), year: .Some(year), rating: .Some(rating) }
+}
+
+fn night_film() -> core.TitleDetails {
+    core.TitleDetails {
+        card: card("tt0063350", .Film, "Night of the Living Dead", 1968, 7.8), synopsis: .Some("Strangers shelter in a farmhouse while the dead walk outside."),
+        genres: ["Horror", "Thriller"], runtime_min: .Some(96), cast: ["Duane Jones", "Judith O'Dea", "Karl Hardman"], countries: core.Countries.of([.Us]),
+        art: core.Art { poster: true, background: true, logo: true }, seasons: [],
+    }
+}
+
+fn remake() -> core.TitleDetails {
+    core.TitleDetails {
+        card: card("tt0100258", .Film, "Night of the Living Dead", 1990, 6.9), synopsis: .None, genres: ["Horror"], runtime_min: .Some(88), cast: ["Tony Todd", "Patricia Tallman"],
+        countries: core.Countries.of([.Us]), art: core.Art { poster: false, background: false, logo: false }, seasons: [],
+    }
+}
+
+fn an_episode(season: u32, episode: u32, name: str, aired: Option<i64>, thumbnail: bool) -> core.EpisodeInfo {
+    core.EpisodeInfo { episode: core.Episode { season, episode }, name: .Some(name.clone()), aired, overview: .None, thumbnail }
+}
+
+fn harbor_lights() -> core.TitleDetails {
+    core.TitleDetails {
+        card: card("tt9999901", .Series, "Harbor Lights", 2019, 8.1), synopsis: .Some("A lighthouse keeper's family runs a harbor town's only inn."), genres: ["Drama"],
+        runtime_min: .Some(44), cast: ["Ada Byrne"], countries: core.Countries.of([.Ie]), art: core.Art { poster: true, background: false, logo: false },
+        seasons: [
+            core.Season { number: 0, episodes: [an_episode(0, 1, "Lights Out", .Some(1_608_768_000), false)] }
+            core.Season { number: 1, episodes: [an_episode(1, 1, "Pilot", .Some(1_556_668_800), true), an_episode(1, 2, "Undertow", .Some(1_557_273_600), true), an_episode(1, 3, "Fog Bell", .Some(1_557_878_400), false)] }
+            core.Season { number: 2, episodes: [an_episode(2, 1, "Return", .Some(1_588_291_200), false), an_episode(2, 2, "Tide Tables", .Some(UNAIRED), false), an_episode(2, 3, "Untitled", .None, false)] }
+        ],
+    }
+}
+
+fn described() -> Vec<core.TitleDetails> { [night_film(), remake(), harbor_lights()] }
+
+fn described_as(id: core.TitleId) -> core.TitleDetails fails { core.Error } {
+    for t in described() { if t.card.id == id { return t.clone() } }
+    fail core.Error.new(.NotFound, "Cinemeta has no film or series ${id.text()}")
+}
+
+fn pictured(id: core.TitleId, kind: core.ArtKind) -> search.Picture fails { core.Error } {
+    let t = described_as(id)?
+    let has = match kind {
+        .Poster => t.art.poster,
+        .Background => t.art.background,
+        .Logo => t.art.logo,
+        .Thumbnail(e) => thumbnailed(t, e),
+    }
+    if !has { fail core.Error.new(.NotFound, "Cinemeta names no such picture for ${id.text()}") }
+    search.Picture { bytes: PIXEL.to_vec(), format: .Png }
+}
+
+fn thumbnailed(t: core.TitleDetails, e: core.Episode) -> bool {
+    for s in t.seasons { for i in s.episodes { if i.episode == e { return i.thumbnail } } }
+    false
+}
+
+/// Exact names first.
+fn named_like(words: str) -> Vec<core.TitleCard> {
+    let words = core.normalized(words)
+    if words.is_empty() { return [] }
+    let cards: Vec<core.TitleCard> = []
+    for exact in [true, false] {
+        for t in described() {
+            let name = core.normalized(t.card.name)
+            if name.contains(words) && (name == words) == exact { cards.push(t.card.clone()) }
+        }
+    }
+    cards
+}
+
+/// Answers without the network: Night of the Living Dead (tt0063350), its 1990 remake (tt0100258), and Harbor Lights (tt9999901),
+/// a series of two seasons with a special and an episode that has not aired. Every picture it has is one pixel, and every title is
+/// in English. Unless it `searches`, its search is unreachable, so it finds no title by name and no namesakes. It still describes
+/// each title then, as the real catalog does from the copy it keeps on this machine.
+pub layer Films(searches: bool): daemon.titles.Catalog {
+    fn online() -> bool { true }
+    fn search(words: str) -> Vec<core.TitleCard> fails { core.Error } { if searches { named_like(words) } else { fail cannot_search() } }
+    fn title(id: core.TitleId) -> core.TitleDetails fails { core.Error } { described_as(id)? }
+    fn kept(id: core.TitleId) -> Option<core.TitleDetails> { let found: Option<core.TitleDetails> = try described_as(id); found }
+    fn namesakes(card: core.TitleCard) -> Vec<core.TitleCard> fails { core.Error } {
+        if !searches { fail cannot_search() }
+        [t.card.clone() for t in described() if t.card.kind == card.kind && core.normalized(t.card.name) == core.normalized(card.name)]
+    }
+    fn anime(_details: core.TitleDetails) -> Option<Vec<str>> { .None }
+    fn languages(_details: core.TitleDetails, _within: u64) -> Vec<core.Language> { match core.Language.of("English") { .Some(l) => [l], .None => [] } }
+    fn art(id: core.TitleId, kind: core.ArtKind) -> search.Picture fails { core.Error } { pictured(id, kind)? }
+}
+
+fn cannot_search() -> core.Error { core.Error.new(.FetchFailed, "cannot search IMDb or Cinemeta: no network") }

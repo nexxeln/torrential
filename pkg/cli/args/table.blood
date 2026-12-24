@@ -1,0 +1,217 @@
+namespace cli.args
+
+/// Every command and argument, a line each. What it says of itself follows the first `|`.
+///
+///     +name                   a command, or with a space before it one of the command above
+///       <id> NAME, --id NAME  an argument by its place, and an option. A flag has no NAME
+///         =word               a choice of the option above, where the choices say what each means
+///       > line                an example
+///
+/// A command can be `hidden`, have an `alias`, and be `partial`, which does nothing without one of its commands. An
+/// argument is `required`, `repeats`, takes at most `most` values or `many`, makes up for itself `unless` another is
+/// there, `conflicts` with one, has a `default`, takes one `of` some words, and reads as text or as `cli.args.Reads` says.
+/// Shells complete `downloads` with the IDs of the downloads.
+const TABLE: str = r#"+search|Search the enabled sources
+  <words> WORDS required repeats many|Words to search for
+  --source NAME repeats|Search only this source. Repeat to add more
+  --category CATEGORY of=video,audio,software,book,game,dataset,other|Show only this kind of content
+  --min-seeds N whole=0..4294967295|Hide results with fewer reported seeders, and results with unknown seeders
+  --max-size SIZE size|Hide results larger than this, for example 8GiB, and results with unknown size
+  --sort SORT of=relevance,seeds,size,age default=relevance|Sort order. The default, relevance, ranks match quality above seed count
+  --limit N whole=1..65535 default=10|Number of results to show
+  --timeout DURATION duration default=6s|Stop waiting for slow sources after this long
+  --adult|Include adult results
+  --fresh|Skip the result cache
+  > torrential search ubuntu 24.04 desktop --limit 5
+  > torrential search night of the living dead --source archive.org
++titles|Find films and series by name
+  <words> WORDS required repeats many|Words of the name
+  > torrential titles night of the living dead
+  > torrential titles harbor lights --json
++title|Show a film, or a series and its episodes, with where you stopped
+  <id> ID required|A title ID from torrential titles, such as tt0063350
+  > torrential title tt0063350
+  > torrential title tt9999901 --json
++sources|List the torrents of a film or an episode, in the order play tries them
+  <video> VIDEO required|A film or an episode: tt0063350, tt0903747:3:5, or a series ID for its next episode
+  <episode> EPISODE|With a series ID, the episode, such as s03e05 or 3x05
+  > torrential sources tt0063350
+  > torrential sources tt0903747 s03e05
+  > torrential sources tt0903747
++files|List the files in a torrent, fetching its metadata if needed
+  <reference> REF required downloads|An ID prefix, infohash, magnet link, .torrent file, or .torrent URL
+  --files GLOB repeats|List only files matching this glob or exact path, the same way get --files selects them. `*` matches across folders and case is ignored. Repeat to add more
+  > torrential files 6bc1af
+  > torrential files 6bc1af --files '*.mp4' --files '*.srt'
++get|Start a download, or change its file selection
+  <reference> REF required downloads|An ID prefix, infohash, magnet link, .torrent file, or .torrent URL, or a title ID such as tt0063350 or tt0903747:3:5
+  <episode> EPISODE|With a series ID, the episode, such as s03e05 or 3x05
+  --source ID|With a title ID, download only this one of its torrents, by an ID from torrential sources
+  --files GLOB repeats|Download only files matching this glob or exact path. `*` matches across folders and case is ignored. Repeat to add more
+  --dir DIR path|The folder to download into
+  --max-size SIZE size|The largest download allowed, for example 120GiB. Defaults to the max size from torrential setup, or 50 GiB
+  --dry-run|Print the selected size, destination, free space, and conflicts without downloading
+  > torrential get 9b5212
+  > torrential get 'magnet:?xt=urn:btih:…' --dir ~/isos
+  > torrential get 6bc1af --files '*.mp4' --dry-run
+  > torrential get tt0063350
++play|Play a video in your media player while it downloads
+  <words> WORDS required repeats many downloads|A title ID such as tt0063350, tt0903747:3:5, or tt0903747 s03e05, a download or search result ID, magnet link, infohash, or .torrent file or URL, or words to search for
+  --source ID|With a title ID, play only this one of its torrents, by an ID from torrential sources
+  --dir DIR path|The folder to download into, if this starts a new download
+  > torrential play tt0063350
+  > torrential play tt0903747 s03e05
+  > torrential play tt0063350 --source 4c1e9a
+  > torrential play night of the living dead
+  > torrential play 6bc1af --json
++web|Open the web app, to search and watch in your browser
+  --no-open|Print the address without opening a browser
+  > torrential web
+  > torrential web --no-open
++devices|List, add, or remove the phones and TVs that watch from this computer
+  > torrential devices
+  > torrential devices add
+  > torrential devices remove 3f9a0c2e --json
+  +list|List the paired devices and the open code, the default
+  +add|Show a code and a QR code that let one more phone or TV in for 10 minutes
+  +remove|Lock a device out at once
+    <id> ID required|A device ID from torrential devices
++indexers|List, add, or remove the Torznab indexers the engine searches, such as Jackett's or Prowlarr's
+  > torrential indexers
+  > torrential indexers add http://127.0.0.1:9696 --key <prowlarr api key>
+  > torrential indexers add http://127.0.0.1:9117 --key <jackett api key>
+  > torrential indexers add http://127.0.0.1:3333/torznab --name bitmagnet
+  > torrential indexers remove thepiratebay --json
+  +list|List the indexers, whether each answers now, and their categories, the default
+  +add|Check a Torznab feed, or Prowlarr's or Jackett's own address, and add each indexer it has
+    <url> URL required|A Torznab feed URL, or the address of Prowlarr or Jackett
+    --name NAME|The name to search it by with --source, for one feed
+    --key KEY|The API key, from the settings page of Jackett or Prowlarr
+  +remove|Stop searching an indexer, and take it out of config.yaml
+    <name> NAME required|A name from torrential indexers
++tv|List the TVs on the home network, play on one, and control what plays
+  > torrential tv
+  > torrential tv play tt0063350
+  > torrential tv play tt0903747 s03e05 --tv bedroom
+  > torrential tv play 6bc1af --json
+  > torrential tv pause
+  > torrential tv seek 1:02:30
+  +list|List the TVs on the home network and what plays on them, the default
+  +play|Play a film, an episode, or a torrent's video on a TV
+    <words> WORDS required repeats most=2 downloads|A title ID such as tt0063350, tt0903747:3:5, or tt0903747 s03e05, or a download or search result ID, magnet link, infohash, or .torrent file or URL
+    --tv NAME|The TV, by a part of its name, its address, or its ID from torrential tv, when more than one answers
+    --source ID|With a title ID, play only this one of its torrents, by an ID from torrential sources
+    --file INDEX whole=0..4294967295|With a torrent, the index of the file to play, from torrential files
+    --subtitle INDEX whole=0..4294967295|The index of a subtitle file of the same torrent to show, from torrential files
+    --at TIME time|Start at this time, such as 1:02:30 or 90s, instead of where you stopped
+  +pause|Pause what plays on the TV
+    --tv NAME|The TV, by a part of its name, its address, or its ID from torrential tv, when more than one plays
+  +resume|Resume what plays on the TV
+    --tv NAME|The TV, by a part of its name, its address, or its ID from torrential tv, when more than one plays
+  +seek|Go to a time in the video
+    <time> TIME time required|Such as 1:02:30, 90s, or 5m
+    --tv NAME|The TV, by a part of its name, its address, or its ID from torrential tv, when more than one plays
+  +volume|Set the TV's volume
+    <level> LEVEL whole=0..100 required|From 0 to 100
+    --tv NAME|The TV, by a part of its name, its address, or its ID from torrential tv, when more than one plays
+  +stop|Stop what plays on the TV
+    --tv NAME|The TV, by a part of its name, its address, or its ID from torrential tv, when more than one plays
++connect|Drive the engine on another machine, such as a server or a NAS, or this machine's again
+  <address> ADDRESS unless=local conflicts=local|The engine's address: the link torrential devices add shows there, a URL, a host:port, or a machine's name, such as its Tailscale name
+  --code CODE conflicts=local|The code torrential devices add shows on the engine's machine
+  --local|Drive this machine's engine again
+  > torrential connect http://nas.local:47919/pair#123456
+  > torrential connect my-server --code 123456
+  > torrential connect --local
++pull|Copy a finished download from the engine on another machine to this one
+  <reference> ID required downloads|A download ID from torrential status
+  --files GLOB repeats|Copy only files matching this glob or exact path. Repeat to add more
+  --dir DIR path|The folder to copy into. Defaults to the download folder on this machine
+  > torrential pull 9b5212
+  > torrential pull 4c1e9a --files '*.mp4' --dir ~/Movies
++status|List downloads, or show one in detail
+  <references> ID repeats many downloads|Download IDs from torrential status. Omit to list every download
++wait|Follow downloads until they finish or the timeout is reached
+  <references> ID required repeats many downloads|Download IDs from torrential status
+  --until UNTIL of=done,metadata default=done|Stop when the download is done, or as soon as its file list is available
+  --timeout DURATION duration|Stop waiting after this long. Defaults to 100s, or no limit in an interactive terminal
+  > torrential wait 9b5212
+  > torrential wait 9b5212 --timeout 110m
+  > torrential wait 9b5212 --until metadata
++pause|Pause downloads and return once disk writes stop
+  <references> ID required repeats many downloads|Download IDs from torrential status
++resume|Resume downloads, or retry failed ones
+  <references> ID repeats many unless=all downloads|Download IDs from torrential status
+  --all conflicts=references|Resume every paused or failed download
++rm|Remove downloads from the list. A play's files go with it, and other files stay unless --delete moves them to the Trash
+  <references> ID required repeats many downloads|Download IDs from torrential status
+  --delete|Move the files of a download in your own folder to the Trash too
+  > torrential rm 9b5212
+  > torrential rm 9b5212 --delete --json
++verify|Re-hash the data on disk and report damaged pieces
+  <reference> ID required downloads|A download ID from torrential status
+  --repair|Download damaged pieces again
++setup|Show or change ranking and update settings
+  --screen SCREEN word|The screen you watch on, if it is not this machine's display. auto uses the detected display
+    =phone|A phone or tablet: 720p
+    =laptop|A laptop or monitor: 1080p
+    =tv|A 1080p TV
+    =tv-4k|A 4K TV: 2160p
+    =auto|This machine's largest display
+  --max-size SIZE limit|Default size limit for get when --max-size is not passed, for example 8GB, or none
+  --playback PLAYBACK word|The formats your player supports, if they differ from this machine's. auto uses the detected formats
+    =hevc-hdr|HEVC (x265) and HDR
+    =hevc|HEVC but not HDR
+    =h264|H.264 (x264) only, which every player supports
+    =auto|HEVC, and HDR when this machine's display supports it
+  --language LANGUAGE language|The language films and shows play in when a source has it, such as hi or Hindi. auto plays each in the language it was made in
+  --updates UPDATES word|How to handle new versions: show a notice, install in the background, or never check
+    =notify|Show a notice when a newer version is available
+    =auto|Install newer versions in the background, and switch to them when nothing is playing
+    =off|Never check for newer versions
+  > torrential setup
+  > torrential setup --screen tv-4k
+  > torrential setup --screen auto --max-size none
+  > torrential setup --updates auto
++doctor|Diagnose sandbox, disk, state, engine, config, and sources
+  --network|Also query each enabled source once and report its result and response time
++tui|Open the terminal UI, the default when no command is given in a terminal
++engine alias=daemon partial|Inspect or manage the engine process
+  +status|Show whether the engine is running
+  +stop|Stop the engine after it saves its state
+  +install|Start the engine at login with launchd or systemd
+  +uninstall|Remove the login service
+  +run hidden|Run the engine in the foreground
+    --service|Started by launchd or systemd, which start the engine again when it exits to switch to an installed update
+    --http-port PORT whole=0..65535|The port for the web app and players when the one used last is not free, 0 for any
+    --server|Run as a server, as `server: true` in config.yaml does: on the network from the start, with nothing paired. The container image runs the engine this way
+  +launch hidden|The short-lived middle process of the detached start
+  +interrupt hidden|Asks the engine with this process ID to stop, as `engine stop` does with one that does not answer: SIGTERM, or Ctrl-C on its console on Windows
+    <pid> PID whole=0..4294967295 required|
++server partial|Run the engine as a server on Linux: it starts at boot without a login, and paired devices reach it from anywhere
+  > torrential server install
+  > torrential server uninstall --json
+  +install|Start the engine at boot, keep it on the network, and show a code that pairs the first device
+  +uninstall|Go back to an engine that starts at login and listens on the network only while a device is paired
++schema|Print every command, flag, exit code, and error code as JSON
++completions|Print shell completion setup
+  <shell> SHELL of=bash,zsh,fish,elvish,powershell required|
++skill partial|Install, check, or print the torrential skill for coding agents
+  +install|Install the skill where coding agents load it
+    --agent AGENT of=agents,claude,all default=all|`agents` is the shared .agents/skills copy that Codex, Gemini CLI, Cursor, and others read. `claude` links .claude/skills to it
+    --scope SCOPE of=user,project default=user|`user` installs under your home folder, `project` under the current folder
+    --force|Replace a copy that was edited or that torrential did not write
+    > torrential skill install
+    > torrential skill install --agent claude --scope project
+  +status|Show whether each installed copy matches this binary
+    --agent AGENT of=agents,claude,all default=all|`agents` is the shared .agents/skills copy that Codex, Gemini CLI, Cursor, and others read. `claude` links .claude/skills to it
+    --scope SCOPE of=user,project default=user|`user` installs under your home folder, `project` under the current folder
+  +show|Print the skill bundled with this binary
+  +uninstall|Remove the copies torrential wrote, and keep any that were edited
+    --agent AGENT of=agents,claude,all default=all|`agents` is the shared .agents/skills copy that Codex, Gemini CLI, Cursor, and others read. `claude` links .claude/skills to it
+    --scope SCOPE of=user,project default=user|`user` installs under your home folder, `project` under the current folder
+  +refresh hidden|Rewrite the copies an older torrential wrote and nobody edited, after torrential update
++update|Install the latest version, or check whether a newer one is available
+  --check|Report the latest version without installing it
+  > torrential update
+  > torrential update --check"#

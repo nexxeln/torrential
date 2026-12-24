@@ -1,0 +1,114 @@
+namespace cli.args
+
+/// The flags of `torrential setup` with their values, for messages that say how to change a setting.
+pub const SETUP_FLAGS: str = "torrential setup --screen phone|laptop|tv|tv-4k|auto --max-size 8GB|none --playback hevc-hdr|hevc|h264|auto --language auto|hi --updates notify|auto|off"
+
+/// torrential, with every command and argument it takes.
+pub fn program() -> Spec { read_table(.None) }
+
+/// The same for a command line of `words`. Commands it does not name come without their arguments, which saves most of the
+/// reading.
+pub fn program_for(words: Vec<str>) -> Spec { read_table(.Some(words.clone())) }
+
+fn read_table(named: Option<Vec<str>>) -> Spec {
+    let top = Spec {
+        name: "torrential",
+        about: "Search torrent indexes and download torrents",
+        after: "Examples:\n  torrential search arch linux iso\n  torrential get 9b5212 --dir ~/isos\n  torrential wait 9b5212\n  torrential titles night of the living dead\n  torrential play tt0063350\n\nAgents: run torrential skill install to add the torrential skill.",
+    }
+    // Whether the command being read is one the caller wants whole.
+    let whole = true
+    let from: u64 = 0
+    while from < TABLE.len() {
+        let end = std.text.find_from(TABLE, "\n", from) ?? TABLE.len()
+        let line: view str = TABLE[from..end]
+        from = end + 1
+        if line.byte(0) == '+' {
+            let c = read_command(line[1..])
+            whole = match named { .Some(words) => core.text.has(words, c.name) || !c.alias.is_empty() && core.text.has(words, c.alias), .None => true }
+            top.commands.push(move c)
+        } else if whole {
+            let last = top.commands.len() - 1
+            top.commands[last].read_line(std.text.trim_start(line))
+        }
+    }
+    finish(move top, true)
+}
+
+fn read_command(line: str) -> Spec {
+    let (head, about) = core.text.split_once(line, "|") ?? (line.clone(), "")
+    let c = Spec { name: "", about }
+    for part in core.text.split(head, " ") {
+        if part == "hidden" { c.hidden = true }
+        else if part == "partial" { c.needs_command = true }
+        else if part.starts_with("alias=") { c.alias = part[6..].clone() }
+        else { c.name = part.clone() }
+    }
+    c
+}
+
+/// Takes in a line about the command `s`, or about the last of its commands.
+fn Spec.read_line(mut s: Spec, line: str) {
+    if line.byte(0) == '+' {
+        s.commands.push(read_command(line[1..]))
+        return
+    }
+    if !s.commands.is_empty() {
+        let last = s.commands.len() - 1
+        s.commands[last].read_line(line)
+        return
+    }
+    match line.byte(0) {
+        '>' => s.after.push(if s.after.is_empty() { "Examples:\n  ${line[2..]}" } else { "\n  ${line[2..]}" }),
+        '=' => {
+            let (name, help) = core.text.split_once(line[1..], "|") ?? (line.clone(), "")
+            let last = s.args.len() - 1
+            s.args[last].choices.push(Choice { name, help })
+        }
+        _ => s.args.push(read_argument(line)),
+    }
+}
+
+fn read_argument(line: str) -> Arg {
+    let (head, help) = core.text.split_once(line, "|") ?? (line.clone(), "")
+    let parts = core.text.split(head, " ")
+    let name = parts[0].clone()
+    let a = if name.starts_with("--") { flag(name[2..].clone()) } else { Arg { id: name[1..name.len() - 1].clone() } }
+    a.help = help
+    for part in parts[1..] {
+        let (key, value) = core.text.split_once(part, "=") ?? (part.clone(), "")
+        match key {
+            "required" => a.required = true,
+            "repeats" => a.repeats = true,
+            "many" => a.most = std.u64.MAX,
+            "most" => a.most = core.text.parse_u64(value) ?? 1,
+            "unless" => a.unless = value.clone(),
+            "conflicts" => a.conflicts = value.clone(),
+            "default" => a.default = value.clone(),
+            "downloads" => a.downloads = true,
+            "of" => {
+                a.reads = .Word
+                a.choices = [Choice { name: word.clone(), help: "" } for word in core.text.split(value, ",")]
+            }
+            "whole" => {
+                let (least, most) = core.text.split_once(value, "..") ?? (value.clone(), "")
+                a.reads = .Whole((core.text.parse_u64(least) ?? 0).to_i64(), (core.text.parse_u64(most) ?? 0).to_i64())
+            }
+            "word" => a.reads = .Word,
+            "path" => a.reads = .Path,
+            "size" => a.reads = .Size,
+            "limit" => a.reads = .Limit,
+            "language" => a.reads = .Language,
+            "duration" => a.reads = .Duration,
+            "time" => a.reads = .Time,
+            _ => {
+                a.value_name = key.clone()
+                a.reads = .Text
+            }
+        }
+    }
+    a
+}
+
+/// An option without a value.
+fn flag(long: str) -> Arg { Arg { id: long.replace("-", "_"), long: long.clone(), reads: .Flag } }

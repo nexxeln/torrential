@@ -1,0 +1,342 @@
+namespace core
+
+const HASH: str = "9b521219bc48550140a666f74a29048ed78e933b"
+
+/// Whether `x` writes as `json` and `json` reads as `x`.
+fn both_ways<T: core.Wire + std.Eq>(x: T, json: str) -> bool fails { std.json.Bad } { core.json.encode(x) == json && core.json.decode<T>(json)? == x }
+
+fn has(json: str, part: str) -> bool { std.text.contains(json, part) }
+
+test "a video reads from its text and writes back" {
+    let film = VideoRef.parse("tt0063350")?
+    assert film.title.text() == "tt0063350"
+    assert film.episode.is_none()
+    let episode = VideoRef.parse("tt0903747:3:5")?
+    assert episode.episode == Option.Some(Episode { season: 3, episode: 5 })
+    assert both_ways(episode, "\"tt0903747:3:5\"")?
+    assert TitleId.parse("tt33296064")?.text() == "tt33296064"
+    for bad in ["", "tt12", "0063350", "tt006335x", "tt0903747:3", "tt0903747:3:5:1", "tt0903747:a:b"] {
+        match (try VideoRef.parse(bad)) { .Ok(_) => assert false, .Err(e) => assert e.code == ErrorCode.InvalidRef }
+    }
+}
+
+test "a country reads from its code" {
+    let codes: Vec<(str, Option<Country>)> = [("US", .Some(.Us)), ("uk", .Some(.Uk)), ("Ie", .Some(.Ie)), ("GB", .None), ("USA", .None)]
+    for c in codes { assert Country.of_code(c.0) == c.1 }
+    let both = Countries.of([Country.Nz, Country.Uk])
+    assert both.contains(.Uk)
+    assert !both.contains(.Us)
+    assert core.json.encode(both) == "[\"UK\",\"NZ\"]"
+    assert core.json.decode<Countries>("[\"US\",\"ca\",\"US\"]")? == Countries.of([Country.Us, Country.Ca])
+    let unknown: Option<Countries> = try core.json.decode<Countries>("[\"FR\"]")
+    assert unknown.is_none()
+}
+
+fn card(id: str, kind: TitleKind, name: str, year: u16) -> TitleCard fails { Error } {
+    TitleCard { id: TitleId.parse(id)?, kind, name: name.clone(), year: .Some(year), rating: .None }
+}
+
+test "a rating is written with one decimal" {
+    let sintel = card("tt1727587", .Film, "Sintel", 2010)?
+    assert both_ways(sintel, "{\"id\":\"tt1727587\",\"kind\":\"film\",\"name\":\"Sintel\",\"year\":2010,\"rating\":null}")?
+    sintel.rating = .Some(one_decimal(7.599999904632568))
+    assert both_ways(sintel, "{\"id\":\"tt1727587\",\"kind\":\"film\",\"name\":\"Sintel\",\"year\":2010,\"rating\":7.6}")?
+}
+
+test "a slice reads empty or full only when it is" {
+    let symbols = ""
+    let counts: Vec<(u32, u32)> = [(0, 0), (0, 10), (1, 100), (23, 100), (50, 100), (99, 100), (100, 100)]
+    for c in counts { std.text.push_byte(mut symbols, Slice.of(c.0, c.1).symbol()) }
+    assert symbols == "-012478"
+}
+
+test "a piece map is one character per slice in JSON" {
+    let text = "${std.text.repeat("8", 20)}${std.text.repeat("-", 12)}${std.text.repeat("03", 16)}"
+    let map = PieceMap.of_text(text).get()?
+    assert map.slices[19].is_complete()
+    assert map.slices[20] == Slice.Unwanted
+    let progress = Progress.none()
+    assert !has(core.json.encode(progress), "piece_map")
+    progress.piece_map = .Some(map)
+    let json = core.json.encode(progress)
+    assert has(json, "\"piece_map\":\"$text\"")
+    assert core.json.decode<Progress>(json)? == progress
+    for bad in [std.text.repeat("8", 63), std.text.repeat("9", 64), "${std.text.repeat("0", 63)}x"] { assert PieceMap.of_text(bad).is_none() }
+}
+
+fn job(status: JobStatus) -> Job fails { Error } {
+    let id = TorrentId.parse(HASH)?
+    Job {
+        id, info_hash: .V1(id.bytes), name: .Some("Night.of.the.Living.Dead.1968.1080p.BluRay.x264"), dir: "/downloads", path: .None,
+        status: status.clone(), progress: Progress.none(), selection: .All, added_at: 7,
+    }
+}
+
+const PROGRESS: str = "{\"size\":null,\"verified\":0,\"down_rate\":0,\"up_rate\":0,\"peers\":0,\"seeds\":0,\"eta\":null}"
+
+test "a job names a title only when playing one made it, and holds its status beside its own members" {
+    let start = "{\"id\":\"$HASH\",\"info_hash\":{\"v1\":\"$HASH\"},\"name\":\"Night.of.the.Living.Dead.1968.1080p.BluRay.x264\",\"dir\":\"/downloads\",\"path\":null"
+    let end = "\"progress\":$PROGRESS,\"selection\":{\"kind\":\"all\"},\"added_at\":7"
+    assert both_ways(job(.Queued)?, "$start,\"state\":\"queued\",$end,\"place\":\"folder\"}")?
+    assert both_ways(job(.Done { finished_at: 7 })?, "$start,\"state\":\"done\",\"finished_at\":7,$end,\"place\":\"folder\"}")?
+    let full = job(.Error { error: Error.new(.DiskFull, "disk full") })?
+    assert both_ways(full, "$start,\"state\":\"error\",\"error\":{\"code\":\"disk_full\",\"message\":\"disk full\"},$end,\"place\":\"folder\"}")?
+    let linked = job(.Queued)?
+    linked.title = .Some(TitleLink { title: TitleId.parse("tt0063350")?, span: .Film, release: .None })
+    assert both_ways(linked, "$start,\"state\":\"queued\",$end,\"title\":{\"title\":\"tt0063350\",\"span\":\"film\",\"release\":null},\"place\":\"folder\"}")?
+    // From an engine that knows no places.
+    assert core.json.decode<Job>("$start,\"state\":\"queued\",$end}")?.place == Place.Folder
+    assert core.json.decode<Job>("$start,\"state\":\"queued\",$end,\"place\":\"plays\"}")?.place == Place.Plays
+}
+
+fn target(input: str) -> Target fails { Error } { Target.parse(input, "/srv", { p => p == "/srv/film" || p == "/srv/9b5212" || p == "/srv/./9b5212" })? }
+
+test "a target reads in a fixed order" {
+    let hash = parse_infohash(HASH).get()?
+    let magnet = "magnet:?xt=urn:btih:$HASH"
+    let cases: Vec<(str, Target)> = [
+        ("9b5212", .Prefix("9b5212")), ("U9B52", .Prefix("u9b52")), (HASH.clone(), .InfoHash(hash)), (magnet.clone(), .Magnet(magnet.clone())),
+        ("https://example.org/a.torrent", .TorrentUrl("https://example.org/a.torrent")), ("tt0063350", .Title(VideoRef.parse("tt0063350")?)),
+        (" tt0903747:3:5 ", .Title(VideoRef.parse("tt0903747:3:5")?)),
+        // A file named like an ID does not hide the ID.
+        ("film", .TorrentFile("/srv/film")), ("./9b5212", .TorrentFile("/srv/./9b5212")),
+    ]
+    for c in cases { assert target(c.0)? == c.1 }
+    for bad in ["9b5", "tt12", "missing.torrent", "abcdefgé"] {
+        match (try target(bad)) { .Ok(_) => assert false, .Err(e) => assert e.code == ErrorCode.InvalidRef }
+    }
+}
+
+fn found(name: str, category: Option<Category>) -> Release { Release { id: .Locator([0; 20]), name: name.clone(), category } }
+
+fn answer(releases: Vec<Release>) -> SearchResult {
+    SearchResult { query: SearchQuery.new("x"), total: releases.len().to_u32(), releases: releases.clone(), hidden_adult: 0, sources: [], elapsed_ms: 0 }
+}
+
+test "a search is video when most results are films by category or resolution tag" {
+    let film = found("Night of the Living Dead (1968)", .Some(.Video))
+    let tagged = found("Night.of.the.Living.Dead.1968.1080p.BluRay.x264", .None)
+    let iso = found("ubuntu-24.04.1-desktop-amd64.iso", .Some(.Software))
+    let score = found("Night of the Living Dead, original score FLAC", .Some(.Audio))
+    assert answer([film.clone(), tagged, iso.clone()]).is_video()
+    assert !answer([film.clone(), iso.clone(), score]).is_video()
+    // Half is not most.
+    assert !answer([film, iso.clone()]).is_video()
+    assert !answer([]).is_video()
+    let asked = answer([iso])
+    asked.query.category = .Some(.Video)
+    assert asked.is_video()
+}
+
+test "a raw search result writes no span or wanted title, and a title's sources do" {
+    let raw = answer([found("Night of the Living Dead (1968)", .Some(.Video))])
+    let locator = "u${std.text.repeat("0", 40)}"
+    let release = "{\"id\":\"$locator\",\"name\":\"Night of the Living Dead (1968)\",\"size\":null,\"seeders\":null,\"leechers\":null,\"published\":null,\"category\":\"video\",\"quality\":{\"resolution\":null,\"codec\":null,\"hdr\":false},\"flags\":[],\"sources\":[],\"magnet\":null,\"torrent_url\":null,\"info_url\":null"
+    let profile = core.json.encode(Profile {})
+    let query = "{\"text\":\"x\",\"sources\":[],\"category\":null,\"min_seeds\":null,\"max_size\":null,\"sort\":\"relevance\",\"limit\":10,\"timeout_ms\":6000,\"adult\":false,\"fresh\":false,\"profile\":$profile"
+    let rest = "\"total\":1,\"hidden_adult\":0,\"sources\":[],\"elapsed_ms\":0}"
+    assert both_ways(raw, "{\"query\":$query},\"releases\":[$release}],$rest")?
+    raw.releases[0].span = .Some(.Film)
+    raw.query.wanted = .Some(Wanted { name: "Night of the Living Dead", year: .Some(1968), episode: .None, namesakes: .Leading, season_episodes: .None })
+    let wanted = "{\"name\":\"Night of the Living Dead\",\"year\":1968,\"episode\":null,\"namesakes\":\"leading\",\"runtime_s\":null,\"season_episodes\":null,\"countries\":[]}"
+    assert both_ways(raw, "{\"query\":$query,\"wanted\":$wanted},\"releases\":[$release,\"span\":\"film\"}],$rest")?
+}
+
+test "a title link writes its span and the release it came from" {
+    let link = TitleLink { title: TitleId.parse("tt0903747")?, span: .Season(1), release: ReleaseId.of_text(HASH) }
+    assert both_ways(link, "{\"title\":\"tt0903747\",\"span\":\"s1\",\"release\":\"$HASH\"}")?
+    link.release = .None
+    assert both_ways(link, "{\"title\":\"tt0903747\",\"span\":\"s1\",\"release\":null}")?
+}
+
+test "each step of a play writes the JSON the web app reads" {
+    let id = TorrentId.parse(HASH)?
+    let night = card("tt0063350", .Film, "Night of the Living Dead", 1968)?
+    night.rating = .Some(7.8)
+    let release = Release { id: .Torrent(id), name: "Night.of.the.Living.Dead.1968.1080p.BluRay.x264", size: .Some(1500000000), seeders: .Some(40), category: .Some(.Video), sources: ["knaben"], span: .Some(.Film) }
+    let written = "{\"id\":\"$HASH\",\"name\":\"Night.of.the.Living.Dead.1968.1080p.BluRay.x264\",\"size\":1500000000,\"seeders\":40,\"leechers\":null,\"published\":null,\"category\":\"video\",\"quality\":{\"resolution\":\"1080p\",\"codec\":\"h264\",\"hdr\":false},\"flags\":[],\"sources\":[\"knaben\"],\"magnet\":null,\"torrent_url\":null,\"info_url\":null,\"span\":\"film\"}"
+    let steps: Vec<(AttemptEvent, str)> = [
+        (.Resolved { video: VideoRef.parse("tt0063350")?, title: night, episode: .None },
+            "{\"type\":\"resolved\",\"video\":\"tt0063350\",\"title\":{\"id\":\"tt0063350\",\"kind\":\"film\",\"name\":\"Night of the Living Dead\",\"year\":1968,\"rating\":7.8},\"episode\":null}"),
+        (.Searched { found: 5, sources: [SourceReport { source: "archive.org", outcome: .Ok { results: 2 }, elapsed_ms: 812 }] },
+            "{\"type\":\"searched\",\"found\":5,\"sources\":[{\"source\":\"archive.org\",\"outcome\":\"ok\",\"results\":2,\"elapsed_ms\":812}]}"),
+        (.Trying { rank: 1, of: 5, release: release.clone() }, "{\"type\":\"trying\",\"rank\":1,\"of\":5,\"release\":$written}"),
+        (.Check { check: .FileList }, "{\"type\":\"check\",\"check\":\"file_list\"}"),
+        (.Skipped { release: .Torrent(id), reason: .NoFileList { waited_s: 20 } },
+            "{\"type\":\"skipped\",\"release\":\"$HASH\",\"reason\":{\"reason\":\"no_file_list\",\"waited_s\":20,\"text\":\"no peer sent its file list in 20s\"}}"),
+        (.Playing { video: VideoRef.parse("tt0903747:3:5")?, release, job: id, file: 4, resume_at: .Some(1834.2) },
+            "{\"type\":\"playing\",\"video\":\"tt0903747:3:5\",\"release\":$written,\"job\":\"$HASH\",\"file\":4,\"resume_at\":1834.2}"),
+        (.Failed { error: Error.new(.NoSource, "No source of Night of the Living Dead (1968) plays now"), tried: [Tried { release: .Torrent(id), reason: .NoData { waited_s: 30 } }] },
+            "{\"type\":\"failed\",\"error\":{\"code\":\"no_source\",\"message\":\"No source of Night of the Living Dead (1968) plays now\"},\"tried\":[{\"release\":\"$HASH\",\"reason\":{\"reason\":\"no_data\",\"waited_s\":30,\"text\":\"no data arrived in 30s\"}}]}"),
+    ]
+    for s in steps { assert both_ways(s.0, s.1)? }
+    let checks: Vec<Check> = [.FileList, .Start, .FirstBytes]
+    assert core.json.encode(checks) == "[\"file_list\",\"start\",\"first_bytes\"]"
+    let skips: Vec<(Skip, str)> = [
+        (.NoFileList { waited_s: 20 }, "{\"reason\":\"no_file_list\",\"waited_s\":20,\"text\":\"no peer sent its file list in 20s\"}"),
+        (.NoVideo, "{\"reason\":\"no_video\",\"text\":\"none of its files is the video\"}"),
+        (.Unplayable { container: "avi" }, "{\"reason\":\"unplayable\",\"container\":\"avi\",\"text\":\"its .avi file needs ffmpeg, which is not installed\"}"),
+        (.TooLarge { error: Error.new(.DiskFull, "not enough space") }, "{\"reason\":\"too_large\",\"error\":{\"code\":\"disk_full\",\"message\":\"not enough space\"},\"text\":\"not enough space\"}"),
+        (.NoData { waited_s: 30 }, "{\"reason\":\"no_data\",\"waited_s\":30,\"text\":\"no data arrived in 30s\"}"),
+        (.Stalled, "{\"reason\":\"stalled\",\"text\":\"it stalled\"}"),
+        (.Failed { error: Error.new(.StorageError, "cannot write") }, "{\"reason\":\"failed\",\"error\":{\"code\":\"storage_error\",\"message\":\"cannot write\"},\"text\":\"cannot write\"}"),
+    ]
+    for s in skips { assert both_ways(s.0, s.1)? }
+}
+
+test "the containers a TV plays read and write as their names" {
+    let plays = Containers.of([Container.Mp4, Container.Mkv])
+    assert plays.takes("film.mkv")
+    assert plays.takes("film.MP4")
+    assert !plays.takes("film.avi")
+    assert core.json.encode(plays) == "[\"mkv\",\"mp4\"]"
+    // A name this version does not know is left out.
+    assert core.json.decode<Containers>("[\"mp4\",\"ogg\",\"mkv\"]")? == plays
+}
+
+test "a cast reads as one flat document" {
+    let cast = Cast {
+        tv: "uuid:6a3e", tv_name: "LG TV", name: "Night of the Living Dead (1968)", video: .Some(VideoRef.parse("tt0063350")?), download: .None, file: .None,
+        subtitle: .None, state: .Paused, position: .Some(61.5), duration: .Some(5760.0), volume: .Some(12), started_at: 1800000000,
+    }
+    let start = "{\"tv\":\"uuid:6a3e\",\"tv_name\":\"LG TV\",\"name\":\"Night of the Living Dead (1968)\",\"video\":\"tt0063350\",\"download\":null,\"file\":null,\"subtitle\":null"
+    let end = "\"position\":61.5,\"duration\":5760.0,\"volume\":12,\"started_at\":1800000000,\"switching\":null,\"switch_error\":null}"
+    assert both_ways(cast, "$start,\"state\":\"paused\",$end")?
+    cast.state = .Ended { error: .None }
+    assert both_ways(cast, "$start,\"state\":\"ended\",\"error\":null,$end")?
+    assert both_ways(CastAction.Seek { position: 90.0 }, "{\"action\":\"seek\",\"position\":90.0}")?
+}
+
+test "a play opens the largest video unless one it opens as it is comes close" {
+    let films: Vec<(u64, str)> = [(1000, "a.ogv"), (760, "a.mp4"), (700, "b.mp4")]
+    assert Plays.browser().preferred(films) == Option.Some(1)
+    assert Plays.any().preferred(films) == Option.Some(0)
+    assert Plays.browser().preferred([(1000, "a.ogv"), (700, "b.mp4")]) == Option.Some(0)
+    let none: [(u64, str); 0] = []
+    assert Plays.any().preferred(none).is_none()
+}
+
+test "a key prints as redacted and writes as itself" {
+    let key = ApiKey.new(" k3y \n").get()?
+    assert "$key" == "ApiKey(<redacted>)"
+    assert both_ways(key, "\"k3y\"")?
+    assert ApiKey.new("  ").is_none()
+}
+
+test "an indexer list reads as plain JSON" {
+    let indexer = Indexer { name: "filelist", url: "http://127.0.0.1:9696/3/api", key: .Env("PROWLARR_KEY"), check: .Answers { categories: [IndexerCategory { id: 5000, name: "TV" }] } }
+    let list = IndexerList { indexers: [indexer], added: ["filelist"] }
+    assert both_ways(list, "{\"indexers\":[{\"name\":\"filelist\",\"url\":\"http://127.0.0.1:9696/3/api\",\"key\":{\"env\":\"PROWLARR_KEY\"},\"check\":{\"state\":\"answers\",\"categories\":[{\"id\":5000,\"name\":\"TV\"}]}}],\"added\":[\"filelist\"]}")?
+}
+
+fn get(target: Target, dir: Option<str>) -> Request { .Get { get: GetRequest { target: target.clone(), dir: dir.clone(), files: [], max_size: .None, dry_run: false } } }
+
+test "a paired device may not stop the engine, manage devices or name a path on its machine" {
+    let file: Target = .TorrentFile("/srv/films/sintel.torrent")
+    let prefix: Target = .Prefix("9b5212")
+    let folder = "only the machine that runs the engine can choose the folder a download goes to"
+    let torrent = "the engine reads a .torrent file on its own machine, so another machine cannot name one"
+    let stop = "only the machine that runs the engine can stop it"
+    let devices = "only the machine that runs the engine can list, add, or remove devices"
+    let cases: Vec<(Request, str)> = [
+        (.Hello, ""), (.Status { refs: [] }, ""), (.Remove { refs: ["9b5212"], delete: true }, ""), (get(prefix, .None), ""),
+        (.Files { target: .Magnet("magnet:?xt=urn:btih:9b52"), timeout_ms: 1 }, ""),
+        (.Cast { cast: CastRequest { tv: .None, target: prefix.clone() } }, ""),
+        (get(prefix, .Some("/home/ada/.ssh")), folder.clone()),
+        (.Play { play: PlayRequest { target: prefix.clone(), dir: .Some("/tmp"), files: [0] } }, folder.clone()),
+        (get(file, .None), torrent.clone()), (.Files { target: file.clone(), timeout_ms: 1 }, torrent.clone()),
+        (.Cast { cast: CastRequest { tv: .None, target: file.clone() } }, torrent.clone()),
+        (.Shutdown { asked: true }, stop.clone()), (.Shutdown { asked: false }, stop.clone()),
+        (.Devices, devices.clone()), (.AddDevice, devices.clone()), (.RemoveDevice { id: "3f9a0c2e" }, devices.clone()),
+        (.Indexers, ""), (.AddIndexer { url: "http://127.0.0.1:9696", name: .None, key: ApiKey.new("k3y") }, ""), (.RemoveIndexer { name: "filelist" }, ""),
+        (.Follow { video: VideoRef.parse("tt0063350")?, release: .None, socket: "/tmp/mpv" }, "only a player on the machine that runs the engine can be followed"),
+    ]
+    for c in cases {
+        match c.0.refused_to_device() {
+            .Some(e) => {
+                assert e.message == c.1
+                assert e.code == ErrorCode.LocalOnly
+            }
+            .None => assert c.1 == "",
+        }
+    }
+}
+
+test "a search without stream is the non-streaming search" {
+    match core.json.decode<Request>("{\"op\":\"search\",\"query\":{\"text\":\"arch\",\"limit\":10,\"timeout_ms\":6000}}")? {
+        .Search { query, stream } => {
+            assert query.text == "arch"
+            assert !stream
+        }
+        _ => assert false,
+    }
+}
+
+test "a device list reads as one flat document" {
+    let list: Response = .Devices { list: DeviceList { devices: [], offer: .None, unreachable: .None } }
+    assert both_ways(list, "{\"type\":\"devices\",\"devices\":[],\"offer\":null,\"unreachable\":null}")?
+    assert both_ways(Request.RemoveDevice { id: "3f9a0c2e" }, "{\"op\":\"remove_device\",\"id\":\"3f9a0c2e\"}")?
+}
+
+test "a stop from torrential 0.4 reads as one nobody asked for" {
+    assert both_ways(Request.Shutdown { asked: true }, "{\"op\":\"shutdown\",\"asked\":true}")?
+    assert core.json.decode<Request>("{\"op\":\"shutdown\"}")? == Request.Shutdown { asked: false }
+}
+
+test "frames carry a big-endian length, round trip, and wait for the rest of a frame" {
+    let ok = encode_frame(Response.Ok)
+    assert ok == [0, 0, 0, 13, 123, 34, 116, 121, 112, 101, 34, 58, 34, 111, 107, 34, 125]
+    let two = encode_frame(Request.Shutdown { asked: true })
+    let first = two.len()
+    for b in ok { two.push(b) }
+    let a = next_frame(two, 0)?.get()?
+    assert decode_frame<Request>(two[a.0..a.1])? == Request.Shutdown { asked: true }
+    assert a.1 == first
+    let b = next_frame(two, a.1)?.get()?
+    assert decode_frame<Response>(two[b.0..b.1])? == Response.Ok
+    assert next_frame(two, b.1)?.is_none()
+    for cut in [2u64, 7u64] { assert next_frame(ok[0..cut], 0)?.is_none() }
+}
+
+test "oversized frames are refused before anything is read" {
+    let header: Vec<u8> = [255, 255, 255, 255]
+    match (try frame_len(header)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.text() == "a 4294967295-byte frame is over the 33554432-byte limit",
+    }
+}
+
+/// The wire version that added `r`. An engine cannot read a request newer than its version, and a client reuses an engine only of its
+/// own version, so a new request goes in here under a new version.
+fn added_in(r: Request) -> u32 {
+    match r {
+        .Hello | .Search { .. } | .Files { .. } | .Get { .. } | .Play { .. } | .Status { .. } | .Pause { .. } | .Resume { .. } | .Remove { .. }
+            | .Verify { .. } | .Watch { .. } | .Shutdown { .. } | .Titles { .. } | .Title { .. } | .Sources { .. } | .PlayTitle { .. } | .GetTitle { .. } => 5,
+        .Devices | .AddDevice | .RemoveDevice { .. } => 6,
+        .Home => 7,
+        // `get` and `play` stopped carrying the max size in 9: the engine reads config.yaml itself.
+        .Tvs { .. } | .Cast { .. } | .CastControl { .. } => 8,
+        .Follow { .. } => 10,
+        // Since 11 each request is a POST to the engine's HTTP port, which says the client's version.
+        .Indexers | .AddIndexer { .. } | .RemoveIndexer { .. } => 12,
+    }
+}
+
+/// Why `{"op": name}` alone does not read, or "read".
+fn op_says(name: str) -> str {
+    let src: [u8] = "{\"op\":\"$name\"}"
+    match (try core.json.decode_bytes<Request>(src)) { .Ok(_) => "read", .Err(e) => core.codec.why(e, src) }
+}
+
+test "a new request comes with a new wire version" {
+    let ops = [
+        "hello", "search", "files", "get", "play", "status", "pause", "resume", "remove", "verify", "watch", "shutdown", "titles", "title", "sources",
+        "play_title", "get_title", "devices", "add_device", "remove_device", "home", "tvs", "cast", "cast_control", "follow", "indexers", "add_indexer",
+        "remove_indexer",
+    ]
+    let unknown = op_says("?")
+    assert unknown != "read"
+    for op in ops { assert op_says(op) != unknown }
+    assert added_in(.Hello) == 5
+    assert added_in(.Indexers) == WIRE_VERSION
+}

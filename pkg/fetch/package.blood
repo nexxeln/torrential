@@ -1,0 +1,17 @@
+/// `fetch`: an HTTP/1.1 client for http and https, over IPv4 and IPv6. TLS comes from btorrent, the
+/// torrent engine, over the ciphers and certificate checks of Blood's `tls`.
+Package {
+    name: "fetch"
+    caps: [.Clock, .Env, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "btorrent", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "brotli", source: .Blood }
+    ]
+    batches: [
+        Batch { name: "fetch", include: ["pkg/fetch/*.blood"], exclude: ["pkg/fetch/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/fetch/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,162 @@
+/// What a play opens: the video and subtitles of a torrent, how far its file must have arrived before it starts,
+/// and its subtitles as the browser reads them.
+namespace daemon.playback
+
+/// 48 hours, in nanoseconds.
+const LONGEST: u64 = 172_800_000_000_000
+
+/// Bytes read from each end of a video for its runtime: Matroska and fast-start MP4 keep it in the head, and other
+/// MP4s in the tail.
+pub const RUNTIME_BYTES: u64 = 2097152
+
+const EBML: u64 = 0x1A45DFA3
+const SEGMENT: u64 = 0x18538067
+const INFO: u64 = 0x1549A966
+const TIMECODE_SCALE: u64 = 0x2AD7B1
+const DURATION: u64 = 0x4489
+
+/// The playing time recorded in an MP4/MOV or Matroska/WebM header, read from the first and last bytes of the file.
+pub fn duration(head: [u8], tail: [u8]) -> Option<std.time.Duration> {
+    let runtime = match matroska(head) { .Some(ns) => ns, .None => mp4(head, tail)? }
+    if runtime > 0 && runtime <= LONGEST { .Some(std.time.Duration { ns: runtime.to_i64() }) } else { .None }
+}
+
+/// Whether `bytes` has the four letters `name` at `at`.
+fn letters(bytes: [u8], at: u64, name: str) -> bool {
+    if bytes.len < 4 || at > bytes.len - 4 { return false }
+    let n: [u8] = name
+    bytes[at] == n[0] && bytes[at + 1] == n[1] && bytes[at + 2] == n[2] && bytes[at + 3] == n[3]
+}
+
+/// Whether `head` starts with a box that opens an MP4 or QuickTime file.
+fn opens_mp4(head: [u8]) -> bool {
+    for name in ["ftyp", "moov", "mdat", "free", "skip", "wide", "pnot"] { if letters(head, 4, name) { return true } }
+    false
+}
+
+fn mp4(head: [u8], tail: [u8]) -> Option<u64> {
+    if !opens_mp4(head) { return .None }
+    if movie_header(head) is .Some(ns) { return .Some(ns) }
+    movie_header(tail)
+}
+
+/// The first `mvhd` box anywhere in `bytes`. The tail starts mid-file, so there is no box boundary to walk from.
+fn movie_header(bytes: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at + 8 < bytes.len {
+        if bytes[at + 4] == 'm' && letters(bytes, at + 4, "mvhd") {
+            if mvhd(bytes[at..bytes.len]) is .Some(ns) { return .Some(ns) }
+        }
+        at += 1
+    }
+    .None
+}
+
+fn mvhd(b: [u8]) -> Option<u64> {
+    let size = uint(b, 0, 4)?
+    let version = uint(b, 8, 1)?
+    let (timescale, length, unknown) = if version == 0 && size >= 108 {
+        (uint(b, 20, 4)?, uint(b, 24, 4)?, 0xffff_ffffu64)
+    } else if version == 1 && size >= 120 {
+        (uint(b, 28, 4)?, uint(b, 32, 8)?, std.u64.MAX)
+    } else {
+        return .None
+    }
+    if length == unknown || timescale == 0 { return .None }
+    let seconds = length / timescale
+    let rest = length % timescale * 1_000_000_000 / timescale
+    if seconds > (std.u64.MAX - rest) / 1_000_000_000 { .None } else { .Some(seconds * 1_000_000_000 + rest) }
+}
+
+fn matroska(head: [u8]) -> Option<u64> {
+    let file = header(head, 0)?
+    if file.id != EBML || file.size > head.len - file.body { return .None }
+    // The Segment's size is ignored because it runs past the head, or is the unknown-size marker in live files.
+    let segment = header(head, file.body + file.size)?
+    if segment.id != SEGMENT { return .None }
+    let at = segment.body
+    let info = loop {
+        let e = whole(head, at, head.len)?
+        if e.id == INFO { break e }
+        at = e.body + e.size
+    }
+    let scale: u64 = 1_000_000
+    let length: Option<f64> = .None
+    at = info.body
+    while whole(head, at, info.body + info.size) is .Some(e) {
+        if e.id == TIMECODE_SCALE { scale = uint(head, e.body, e.size)? }
+        if e.id == DURATION { length = .Some(float(head, e.body, e.size)?) }
+        at = e.body + e.size
+    }
+    nanos(length? * scale.to_f64() / 1e9)
+}
+
+/// `seconds` in nanoseconds, a half going to the even one. None when it is below zero or no time at all, and the
+/// largest number when it is longer than any video.
+fn nanos(seconds: f64) -> Option<u64> {
+    if !(seconds >= 0.0) || seconds >= 18446744073709551616.0 { return .None }
+    if seconds > 1_000_000.0 { return .Some(std.u64.MAX) }
+    let bits = std.f64.to_bits(seconds)
+    let exponent = bits >> 52 & 0x7ff
+    // Below 2^-31 of a second there is not half a nanosecond.
+    if exponent < 1023 - 31 { return .Some(0) }
+    let whole = seconds.to_u64()
+    // What is left of the second is this over 2^84, since the last bit is at least 2^-(31 + 52).
+    let mantissa = bits & 0xf_ffff_ffff_ffff | 0x10_0000_0000_0000
+    let shift = 1075 - exponent
+    let part = if shift >= 64 { mantissa } else { mantissa & (1u64 << shift) - 1 }
+    let product = part.mul_wide(1_000_000_000)
+    // `part * 10^9 / 2^shift`, with `shift` from 32 to 83.
+    let (n, over, half) = if shift < 64 {
+        (product.hi << 64 - shift | product.lo >> shift, product.lo & (1u64 << shift) - 1, 1u64 << shift - 1)
+    } else if shift == 64 {
+        (product.hi, product.lo, 1u64 << 63)
+    } else {
+        // One bit stands for whatever the low half holds, so that only an exact half is a tie.
+        let low = shift - 64
+        (product.hi >> low, (product.hi & (1u64 << low) - 1) << 1 | (if product.lo != 0 { 1 } else { 0 }), 1u64 << low)
+    }
+    let up = over > half || over == half && n & 1 == 1
+    .Some(whole * 1_000_000_000 + n + (if up { 1 } else { 0 }))
+}
+
+/// An element: its ID, the size its header gives, and where its body starts.
+@derive(Copy)
+struct Element { id: u64, size: u64, body: u64 }
+
+/// The element at `at` when all of it is before `end`.
+fn whole(bytes: [u8], at: u64, end: u64) -> Option<Element> {
+    let e = header(bytes[0..end], at)?
+    if e.size > end - e.body { .None } else { .Some(e) }
+}
+
+fn header(bytes: [u8], at: u64) -> Option<Element> {
+    let id_width = width(bytes, at)?
+    if id_width > 4 { return .None }
+    let id = uint(bytes, at, id_width)?
+    let size_width = width(bytes, at + id_width)?
+    let size = uint(bytes, at + id_width, size_width)? & (1u64 << 7 * size_width) - 1
+    .Some(Element { id, size, body: at + id_width + size_width })
+}
+
+/// The byte length of the EBML variable-length integer at `at`, from its first byte.
+fn width(bytes: [u8], at: u64) -> Option<u64> {
+    if at >= bytes.len || bytes[at] == 0 { return .None }
+    .Some(std.u64.leading_zeros(bytes[at].to_u64()) - 55)
+}
+
+/// The `n` bytes at `at` as a number, big end first. None past the end, or for more than 8 bytes.
+fn uint(bytes: [u8], at: u64, n: u64) -> Option<u64> {
+    if n > 8 || at > bytes.len || n > bytes.len - at { return .None }
+    let out: u64 = 0
+    for i in 0..n { out = out << 8 | bytes[at + i].to_u64() }
+    .Some(out)
+}
+
+fn float(bytes: [u8], at: u64, n: u64) -> Option<f64> {
+    match n {
+        4 => .Some(std.f32.from_bits(uint(bytes, at, 4)?.to_u32()).to_f64()),
+        8 => .Some(std.f64.from_bits(uint(bytes, at, 8)?)),
+        _ => .None,
+    }
+}

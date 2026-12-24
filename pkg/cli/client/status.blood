@@ -1,0 +1,90 @@
+/// `torrential status`: the downloads, or one in detail.
+namespace cli.client
+
+fn is_active(s: core.JobStatus) -> bool { s is .Queued | .Metadata | .Checking | .Downloading }
+
+fn is_restartable(s: core.JobStatus) -> bool { match s { .Error { error } => error.code != .TooLarge, _ => false } }
+
+pub fn jobs_doc(jobs: Vec<core.Job>) -> cli.output.Doc {
+    let ids = short_ids([j.id for j in jobs])
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    let failed: Vec<str> = []
+    let active: Vec<str> = []
+    let restart: Vec<str> = []
+    let paused: Vec<str> = []
+    for i in 0..jobs.len() {
+        let name = state_name(jobs[i])
+        match names.find_index({ n => n == name }) {
+            .Some(at) => counts[at] += 1,
+            .None => { names.push(name); counts.push(1) }
+        }
+        if jobs[i].status is .Error { error } { failed.push("${ids[i]} error[${error.code.word()}]: ${core.text.sanitize(error.message)}") }
+        if is_active(jobs[i].status) { active.push(ids[i].clone()) }
+        if is_restartable(jobs[i].status) { restart.push(ids[i].clone()) }
+        if jobs[i].status is .Paused { paused.push(ids[i].clone()) }
+    }
+    let line = [core.units.count(jobs.len(), "download")].to_vec()
+    for i in 0..names.len() { line.push("${counts[i]} ${names[i]}") }
+    let summary = [core.text.join(line, " · ")].to_vec()
+    if waiting_line(jobs) is .Some(why) { summary.push(why) }
+    for f in failed { summary.push(f.clone()) }
+    let next: Option<str> = .None
+    if jobs.is_empty() {
+        next = .Some("torrential search <words>")
+    } else if !active.is_empty() {
+        if !restart.is_empty() { summary.push("to retry failed downloads: torrential resume ${core.text.join(restart, " ")}") }
+        next = .Some("torrential wait ${core.text.join(active, " ")}")
+    } else if !restart.is_empty() {
+        next = .Some("torrential resume ${core.text.join(restart, " ")}")
+    } else if !paused.is_empty() {
+        next = .Some("torrential resume ${core.text.join(paused, " ")}")
+    }
+    cli.output.Doc {
+        body: .Table { header: ["ID", "STATE", "PROGRESS", "SIZE", "DOWN", "PEERS", "ETA", "NAME"], rows: [job_row(ids[i], jobs[i]) for i in 0..jobs.len()] },
+        summary,
+        next,
+    }
+}
+
+pub fn job_doc(job: core.Job) -> cli.output.Doc {
+    let id = job.id.hex()[0..core.SHORT_ID].clone()
+    let p = job.progress
+    let fields: Vec<(str, cli.output.Cell)> = [
+        ("id", cli.output.styled(job.id.hex(), .Accent)),
+        ("name", cli.output.cell_or_unknown(job.name)),
+        ("state", job_state_cell(job)),
+        ("progress", cli.output.cell(match p.size {
+            .Some(size) => "${cli.output.percent(p)} (${core.units.size(std.num.min<u64>(p.verified, size))} of ${core.units.size(size)})",
+            .None => cli.output.UNKNOWN,
+        })),
+    ]
+    if is_downloading(job) { fields.push(("down", cli.output.cell(core.units.rate(p.down_rate)))) }
+    if job.status is .Metadata | .Checking | .Downloading {
+        fields.push(("peers", cli.output.cell("${p.peers} (${core.units.count(p.seeds.to_u64(), "seed")})")))
+    }
+    if is_downloading(job) { fields.push(("eta", cli.output.cell(cli.output.eta(p.eta)))) }
+    fields.push(("files", cli.output.cell(selection(job.selection))))
+    fields.push(("path", cli.output.cell(job.path ?? job.dir)))
+    fields.push(("added", cli.output.cell(core.units.timestamp(job.added_at))))
+    let summary: Vec<str> = []
+    if waiting_line([job.clone()]) is .Some(why) { summary.push(why) }
+    match job.status {
+        .Done { finished_at } => fields.push(("finished", cli.output.cell(core.units.timestamp(finished_at)))),
+        .Error { error } => {
+            fields.push(("error", cli.output.styled("[${error.code.word()}] ${core.text.sanitize(error.message)}", .Error)))
+            if error.hint is .Some(hint) { summary.push("hint: $hint") }
+        }
+        _ => {}
+    }
+    let next: Option<str> = if is_active(job.status) { .Some("torrential wait $id") } else { next_for_stopped(job.status, id) }
+    cli.output.Doc { body: .Fields { title: [], fields }, summary, next }
+}
+
+pub fn status_run(conn: Conn, refs: Vec<str>, mode: cli.output.Mode) -> u8 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    let detail = refs.len() == 1
+    match conn.ask(.Status { refs: refs.clone() })? {
+        .Jobs { jobs } => cli.output.emit(mode, if detail { job_doc(jobs[0]) } else { jobs_doc(jobs) }, core.json.encode(core.Response.Jobs { jobs })),
+        other => fail unexpected(other),
+    }
+}

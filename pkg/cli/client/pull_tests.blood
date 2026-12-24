@@ -1,0 +1,111 @@
+/// Copying a download from the engine on another machine.
+namespace cli.client
+
+test "a file lands under the downloads folder and never outside it" {
+    let cases: Vec<(str, str, Option<str>)> = [
+        ("Sintel.mkv", "Sintel.mkv", .Some("/home/ada/Downloads/Sintel.mkv")),
+        ("Sintel", "Sintel.mkv", .Some("/home/ada/Downloads/Sintel/Sintel.mkv")),
+        ("Sintel", "subs/en.srt", .Some("/home/ada/Downloads/Sintel/subs/en.srt")),
+        ("Sintel", "../.ssh/authorized_keys", .None),
+        ("..", "authorized_keys", .None),
+        ("Sintel", "/etc/passwd", .None),
+        ("Sintel", "", .None),
+        ("", "Sintel.mkv", .None),
+    ]
+    for c in cases { assert inside("/home/ada/Downloads", c.0, c.1) == c.2 }
+}
+
+fn film_bytes() -> Vec<u8> { [(n % 251).to_u8() for n in 0..3_000_000u64] }
+
+/// Serves `bytes` at `listener` until an answer reaches their end, the first cut after `cut` bytes, and answers the
+/// `Range` of each request.
+fn serve_film(listener: std.os.Fd, cut: Option<u64>) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = film_bytes()
+    let ranges: Vec<str> = []
+    loop {
+        let fd = std.sys.Net.accept(listener)?
+        let last: Result<bool, std.sys.IoError> = try { answer_range(fd, bytes, if ranges.is_empty() { cut } else { .None }, mut ranges)? }
+        std.sys.Net.close(move fd)?
+        if last? { return ranges }
+    }
+}
+
+fn answer_range(fd: std.os.Fd, bytes: Vec<u8>, cut: Option<u64>, mut ranges: Vec<str>) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let heard = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(heard.view_of()).contains("\r\n\r\n") { if std.sys.Net.recv_upto(fd, mut heard, 65536)? == 0 { break } }
+    let head = std.text.from_utf8_lossy(heard.view_of())
+    let range = "-"
+    let known = false
+    for line in core.text.split(head, "\r\n") {
+        if core.text.after(line, "Range: bytes=") is .Some(r) { range = r.clone() }
+        if line == "Cookie: ${daemon.devices.COOKIE}=${std.text.repeat("ab", 32)}" { known = true }
+    }
+    ranges.push(if known { range.clone() } else { "no token" })
+    let start: u64 = core.text.parse_u64(core.text.split(range, "-")[0]) ?? 0
+    let (status, extra) = if start > 0 { ("206 Partial Content", "Content-Range: bytes $start-${bytes.len() - 1}/${bytes.len()}\r\n") } else { ("200 OK", "") }
+    let end = cut ?? bytes.len()
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\nContent-Length: ${bytes.len() - start}\r\n${extra}Connection: close\r\n\r\n")
+    out.push_bytes(bytes[start..end])
+    let sent: u64 = 0
+    while sent < out.len() { sent += std.sys.Net.send_from(fd, out, sent)? }
+    end == bytes.len()
+}
+
+/// Pulls the film from an engine that `cut`s its first answer. Answers where the pull went on from, whether the file is
+/// whole and its part file gone, and the ranges the engine was asked for.
+fn pulled(path: str, cut: Option<u64>) -> str needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
+    let from = Remote { address: daemon.wire.Address.local(std.sys.Net.local_port(listener) ?? 0), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
+    let bar = cli.output.Transfer.new(false, 3_000_000)
+    let said = scope {
+        let server = fork { serve_film(listener, cut) ?? ["failed"] }
+        let copied: Result<u64, core.Error> = try { copy(from, "/9b52/0/Sintel.mkv", 3_000_000, path, mut bar)? }
+        let ranges = server.join_ok()
+        "${match copied { .Ok(n) => "$n", .Err(e) => e.message.clone() }} ${core.text.join(ranges, ",")}"
+    }
+    std.sys.Net.close(move listener)?
+    let whole: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    "$said ${whole == Option.Some(film_bytes())} ${std.sys.Fs.exists("$path.part")?}"
+}
+
+test "a cut transfer goes on from where it stopped, and the file appears only when whole" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        assert pulled("${dir.path()}/Sintel.mkv", .Some(1_200_000))? == "0 -,1200000- true false"
+    }
+}
+
+test "a pull that was killed goes on from the part file it left" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        std.sys.Fs.write("${dir.path()}/Sintel.mkv.part", film_bytes()[..700_000].to_vec())?
+        assert pulled("${dir.path()}/Sintel.mkv", .None)? == "700000 700000- true false"
+    }
+}
+
+test "a second pull of a file another pull is copying is refused, and leaves its part file alone" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        let path = "${dir.path()}/Sintel.mkv"
+        let begun = film_bytes()[..700_000].to_vec()
+        std.sys.Fs.write("$path.part", begun.clone())?
+        let first = std.sys.Fs.open("$path.part", .ReadWriteCreate)?
+        let held: Result<(), std.sys.IoError> = try std.sys.Fs.lock(first, .ExclusiveNonBlocking)
+        let from = Remote { address: daemon.wire.Address.local(1), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
+        let bar = cli.output.Transfer.new(false, 3_000_000)
+        let second: Result<u64, core.Error> = try { copy(from, "/9b52/0/Sintel.mkv", 3_000_000, path, mut bar)? }
+        std.sys.Fs.close(move first)?
+        held?
+        match second {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == .PathConflict && e.message == "another torrential pull is copying $path now",
+        }
+        assert std.sys.Fs.read("$path.part")? == begun
+        assert !std.sys.Fs.exists(path)?
+        assert pulled(path, .None)? == "700000 700000- true false"
+    }
+}

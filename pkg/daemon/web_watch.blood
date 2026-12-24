@@ -1,0 +1,217 @@
+/// What the web player asks for while a video plays: the video converted to what the browser decodes, its subtitles, and the
+/// progress of every download.
+namespace daemon.web
+
+const VTT: str = "text/vtt; charset=utf-8"
+const PIPE: u64 = 64 * 1024
+/// How much of what ffmpeg prints about a failure the engine keeps.
+const COMPLAINT: u64 = 4 * 1024
+/// How long ffmpeg may write nothing before the engine looks whether the browser is still there.
+const LOOK_EVERY: u64 = 100_000_000
+/// The same while ffmpeg still has to read what the engine writes to it.
+const FEED_EVERY: u64 = 5_000_000
+
+/// Follows every download as server-sent events. The first is a snapshot.
+fn events(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request) -> bool needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    match (try daemon.server.JobEvents.start(ctx, [])) {
+        .Err(e) => c.failure(ctx, request, e)?,
+        .Ok(started) => {
+            let (events, first) = started
+            c.follow(ctx, move events, .ServerSent)
+            c.begin(ctx, "text/event-stream", request)?
+            c.tell(ctx, first)?
+        }
+    }
+}
+
+pub fn server_sent(event: core.Event) -> Vec<u8> {
+    let text: [u8] = "data: ${core.json.encode(event)}\n\n"
+    text.to_vec()
+}
+
+/// The video as a fragmented MP4 from `t` seconds on, converted by ffmpeg as the browser reads it.
+fn stream(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request) -> bool needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    let opened: Result<(), core.Error> = ctx.hub.with { h => try h.playing.open() }
+    if opened is .Err(updating) { return c.failure(ctx, request, updating)? }
+    let sent: Result<bool, daemon.http.Gone> = try {
+        match c.during<Result<daemon.media.Conversion, core.Error>>(ctx, { => try stream_conversion(ctx, request) })? {
+            .Ok(conversion) => c.convert(ctx, request, conversion, "video/mp4")?,
+            .Err(e) => c.failure(ctx, request, e)?,
+        }
+    }
+    ctx.hub.with { h => h.playing.over() }
+    sent?
+}
+
+fn stream_conversion(ctx: daemon.Ctx, request: daemon.http.Request) -> daemon.media.Conversion needs { daemon.media.Reading } fails { core.Error } {
+    let (id, index) = file_of(request)?
+    let t = seconds(request)? ?? 0.0
+    let audio = count(request, "audio")?
+    let picture: daemon.media.ffmpeg.Picture = match request.param("video") {
+        .None | .Some("copy") => .Copy,
+        .Some("h264") => .H264,
+        .Some(other) => fail core.Error.new(.Usage, "video=$other is not copy or h264"),
+    }
+    daemon.media.stream_of(ctx, id, index, t, audio, picture)?
+}
+
+/// WebVTT of a subtitle track inside a video, or of a subtitle file of the torrent.
+fn subtitles(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request) -> bool needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    match c.during<Result<daemon.media.Conversion, core.Error>>(ctx, { => try subtitle_conversion(ctx, request) })? {
+        .Ok(conversion) => c.convert(ctx, request, conversion, VTT)?,
+        .Err(e) => c.failure(ctx, request, e)?,
+    }
+}
+
+fn subtitle_conversion(ctx: daemon.Ctx, request: daemon.http.Request) -> daemon.media.Conversion needs { daemon.media.Reading } fails { core.Error } {
+    let (id, index) = file_of(request)?
+    let stream = count(request, "stream")?
+    let t = seconds(request)? ?? 0.0
+    daemon.media.subtitles_of(ctx, id, index, stream, t)?
+}
+
+/// `GET /api/thumbnail`: a JPEG of the frame at `t` seconds.
+fn thumbnail(ctx: daemon.Ctx, request: daemon.http.Request) -> Vec<u8> needs { daemon.media.Reading } fails { core.Error } {
+    let (id, index) = file_of(request)?
+    let t = seconds(request)? ?? -1.0
+    // An infinite one fails the second test.
+    if !(t >= 0.0) || t - t != 0.0 { fail core.Error.new(.Usage, "the request has no t parameter of zero or more seconds") }
+    daemon.media.thumbnail.jpeg(ctx, id, index, t)?
+}
+
+/// The `t` parameter.
+fn seconds(request: daemon.http.Request) -> Option<f64> fails { core.Error } {
+    let text = request.param("t") ?? return .None
+    let read: Option<f64> = try std.num.parse_f64(text)
+    .Some(read ?? fail not_a_number("t", text))
+}
+
+/// Runs a conversion and sends what it writes as it writes it. The program is killed as soon as the browser leaves, and waits
+/// while the browser reads nothing.
+fn daemon.http.Connection.convert(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, conversion: daemon.media.Conversion, content_type: str) -> bool
+    needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    let cmd = std.sys.command(conversion.program)
+    cmd.args = conversion.args.clone()
+    let options = std.sys.SpawnOptions.piped()
+    if conversion.input.is_none() { options.stdin = .Null }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, options)
+    match move spawned {
+        .Err(e) => c.failure(ctx, request, daemon.ffmpeg.cannot_run(conversion.program, e))?,
+        .Ok(child) => {
+            let ran: Result<Converted, daemon.http.Gone> = try c.pass_through(ctx, request, mut child, conversion.input ?? [], content_type)
+            child.abort()
+            let done = ran?
+            match (done.begun, done.succeeded) {
+                (true, true) => c.end(ctx)?,
+                (false, true) => {
+                    c.begin(ctx, content_type, request)?
+                    c.end(ctx)?
+                }
+                (true, false) => {
+                    daemon.log.say("ffmpeg stopped while converting for the web player: ${done.complaint}")
+                    fail daemon.http.Gone {}
+                }
+                (false, false) => c.json(ctx, "502 Bad Gateway", failed(core.Error.new(.Internal, "ffmpeg cannot convert this file: ${done.complaint}")), request)?,
+            }
+        }
+    }
+}
+
+/// How a conversion went: whether any of it was sent, and what ffmpeg said about a failure.
+struct Converted { begun: bool, succeeded: bool, complaint: str }
+
+/// Writes `input` to `child` and sends what it writes, until it ends.
+fn daemon.http.Connection.pass_through(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, mut child: std.sys.IoChild, input: Vec<u8>, content_type: str) -> Converted
+    needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    let (part, said) = (std.bytes.Bytes.with_capacity(PIPE), std.bytes.Bytes.new())
+    let (written, writing, begun, open): (u64, bool, bool, bool) = (0, true, false, true)
+    while open {
+        if writing {
+            writing = match (try child.write_some(input[written..input.len()])) {
+                .Ok(n) => { written += n; written < input.len() },
+                .Err(e) => e.kind is .WouldBlock,
+            }
+            if !writing { child.close_stdin() }
+        }
+        open = fill(mut child, mut part, if writing { FEED_EVERY } else { LOOK_EVERY })?
+        hear(mut child, mut said, 0)?
+        c.look(ctx)?
+        if part.is_empty() { continue }
+        if !begun {
+            c.begin(ctx, content_type, request)?
+            begun = true
+        }
+        c.chunk(ctx, part.view_of())?
+        part.clear()
+    }
+    while hear(mut child, mut said, LOOK_EVERY)? { c.look(ctx)? }
+    let exit: std.sys.Exit = loop {
+        let ended: Option<Option<std.sys.Exit>> = try child.wait_within(LOOK_EVERY)
+        if (ended ?? fail daemon.http.Gone {}) is .Some(exit) { break exit }
+        c.look(ctx)?
+    }
+    Converted { begun, succeeded: exit == std.sys.Exit.Code { code: 0 }, complaint: daemon.ffmpeg.complaint(std.text.from_utf8_lossy(said.view_of())) }
+}
+
+/// Reads what the program has written into `part`, and waits up to `wait` for the first of it. False once it writes no more.
+fn fill(mut child: std.sys.IoChild, mut part: std.bytes.Bytes, wait: u64) -> bool fails { daemon.http.Gone } {
+    let left = wait
+    while part.len() < PIPE {
+        match (try child.read_stdout_within(mut part, left)) {
+            .Ok(n) => if n == 0 { return false },
+            .Err(e) => if e.kind is .TimedOut { return true } else { fail daemon.http.Gone {} },
+        }
+        left = 0
+    }
+    true
+}
+
+/// Reads what the program has complained of, and waits up to `wait` for it. False once it complains no more.
+fn hear(mut child: std.sys.IoChild, mut said: std.bytes.Bytes, wait: u64) -> bool fails { daemon.http.Gone } {
+    let more = std.bytes.Bytes.new()
+    match (try child.read_stderr_within(mut more, wait)) {
+        .Ok(n) => {
+            if said.len() < COMPLAINT { said.push_bytes(more.view_of()) }
+            n > 0
+        }
+        .Err(e) => if e.kind is .TimedOut { true } else { fail daemon.http.Gone {} },
+    }
+}
+
+/// A line of `POST /api/ffmpeg`.
+@derive(core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
+enum FfmpegLine {
+    Progress { done: u64, size: u64 },
+    Ready,
+    Error { error: core.Error },
+}
+
+/// `POST /api/ffmpeg`: fetches ffmpeg when the engine has none, with a line of JSON as the download goes and a last line `ready`
+/// or `error`. The fetch carries on when the browser leaves.
+fn fetch_ffmpeg(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request) -> bool needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    match (try ctx.ffmpeg.fetch()) {
+        .Err(e) => c.failure(ctx, request, e)?,
+        .Ok(fetching) => {
+            c.begin(ctx, NDJSON, request)?
+            let last: FfmpegLine = match fetching {
+                .Here => .Ready,
+                .Running(number) => c.follow_fetch(ctx, number)?,
+            }
+            c.chunk(ctx, line(last))?
+            c.end(ctx)?
+        }
+    }
+}
+
+/// Sends a line for each step of fetch `number`, and answers its last line.
+fn daemon.http.Connection.follow_fetch(mut c: daemon.http.Connection, ctx: daemon.Ctx, number: u64) -> FfmpegLine needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    loop {
+        let seen = ctx.ffmpeg.bell.count()
+        match ctx.ffmpeg.stage(number) {
+            .Downloading { done, size } => c.chunk(ctx, line(FfmpegLine.Progress { done, size }))?,
+            .Ready => return .Ready,
+            .Failed(error) => return .Error { error },
+        }
+        c.attend(ctx, ctx.ffmpeg.bell, seen)?
+    }
+}

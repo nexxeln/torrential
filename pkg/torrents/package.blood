@@ -1,0 +1,13 @@
+/// The real torrent engine: the owner's orders done by btorrent, the engine library.
+Package {
+    name: "torrents"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "btorrent", caps: [.Clock, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true },
+        Dep { name: "core" },
+        Dep { name: "daemon", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true },
+        Dep { name: "host", allow_ffi: true, caps: [.Fs, .Net] },
+    ]
+    ffi: Ffi {}
+}

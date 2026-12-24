@@ -1,0 +1,224 @@
+/// The web app's API: `/api/*` on the engine's HTTP server.
+///
+/// A route that starts work or changes anything takes a JSON POST. Any website can make a browser send a GET here, and an old
+/// browser does not say which, but a JSON POST from another website waits for a preflight the engine never grants.
+namespace daemon.web
+
+const NDJSON: str = "application/x-ndjson"
+const SEARCH_LIMIT: u16 = 50
+const MOST_RESULTS: u16 = 200
+
+/// Answers the request for `/api/{route}` from this machine or a paired device.
+pub fn answer(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, route: str, asker: daemon.devices.Asker) -> bool
+    needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    match (request.method, route) {
+        (.Post, "search") => return search(mut c, ctx, request)?,
+        (.Get, "title/sources") => return sources(mut c, ctx, request, asker)?,
+        (.Post, "title/play") => return title_play(mut c, ctx, request, asker)?,
+        (.Get, "title/art") => return art(mut c, ctx, request)?,
+        (.Get, "events") => return events(mut c, ctx, request)?,
+        (.Get, "stream") => return stream(mut c, ctx, request)?,
+        (.Get, "subtitles") => return subtitles(mut c, ctx, request)?,
+        (.Get, "subtitles/online/fetch") => return c.whole(ctx, request, VTT, { => try online_vtt(ctx, request) })?,
+        (.Get, "thumbnail") => return c.whole(ctx, request, "image/jpeg", { => try thumbnail(ctx, request) })?,
+        (.Post, "ffmpeg") => return fetch_ffmpeg(mut c, ctx, request)?,
+        _ => {}
+    }
+    // A browser that leaves, or stops a request, closes the connection. The work stops with it. What the engine has at hand is
+    // there sooner than a task of its own would start.
+    let at_hand = match (request.method, route) { (.Get, "version" | "me" | "tvs") => true, _ => false }
+    let reply: Result<str, core.Error> = if at_hand { try respond(ctx, request, route, asker) } else { c.during<Result<str, core.Error>>(ctx, { => try respond(ctx, request, route, asker) })? }
+    match reply { .Ok(body) => c.json(ctx, "200 OK", body, request)?, .Err(e) => c.failure(ctx, request, e)? }
+}
+
+/// The JSON that answers `request`.
+fn respond(ctx: daemon.Ctx, request: daemon.http.Request, route: str, asker: daemon.devices.Asker) -> str needs { daemon.http.Serving } fails { core.Error } {
+    match (request.method, route) {
+        (.Get, "me") => me(ctx, asker),
+        (.Get, "devices") => devices_list(ctx, asker)?,
+        (.Post, "devices/add") => devices_add(ctx, asker)?,
+        (.Post, "devices/remove") => devices_remove(ctx, asker, body<RemoveDevice>(request)?)?,
+        (.Get, "tvs") => core.json.encode(ctx.casts.list()),
+        (.Post, "tvs") => core.json.encode(ctx.casts.search(body<Fresh>(request)?.fresh)),
+        (.Post, "cast") => cast_start(ctx, body<CastStart>(request)?)?,
+        (.Post, "cast/switch") => cast_switch(ctx, body<CastSwitch>(request)?)?,
+        (.Post, "cast/control") => cast_control(ctx, body<CastControl>(request)?, body<core.CastAction>(request)?)?,
+        (.Get, "titles") => titles_named(request)?,
+        (.Get, "title") => title_page(ctx, request)?,
+        (.Post, "watched") => watched(ctx, body<Position>(request)?)?,
+        (.Post, "watched/forget") => forget(ctx, body<Forget>(request)?)?,
+        (.Post, "library") => shelve(ctx, body<Shelve>(request)?)?,
+        (.Get, "home") => core.json.encode(daemon.titles.home(ctx)?),
+        (.Post, "play") => core.json.encode(play(ctx, body<Play>(request)?)?),
+        (.Get, "version") => core.json.encode(Version { version: ctx.version.clone(), notice: ctx.news.line() }),
+        (.Get, "media") => {
+            let (id, file) = file_of(request)?
+            core.json.encode(daemon.media.tracks_of(ctx, id, file)?)
+        }
+        (.Get, "subtitles/online") => core.json.encode(online_list(ctx, request)?),
+        (.Get, "pieces") => {
+            let (id, file) = file_of(request)?
+            core.json.encode(FilePieces { pieces: ctx.pieces(id, file)? })
+        }
+        (.Get, "jobs") => core.json.encode(Jobs { jobs: ctx.jobs([])? }),
+        (.Post, "files") => core.json.encode(ctx.files(target(body<Ref>(request)?.reference)?, daemon.METADATA_WAIT)?),
+        (.Post, "pause" | "resume" | "remove") => {
+            let asked = body<Refs>(request)?
+            if asked.refs.is_empty() { fail core.Error.new(.Usage, "refs names no download") }
+            let changes = match route { "pause" => ctx.pause(asked.refs)?, "resume" => ctx.resume(asked.refs, false)?, _ => ctx.remove(asked.refs, asked.delete)? }
+            core.json.encode(Changes { changes })
+        }
+        _ => fail core.Error.new(.NotFound, "the engine has no ${request.method.text()} /api/$route"),
+    }
+}
+
+/// `GET /api/version`.
+@derive(core.Wire)
+struct Version {
+    version: str
+    /// What the update board says, if anything.
+    notice: Option<str>
+}
+
+/// `GET /api/pieces`: one character a run of the file, as `Ctx.pieces` writes them.
+@derive(core.Wire)
+struct FilePieces { pieces: str }
+
+@derive(core.Wire)
+struct Jobs { jobs: Vec<core.Job> }
+
+/// `POST /api/pause`, `/api/resume` and `/api/remove`.
+@derive(core.Wire)
+struct Changes { changes: Vec<core.Change> }
+
+/// The body of every failed request.
+@derive(core.Wire)
+struct ErrorBody { error: core.Error }
+
+@derive(core.Wire)
+struct Refs {
+    refs: Vec<str>
+    /// With `remove`, deletes the files of a download in a folder the person chose too.
+    delete: bool = false
+}
+
+@derive(core.Wire)
+struct Ref { @core.Wire(rename: "ref") reference: str }
+
+pub fn failed(e: core.Error) -> str { core.json.encode(ErrorBody { error: e.clone() }) }
+
+/// The body of `request`, which names what the route takes.
+fn body<T: core.Wire>(request: daemon.http.Request) -> T fails { core.Error } {
+    match (try core.json.decode_bytes<T>(request.body)) {
+        .Ok(read) => read,
+        .Err(e) => fail core.Error.new(.Usage, "the request body is not the JSON this route takes: ${core.codec.why(e, request.body)}"),
+    }
+}
+
+fn required(request: daemon.http.Request, name: str) -> str fails { core.Error } { request.param(name) ?? fail core.Error.new(.Usage, "the request has no $name parameter") }
+
+/// The `id` and `file` parameters: a download and the index of one of its files.
+fn file_of(request: daemon.http.Request) -> (core.TorrentId, u32) fails { core.Error } {
+    let text = required(request, "id")?
+    let id = core.TorrentId.of_hex(text) ?? fail core.Error.new(.InvalidRef, "$text is not a download's full ID")
+    let file = required(request, "file")?
+    (id, core.text.parse_u32(file) ?? fail core.Error.new(.Usage, "file=$file is not a number this route takes"))
+}
+
+/// What a page may name: a download or search result ID, an infohash, a magnet link, or the URL of a .torrent file. Never a file
+/// on this machine.
+fn target(reference: str) -> core.Target needs { std.sys.Fs } fails { core.Error } {
+    let target = core.Target.parse(reference, "/", { p => daemon.files.is_file(p) })?
+    match target {
+        .TorrentFile(_) => fail core.Error.new(.InvalidRef, "the web app cannot open a .torrent file by its path")
+            .hinted("use the torrent's magnet link, or run torrential get with the file"),
+        .Title(video) => fail core.Error.new(.InvalidRef, "${video.text()} is a film or a series, not a torrent")
+            .hinted("play a film or a series with POST /api/title/play"),
+        _ => target,
+    }
+}
+
+/// The HTTP status that goes with each error code.
+fn status(code: core.ErrorCode) -> str {
+    match code {
+        .Usage | .ConfirmationRequired => "400 Bad Request",
+        .NotPaired => "401 Unauthorized",
+        .LocalOnly => "403 Forbidden",
+        .InvalidRef | .InvalidTorrent | .NotFound | .NoSelection => "404 Not Found",
+        .AmbiguousRef | .JobConflict | .PathConflict => "409 Conflict",
+        .TooLarge => "413 Content Too Large",
+        .FetchFailed => "502 Bad Gateway",
+        .MetadataTimeout => "504 Gateway Timeout",
+        .ProvidersUnavailable | .NetworkUnavailable | .NoSource | .Interrupted | .SandboxNetworkBlocked | .SandboxWriteBlocked | .DaemonUnavailable
+            | .DaemonVersion => "503 Service Unavailable",
+        .DiskFull => "507 Insufficient Storage",
+        .StorageError | .StateCorrupt | .VerificationFailed | .Internal => "500 Internal Server Error",
+    }
+}
+
+fn daemon.http.Connection.failure(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, error: core.Error) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { daemon.http.Gone } { c.json(ctx, status(error.code), failed(error), request)? }
+
+/// Answers with a whole file the engine makes, which the browser may keep for an hour: the same request gives the same bytes.
+/// The work stops if the browser leaves first.
+fn daemon.http.Connection.whole(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, content_type: str, work: || -> Result<Vec<u8>, core.Error> from {}) -> bool
+    needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    match c.during<Result<Vec<u8>, core.Error>>(ctx, work)? {
+        .Ok(bytes) => c.send(ctx, "200 OK", content_type, "Cache-Control: private, max-age=3600\r\n", bytes, request)?,
+        .Err(e) => c.failure(ctx, request, e)?,
+    }
+}
+
+/// What `POST /api/search` takes. A search can fetch .torrent files and keep fetching after it answers, so it is a JSON POST, which
+/// another website cannot make without a preflight.
+@derive(core.Wire)
+struct Search { q: str, category: Option<str> = .None, limit: Option<u16> = .None, fresh: bool = false }
+
+/// A line of `POST /api/search`: the results so far as each source answers, then the last.
+@derive(core.Wire) @core.Wire(tag: "type", rename_all: "snake_case")
+enum SearchLine {
+    Update { result: core.SearchResult, pending: Vec<str> },
+    Done { result: core.SearchResult },
+    Error { error: core.Error },
+}
+
+fn search(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request) -> bool needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    match (try search_query(ctx, request)) {
+        .Ok(query) => results(mut c, ctx, request, query, { releases => releases.clone() })?,
+        .Err(e) => c.failure(ctx, request, e)?,
+    }
+}
+
+/// Sends the results so far as a line of JSON each time a source answers, then the final results, with the releases in the order
+/// `order` puts them.
+fn results(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, query: core.SearchQuery, order: |Vec<core.Release>| -> Vec<core.Release>) -> bool
+    needs { daemon.http.Serving } fails { daemon.http.Gone } {
+    c.begin(ctx, NDJSON, request)?
+    let ordered = c.searching(ctx, query, { p => line(SearchLine.Update { result: core.SearchResult { releases: order(p.result.releases), ..p.result.clone() }, pending: p.pending.clone() }) })?
+    let last: SearchLine = match ordered {
+        .Ok(result) => .Done { result: core.SearchResult { releases: order(result.releases), ..result } },
+        .Err(error) => .Error { error },
+    }
+    c.chunk(ctx, line(last))?
+    c.end(ctx)?
+}
+
+fn line<T: core.Wire>(message: T) -> Vec<u8> {
+    let text: [u8] = "${core.json.encode(message)}\n"
+    text.to_vec()
+}
+
+fn search_query(ctx: daemon.Ctx, request: daemon.http.Request) -> core.SearchQuery needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { core.Error } {
+    let asked = body<Search>(request)?
+    let text = core.text.trim(asked.q)
+    if text.is_empty() { fail core.Error.new(.Usage, "the search has no words: q is empty") }
+    let category: Option<core.Category> = match asked.category {
+        .Some(name) => {
+            let at: Option<u64> = core.CATEGORIES.find_index { x => x.word() == name }
+            .Some(core.CATEGORIES[at ?? fail core.Error.new(.Usage, "$name is not a category")])
+        }
+        .None => .None,
+    }
+    let limit = std.num.min<u16>(std.num.max<u16>(asked.limit ?? SEARCH_LIMIT, 1), MOST_RESULTS)
+    core.SearchQuery { category, limit, fresh: asked.fresh, profile: core.Profile { preferences: ctx.preferences() }, ..core.SearchQuery.new(text) }
+}

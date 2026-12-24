@@ -1,0 +1,67 @@
+/// What a cast asks of the rest of the engine.
+namespace daemon.cast
+
+/// The film or episode a cast looks for a source of: a play into the plays folder that takes the place of no other.
+pub struct PlayTitle {
+    pub video: core.VideoRef
+    /// The one release to try.
+    pub pin: Option<core.ReleaseId>
+    pub player: core.Player
+    pub plays: core.Plays
+}
+
+/// The source of a title that started.
+pub struct Played {
+    pub name: str
+    pub video: core.VideoRef
+    pub release: core.ReleaseId
+    pub job: core.TorrentId
+    pub file: u32
+    /// Where the person stopped it.
+    pub resume_at: Option<f64>
+}
+
+/// A torrent that began to download, and the file in it to play.
+pub struct Begun {
+    pub id: core.TorrentId
+    pub file: u32
+    /// Relative to the torrent's folder, sanitized.
+    pub path: str
+    /// The title it was downloaded for.
+    pub title: Option<core.TitleLink>
+}
+
+/// The downloads, the title plays and the watch history, which a test stands in for. A cast is named by its number.
+/// Whatever takes a while ends soon after its task is cancelled, and what it answers then goes nowhere.
+pub shareable service Engine {
+    /// Counts one more thing that plays, so an update waits for it, unless the engine is stopping for an update.
+    fn open() fails { core.Error };
+    /// Counts one less.
+    fn done();
+    /// Streams file `file` of download `id` until `release` is called with the number this gives, which keeps the
+    /// download in the plays folder.
+    fn stream(id: core.TorrentId, file: u32) -> u64 fails { core.Error };
+    fn release(stream: u64);
+    /// A play is left for another, so its download may leave.
+    fn let_go(id: core.TorrentId);
+    /// The cast starts or resumes the video, so it keeps the place from now on.
+    fn keep(cast: u64, video: core.VideoRef);
+    /// The cast no longer plays the video.
+    fn leave(cast: u64, video: core.VideoRef);
+    /// Saves where the cast is, if it keeps the place.
+    fn save(cast: u64, watched: core.Watched) fails { core.Error };
+    /// Where the person stopped the video, unless they finished it or stopped too near the start.
+    fn resume_at(video: core.VideoRef) -> Option<f64> fails { core.Error };
+    fn card(title: core.TitleId) -> core.TitleCard fails { core.Error };
+    /// The source of `video` whose ID starts with `prefix`.
+    fn pinned(video: core.VideoRef, prefix: str) -> core.Release fails { core.Error };
+    /// Plays the first source that starts and that the TV takes, telling `report` each step.
+    fn play(ask: PlayTitle, report: |core.AttemptEvent| -> ()) -> Played fails { core.Error };
+    /// Finds the torrent `target` names and the video in it, which is `file` or the main one, asks `refuse` about the
+    /// video's path, and downloads the video and its subtitles into the plays folder unless that says why not.
+    /// `until` is when the file list must have come, as `std.sys.Clock.now` counts.
+    fn begin(target: core.Target, file: Option<u32>, until: u64, refuse: |str| -> Option<core.Error>) -> Begun fails { core.Error };
+    fn metainfo(id: core.TorrentId, until: u64) -> daemon.Metainfo fails { core.Error };
+    /// How long the file plays, in seconds, once ffprobe has read it.
+    fn duration(id: core.TorrentId, file: u32) -> Option<f64>;
+}

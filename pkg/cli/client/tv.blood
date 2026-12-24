@@ -1,0 +1,119 @@
+/// `torrential tv`: the TVs on the home network, and what plays on them.
+namespace cli.client
+
+pub fn tvs_doc(list: core.TvList) -> cli.output.Doc {
+    let rows: Vec<Vec<cli.output.Cell>> = []
+    for tv in list.tvs {
+        let now = ""
+        for c in list.casts { if now == "" && c.tv == tv.id && !c.ended() { now = cast_now(c) } }
+        rows.push([cli.output.styled(tv.name, .Accent), cli.output.cell(tv.address), cli.output.cell(tv_plays(tv)), cli.output.cell(now)])
+    }
+    let summary = [core.units.count(list.tvs.len(), "TV")].to_vec()
+    if list.tvs.is_empty() {
+        summary.push("no TV answered: check that it is on, on the same network as the computer running torrential, and that its DLNA or media sharing setting is on")
+    }
+    cli.output.Doc {
+        body: .Table { header: ["TV", "ADDRESS", "PLAYS", "NOW"], rows },
+        summary,
+        next: if list.tvs.is_empty() { .None } else { .Some("torrential tv play <title or download ID>") },
+    }
+}
+
+/// What a TV plays as they are, such as `MKV, MP4 (H.264)`.
+fn tv_plays(tv: core.Tv) -> str {
+    let names = [std.text.ascii_upper_str(c.name()) for c in tv.plays.list()]
+    "${core.text.join(names, ", ")} (${if tv.decodes == .H264 { "H.264" } else { "HEVC" }})"
+}
+
+/// A cast in a few words, such as `playing Sintel 4:05 / 14:48`.
+fn cast_now(c: core.Cast) -> str {
+    let verb = match c.state { .Finding => "finding a source for", .Loading => "starting", .Playing => "playing", .Paused => "paused", .Ended { .. } => "ended" }
+    match cast_times(c) { .Some(times) => "$verb ${c.name} $times", .None => "$verb ${c.name}" }
+}
+
+fn cast_clock(seconds: f64) -> str { clock(if seconds > 0.0 { seconds } else { 0.0 }) }
+
+/// `4:05 / 14:48`, or `4:05` when the TV does not say how long the video is.
+fn cast_times(c: core.Cast) -> Option<str> {
+    match c.position {
+        .Some(at) => match c.duration { .Some(d) => .Some("${cast_clock(at)} / ${cast_clock(d)}"), .None => .Some(cast_clock(at)) },
+        .None => .None,
+    }
+}
+
+pub fn cast_doc(c: core.Cast) -> cli.output.Doc {
+    let summary: Vec<str> = []
+    let state = match c.state {
+        .Finding => "finding a source",
+        .Loading => "starting",
+        .Playing => "playing",
+        .Paused => "paused",
+        .Ended { error } => match error { .Some(e) => { summary.push(e.message.clone()); "failed" }, .None => "ended" },
+    }
+    let fields: Vec<(str, cli.output.Cell)> = [
+        ("tv", cli.output.styled(c.tv_name, .Accent)),
+        ("video", cli.output.cell(c.name)),
+        ("state", cli.output.styled(state, if c.ended() { .Muted } else { .Mint })),
+    ]
+    if cast_times(c) is .Some(times) { fields.push(("at", cli.output.cell(times))) }
+    if c.volume is .Some(volume) { fields.push(("volume", cli.output.cell("$volume"))) }
+    if c.subtitle is .Some(subtitle) { fields.push(("subtitle", cli.output.cell(subtitle))) }
+    if c.download is .Some(download) {
+        if c.file is .Some(file) { fields.push(("download", cli.output.cell("${download[0..std.num.min<u64>(download.len(), core.SHORT_ID)]} file $file"))) }
+    }
+    let next: Option<str> = match c.state {
+        .Playing => .Some("torrential tv pause"),
+        .Paused => .Some("torrential tv resume"),
+        .Finding | .Loading => .Some("torrential tv"),
+        .Ended { .. } => .None,
+    }
+    cli.output.Doc { body: .Fields { title: [], fields }, summary, next }
+}
+
+pub fn tv_run(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode, cwd: str) -> u8
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { core.Error } {
+    let action: core.CastAction = match m.command {
+        "tv play" => return cast_shown(cast_start(conn, m, mode, cwd)?, mode)?,
+        "tv pause" => .Pause,
+        "tv resume" => .Resume,
+        "tv seek" => .Seek { position: try { cli.args.read_time(m.text("time") ?? "")? } catch { _ => 0.0 } },
+        "tv volume" => .Volume { level: (whole(m, "level") ?? 0).to_u8() },
+        "tv stop" => .Stop,
+        _ => match conn.ask(.Tvs { fresh: true })? {
+            .Tvs { list } => return cli.output.emit(mode, tvs_doc(list), cli.output.typed("tvs", list)),
+            other => fail unexpected(other),
+        },
+    }
+    cast_shown(conn.ask(.CastControl { tv: m.text("tv"), action })?, mode)?
+}
+
+fn cast_shown(reply: core.Response, mode: cli.output.Mode) -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } fails { core.Error } {
+    match reply {
+        .Cast { cast } => cli.output.emit(mode, cast_doc(cast), cli.output.typed("cast", cast)),
+        other => fail unexpected(other),
+    }
+}
+
+fn cast_start(conn: Conn, m: cli.args.Matches, mode: cli.output.Mode, cwd: str) -> core.Response
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { core.Error } {
+    let words = m.texts("words")
+    let video = named_video(words)?
+    let target: core.Target = match video {
+        .Some(video) => .Title(video.clone()),
+        .None => {
+            if words.len() != 1 {
+                fail core.Error.new(.Usage, "${core.text.join(words, " ")} names no title or torrent")
+                    .hinted("name a title ID such as tt0063350, or a download ID from torrential status")
+            }
+            read_target(words[0], cwd)?
+        }
+    }
+    if video.is_none() && m.has("source") { fail for_a_title("--source") }
+    if video is .Some(video) { if m.has("file") { fail core.not_a_torrent(video, "--file") } }
+    let start_at: Option<f64> = match m.text("at") { .Some(text) => try cli.args.read_time(text), .None => .None }
+    let request = core.Request.Cast { cast: core.CastRequest { tv: m.text("tv"), target, source: m.text("source"), file: index_of(m, "file"), subtitle: index_of(m, "subtitle"), start_at } }
+    match video { .Some(video) => shown_steps(conn, request, video, mode, "Casting")?, .None => conn.ask(request)? }
+}
+
+/// The place of a file in its torrent, as the person gave it.
+fn index_of(m: cli.args.Matches, id: str) -> Option<u32> { match whole(m, id) { .Some(n) => .Some(n.to_u32()), .None => .None } }

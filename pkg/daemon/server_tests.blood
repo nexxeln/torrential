@@ -1,0 +1,129 @@
+/// The command line's requests over real sockets, with the test engine and a made-up search behind them.
+namespace daemon
+
+/// Runs `body` with `made_up` as the engine's search.
+fn searching(move made_up: daemon.fake.Search, body: |std.sync.Shared<daemon.fake.Search>| -> () from { body } fails E) fails { E } {
+    let shared: std.sync.Shared<daemon.fake.Search> = std.sync.Shared.new(move made_up)
+    defer std.sync.Shared.release_with(move shared, { move s => s.close() })
+    body(shared)?
+}
+
+/// Posts `request` as the command line does, and leaves its frames to `Page.frame`. The status is 200 when it has any.
+fn Page.post(mut p: Page, token: Option<str>, request: core.Request, wire: u32) -> u32 needs { Served } {
+    let body = core.json.encode(request)
+    let bearer = match token { .Some(t) => "Authorization: Bearer $t\r\n", .None => "" }
+    p.raw("POST ${daemon.wire.PATH}?version=0.1.0&wire=$wire HTTP/1.0\r\nHost: ${p.host}\r\n${bearer}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    p.head().status
+}
+
+/// The next frame, or None once the answer ends.
+fn Page.frame(mut p: Page) -> Option<str> needs { Served } {
+    if !p.need(4) { return .None }
+    let size: Option<u64> = try core.frame_len(p.rx.view_range(0, 4))
+    let size = size ?? return .None
+    if !p.need(4 + size) { return .None }
+    let text = std.text.from_utf8_lossy(p.rx.view_range(4, 4 + size))
+    p.rx.consume(4 + size)
+    .Some(text)
+}
+
+/// Every frame of the answer to `request`.
+fn frames(ctx: Ctx, request: core.Request) -> Vec<str> needs { Served } {
+    let p = Page.to(ctx, LOCAL)
+    expect(p.post(.Some(ctx.devices.local_token()), request, core.WIRE_VERSION) == 200)
+    let out: Vec<str> = []
+    while p.frame() is .Some(text) { out.push(text) }
+    p.close()
+    out
+}
+
+/// The one reply to `request`.
+fn reply_to(ctx: Ctx, request: core.Request) -> core.Response needs { Served } {
+    let all = frames(ctx, request)
+    expect(all.len() == 1)
+    let read: Option<core.Response> = try core.json.decode<core.Response>(all[0])
+    read ?? core.Response.Ok
+}
+
+test "only the token the engine wrote lets a request from the command line in" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => who_may_ask(ctx) })? })? } }
+}
+
+fn who_may_ask(ctx: Ctx) needs { Served } {
+    let token = ctx.devices.local_token()
+    let refused: [Option<str>; 4] = [.None, .Some("0".repeat(64)), .Some(token[0..63].clone()), .Some("")]
+    for r in refused {
+        let p = Page.to(ctx, LOCAL)
+        expect(p.post(r, .Hello, core.WIRE_VERSION) == 401)
+        p.close()
+    }
+    expect(reply_to(ctx, .Hello) == .Hello { engine_version: "0.1.0", wire: core.WIRE_VERSION, pid: std.sys.Process.pid() })
+    let p = Page.to(ctx, LOCAL)
+    expect(p.post(.Some(token), .Status { refs: [] }, core.WIRE_VERSION + 1) == 200)
+    expect((p.frame() ?? "").contains("the engine uses protocol version 12, but this client uses 13"))
+    p.close()
+}
+
+test "a streaming search sends results as sources answer" {
+    let slow = core.Release { id: .Torrent(core.TorrentId { bytes: [0xaa; 20] }), name: "dead \u{1b}[31mred", sources: ["slow"], ..daemon.fake.isos()[0].clone() }
+    let quick = core.Release { id: .Torrent(core.TorrentId { bytes: [0xbb; 20] }), name: "dead fast", sources: ["quick"], ..daemon.fake.isos()[0].clone() }
+    let script = [
+        daemon.fake.Source { name: "quick", after_ms: 0 }
+        daemon.fake.Source { name: "broken", after_ms: 20, failure: .Some(.Http { status: 503 }) }
+        daemon.fake.Source { name: "slow", after_ms: 60 }
+    ]
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
+        searching(daemon.fake.Search.scripted([slow, quick], script.to_vec(), std.BTreeMap.new<str, Vec<u8>>()), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
+            rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { as_sources_answer(r, ctx)? }) })? })?
+        } })? }
+}
+
+fn told(result: core.SearchResult) -> str {
+    let names: Vec<str> = [r.name.clone() for r in result.releases]
+    let sources: Vec<str> = [match s.outcome { .Ok { results } => "${s.source} ok $results", .Http { status } => "${s.source} http $status", _ => s.source.clone() } for s in result.sources]
+    "${std.text.join(names, ", ")}; ${std.text.join(sources, ", ")}"
+}
+
+fn as_sources_answer(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
+    let seen: Vec<str> = []
+    for text in frames(ctx, .Search { query: core.SearchQuery.new("dead"), stream: true }) {
+        let update: Option<core.Event> = try core.json.decode<core.Event>(text)
+        let last: Option<core.Response> = try core.json.decode<core.Response>(text)
+        if update is .Some(.SearchUpdate { result, pending }) { seen.push("update ${told(result)}, pending ${std.text.join(pending, ", ")}") }
+        if last is .Some(.Search { result }) { seen.push("search ${told(result)}") }
+    }
+    let wanted: Vec<str> = [
+        "update dead fast; quick ok 1, pending broken, slow"
+        "update dead fast; quick ok 1, broken http 503, pending slow"
+        "search dead red, dead fast; quick ok 1, broken http 503, slow ok 1"
+    ]
+    if seen != wanted { daemon.log.say("$seen") }
+    expect(seen == wanted)
+    let got = ctx.get(core.GetRequest { target: .Prefix("bbbbbb"), dir: .Some(r.downloads()), files: [], max_size: .None, dry_run: false })?
+    expect(got.outcome == .Started)
+}
+
+test "watching every download includes ones started later" {
+    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { started_later(r, ctx)? }) })? })? } }
+}
+
+fn started_later(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
+    let before = made(30, "before.iso", [("before.iso", GI)])
+    let later = made(31, "later.iso", [("later.iso", GI)])
+    ctx.hub.with { h => went(try { let _ = r.get(h, by_file(before), [])? }) }
+    let p = Page.to(ctx, LOCAL)
+    expect(p.post(.Some(ctx.devices.local_token()), .Watch { refs: [] }, core.WIRE_VERSION) == 200)
+    let first: Option<core.Event> = try core.json.decode<core.Event>(p.frame() ?? "")
+    expect(match first { .Some(.Snapshot { jobs }) => jobs.len() == 1, _ => false })
+    ctx.hub.with { h => went(try { let _ = r.get(h, by_file(later), [])? }) }
+    let name: Option<str> = .None
+    while name.is_none() {
+        let text = p.frame() ?? break
+        let event: Option<core.Event> = try core.json.decode<core.Event>(text)
+        if event is .Some(.Job { job }) { if job.id == later.info_hash.id() { name = job.name.clone() } }
+    }
+    expect(name == .Some("later.iso"))
+    p.close()
+}

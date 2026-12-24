@@ -1,0 +1,57 @@
+/// What plays now: every lease the owner hands out for a stream of a file, each play while it starts, and each cast until
+/// it ends. A switch to a newer version waits until nothing plays, and then lets nothing start until the engine stops, so a
+/// switch never cuts a film off.
+namespace daemon
+
+pub struct Playing { state: std.sync.Mutex<Admitted>, bell: Bell }
+
+/// `updating` is set once the engine found nothing playing and is stopping for a newer version.
+struct Admitted { open: u64 = 0, updating: bool = false }
+
+pub fn Playing.new() -> Playing { Playing { state: std.sync.Mutex.new<Admitted>(Admitted {}), bell: Bell.new() } }
+
+pub fn Playing.close(move p: Playing) {
+    let Playing { state, bell } = p
+    let _ = std.sync.Mutex.into_inner(move state)
+    bell.close()
+}
+
+/// Counts a stream until `over`, unless the engine is stopping for a newer version. False then.
+fn Playing.count(p: Playing) -> bool { p.state.with { mut s => if s.updating { false } else { s.open += 1; true } } }
+
+pub fn Playing.open(p: Playing) fails { core.Error } { if !p.count() { fail updating() } }
+
+fn updating() -> core.Error { core.Error.new(.DaemonUnavailable, "torrential is updating, try again in a few seconds") }
+
+/// A stream that `open` counted is over.
+pub fn Playing.over(p: Playing) {
+    p.state.with { mut s => s.open -= 1 }
+    p.bell.ring()
+}
+
+pub fn Playing.any(p: Playing) -> bool { p.state.with { mut s => s.open > 0 } }
+
+/// Refuses new streams until `reopen` when none is open, in the same step as it looks, so none starts between the last one
+/// ending and the restart. False, and nothing refused, while a stream is open.
+pub fn Playing.try_shut(p: Playing) -> bool {
+    p.state.with { mut s =>
+        let quiet = s.open == 0 && !s.updating
+        s.updating = s.updating || quiet
+        quiet
+    }
+}
+
+/// Waits until no stream is open, then refuses new ones as `try_shut` does. False when the task is cancelled first.
+pub fn Playing.shut(p: Playing) -> bool {
+    loop {
+        let seen = p.bell.count()
+        if p.try_shut() { return true }
+        if !p.bell.wait(seen, .None) { return false }
+    }
+}
+
+/// Lets streams start again.
+pub fn Playing.reopen(p: Playing) {
+    p.state.with { mut s => s.updating = false }
+    p.bell.ring()
+}

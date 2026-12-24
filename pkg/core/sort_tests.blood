@@ -1,0 +1,16 @@
+namespace core
+
+test "a list is sorted, and equal items keep their order" {
+    let seed: u64 = 1
+    for n in 0..70u64 {
+        let list: Vec<(u64, str)> = []
+        for i in 0..n {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            list.push(((seed >> 33) % 9, "$i"))
+        }
+        let other = list.clone()
+        other.sort_by { a, b => a.0.cmp(b.0) }
+        sort_by(mut list, { a, b => a.0.cmp(b.0) })
+        assert list == other
+    }
+}

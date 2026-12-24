@@ -1,0 +1,247 @@
+/// One connection, clear or encrypted, read and written against a deadline.
+namespace fetch
+
+/// A deadline that never comes.
+pub const NEVER: u64 = 18446744073709551615
+
+/// An open connection. A deadline is a reading of `std.sys.Clock.now`, and `NEVER` is none. A call
+/// that fails leaves nothing to go on with: only `close` is left. Cancelling the task's scope ends a
+/// call that waits with `Error.Cancelled`.
+pub struct Stream {
+    priv fd: std.os.Fd
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent> = []
+    /// What the poller watches for now.
+    priv writing: bool = false
+    /// The keys, or nothing when the connection is clear. A vector lends its element where it is, so
+    /// they are never copied.
+    priv keys: Vec<btorrent.tls.Conn> = []
+    /// Arrived, and under TLS not yet opened.
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+}
+
+/// Bytes one read asks the system for.
+priv const READ_SIZE: u64 = 65536
+/// Bytes one write seals at a time, so that a long one does not double in memory.
+priv const WRITE_SIZE: u64 = 65536
+
+/// Takes a connected socket that does not block. Closes it on failure.
+priv fn stream_of(move fd: std.os.Fd) -> Stream needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
+    match move opened {
+        .Err(e) => {
+            std.sys.Net.close(move fd) ?? ()
+            fail socket_failed(e)
+        }
+        .Ok(poll) => {
+            let armed: Option<std.sys.IoError> = try { std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?; .None } catch { e => .Some(e) }
+            if armed is .Some(e) {
+                std.sys.Poll.close(mut poll) ?? ()
+                std.sys.Net.close(move fd) ?? ()
+                fail socket_failed(e)
+            }
+            Stream { fd, poll, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+        }
+    }
+}
+
+/// Waits until the socket can be read, or written with `writing`.
+priv fn stream_wait(mut s: Stream, writing: bool, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    if s.writing != writing {
+        let want = std.sys.Interest.of(if writing { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable })
+        try { std.sys.Poll.modify_fd(mut s.poll, s.fd.borrow(), std.sys.Token { raw: 0 }, want)? } catch { e => fail socket_failed(e) }
+        s.writing = writing
+    }
+    if !wait_ready(mut s.poll, mut s.events, until)? { fail Error.Timeout }
+}
+
+/// Reads once onto `into`, waiting for the first byte. 0 is the end of the transport.
+priv fn receive(mut s: Stream, mut into: std.bytes.Bytes, until: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let got: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(s.fd, mut into, READ_SIZE)? }
+        match got {
+            .Ok(n) => return n
+            .Err(e) => if !again(e) { fail socket_failed(e) }
+        }
+        stream_wait(mut s, false, until)?
+    }
+}
+
+/// Whether `e` only says that the socket was not ready.
+priv fn again(e: std.sys.IoError) -> bool {
+    e.kind is std.sys.IoKind.WouldBlock || io_code(e) == .Some(std.os.EAGAIN) || io_code(e) == .Some(std.os.EINTR)
+}
+
+/// Sends everything in `tx`.
+priv fn flush(mut s: Stream, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let at: u64 = 0
+    while at < s.tx.len() {
+        let sent: Result<u64, std.sys.IoError> = try { std.sys.Net.send_from(s.fd, s.tx, at)? }
+        match sent {
+            .Ok(n) => at += n
+            .Err(e) => {
+                if !again(e) { fail socket_failed(e) }
+                stream_wait(mut s, true, until)?
+            }
+        }
+    }
+    s.tx.clear()
+}
+
+/// Sends all of `bytes`.
+pub fn Stream.write(mut s: Stream, bytes: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if std.tasks.scope_cancelled() { fail Error.Cancelled }
+    let at: u64 = 0
+    while at < bytes.len {
+        let end: u64 = std.num.min<u64>(bytes.len, at + WRITE_SIZE)
+        seal(mut s, bytes[at..end])?
+        flush(mut s, until)?
+        at = end
+    }
+}
+
+/// Appends `part` to what is to be sent, protected as the connection asks.
+priv fn seal(mut s: Stream, part: [u8]) fails { Error } {
+    if is_clear(s) { return s.tx.push_bytes(part) }
+    try { s.keys[0].seal(part, mut s.tx)? } catch { e => fail tls_failed(e, "") }
+}
+
+priv fn is_clear(s: Stream) -> bool { s.keys.is_empty() }
+
+/// Appends to `into` what the peer sent next, waiting for at least a byte of it, and answers false
+/// when the peer has ended. Under TLS only close_notify is an end: a connection that is cut without
+/// one fails, because what came may not be all there was.
+pub fn Stream.read(mut s: Stream, mut into: std.bytes.Bytes, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if std.tasks.scope_cancelled() { fail Error.Cancelled }
+    if is_clear(s) {
+        if s.rx.len() > 0 {
+            into.push_bytes(s.rx.view_of())
+            s.rx.clear()
+            return true
+        }
+        return receive(mut s, mut into, until)? > 0
+    }
+    let mark: u64 = into.len()
+    loop {
+        let what: btorrent.tls.Opened = open_record(mut s, mut into)?
+        // An answer to the peer, such as one to its change of keys.
+        if s.tx.len() > 0 { flush(mut s, until)? }
+        match what {
+            .Took => if into.len() > mark { return true }
+            .Closed => return false
+            .More => {
+                let rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut s.rx, std.bytes.Bytes.new())
+                let got: Result<u64, Error> = try { receive(mut s, mut rx, until)? }
+                s.rx = rx
+                match move got {
+                    .Ok(0) => fail unanswered("peer closed connection without sending TLS close_notify")
+                    .Ok(_) => ()
+                    .Err(e) => fail e.clone()
+                }
+            }
+        }
+    }
+}
+
+/// Takes at most one record, so that a bad one does not take the good ones before it along.
+priv fn open_record(mut s: Stream, mut plain: std.bytes.Bytes) -> btorrent.tls.Opened fails { Error } {
+    let (what, len): (btorrent.tls.Opened, u64) = try { s.keys[0].open_at(s.rx.view_of(), 0, mut plain, mut s.tx)? } catch { e => fail tls_failed(e, "") }
+    s.rx.consume(len)
+    what
+}
+
+/// Whether nothing has arrived and the peer has not ended, so that another request may follow.
+priv fn is_quiet(mut s: Stream) -> bool needs { std.sys.Net } {
+    if s.rx.len() > 0 { return false }
+    let extra = std.bytes.Bytes.new()
+    let got: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(s.fd, mut extra, 1)? }
+    match got { .Ok(_) => false, .Err(e) => again(e) }
+}
+
+/// Ends the connection. Under TLS the peer is told, as far as the socket takes it at once.
+pub fn Stream.close(move s: Stream) needs { std.sys.Net, std.sys.Poll } {
+    let Stream { fd, poll, keys, tx, .. } = s
+    tx.clear()
+    for conn in move keys {
+        conn.close(mut tx)
+        conn.end()
+    }
+    if tx.len() > 0 { let _ = std.sys.Net.send_from(fd, tx, 0) ?? 0 }
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// A TLS handshake with `host` under way. It is empty once it is over.
+priv struct Hand { priv host: str, priv going: Vec<btorrent.tls.Handshake> = [] }
+
+priv fn hand_for(host: str, alpn: Vec<str>) -> Result<Hand, Error> needs { std.sys.Clock, std.sys.Random } {
+    try {
+        let bare: str = bare_host(host)
+        let drawn: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail unreachable("no random bytes") }
+        if drawn.len() != 32 { fail unreachable("no random bytes") }
+        let seed: [u8; 32] = tls.array32(drawn)
+        drawn.zeroize()
+        defer std.mem.volatile_zero(mut seed)
+        let hs: btorrent.tls.Handshake = btorrent.tls.Handshake.web(bare, seed, std.sys.Clock.wall().ns / 1_000_000_000) ?? fail unreachable("invalid dns name")
+        hs.offer(alpn) ?? ()
+        Hand { host: bare, going: [hs] }
+    }
+}
+
+priv fn end_hand(move h: Hand) {
+    let Hand { going, .. } = h
+    for hs in move going { hs.abort() }
+}
+
+/// Goes on with a handshake as far as what arrived leads, and sends what it says. True once the server
+/// has proved to be who it was asked to be, to one of the roots `client` trusts.
+priv fn shake(client: Client, mut s: Stream, mut h: Hand, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let next: Option<btorrent.tls.Handshake> = try h.going.remove(0)
+        let hs: btorrent.tls.Handshake = match move next { .Some(hs) => hs, .None => return false }
+        let stepped: Result<btorrent.tls.Progress, btorrent.tls.Broken> = try { hs.step(mut s.rx, mut s.tx)? }
+        // The alert that says why goes out too, if it can.
+        let sent: Result<(), Error> = try { flush(mut s, until)? }
+        match move stepped {
+            .Err(e) => fail tls_failed(e, h.host)
+            .Ok(.Done { conn }) => {
+                s.keys.push(conn)
+                sent?
+                return true
+            }
+            .Ok(.Check { hs: next }) => {
+                client.roots.with { roots => next.check(roots) }
+                h.going.push(next)
+                sent?
+            }
+            .Ok(.More { hs: next }) | .Ok(.Asked { hs: next, .. }) => {
+                h.going.push(next)
+                sent?
+                return false
+            }
+        }
+    }
+}
+
+/// Encrypts a clear connection to `host`, in TLS 1.3 or 1.2 as the server chooses. Every failure ends
+/// the connection: there is no second try with less.
+priv fn encrypt(client: Client, mut s: Stream, host: str, alpn: Vec<str>, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let hand: Hand = match move hand_for(host, alpn) { .Ok(hand) => hand, .Err(e) => fail e }
+    let ended: Result<(), Error> = try { while !shake(client, mut s, mut hand, until)? { hear(mut s, until)? } }
+    end_hand(move hand)
+    ended?
+}
+
+/// Waits for more of the server's side of a handshake.
+priv fn hear(mut s: Stream, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut s.rx, std.bytes.Bytes.new())
+    let got: Result<u64, Error> = try { receive(mut s, mut rx, until)? }
+    s.rx = rx
+    match move got {
+        .Ok(0) => fail unreachable("tls handshake eof")
+        .Ok(_) => ()
+        .Err(.Connect { fault }) => fail unreachable(fault.cause)
+        .Err(e) => fail e
+    }
+}

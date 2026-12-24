@@ -1,0 +1,511 @@
+namespace daemon.cast
+
+/// Runs `body` with the fake TV on the network and the engine playing its casts.
+fn on_tv(body: |Casts| -> Result<(), core.Error>)
+    needs { Engine, Lan, Stage, host.NetworkCalls, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { core.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("cast")?
+    defer dir.close()?
+    let d = daemon.devices.Devices.open(daemon.Db.connect("${dir.path()}/state.db")?, daemon.Exposure {})?
+    defer d.close()
+    let c = Casts.new(.At { to: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 9) }, PORT)?
+    defer c.close()
+    Stage.way("hello", c.hello())
+    let done: Result<(), core.Error> = scope {
+        let token = std.tasks.scope_token()
+        let running = fork { c.run(d) }
+        let done: Result<(), core.Error> = body(c)
+        token.cancel()
+        std.tasks.Task.join_ok(move running)
+        done
+    }
+    // Nothing a cast held outlives it.
+    let (reach, _) = d.reach()
+    if done is .Err(e) { std.sys.Stdio.eprintln(e.line()) }
+    done?
+    check(0, reach == daemon.devices.Reach.Loopback && Stage.desk().streams.is_empty() && Stage.desk().open == 0)?
+}
+
+/// The `n`th thing a test checks. An assert cannot be made where tasks run.
+fn check(n: u64, holds: bool) fails { core.Error } { if !holds { fail core.Error.internal("check $n does not hold") } }
+
+fn video() -> core.VideoRef fails { core.Error } { core.VideoRef.parse("tt0063350")? }
+
+fn by_hand(target: core.Target) -> core.CastRequest { core.CastRequest { tv: .None, target: target.clone() } }
+
+/// A torrent of one film by its number, as the person asks for it to be the film it is.
+fn film(id: u8) -> core.CastRequest fails { core.Error } { core.CastRequest { video: .Some(video()?), ..by_hand(.Prefix("$id")) } }
+
+fn told(name: str) -> bool needs { Stage } { Stage.screen().actions.any { a => a.0 == name } }
+
+/// The names of the files the TV was told to play, oldest first.
+fn files_sent() -> Vec<str> needs { Stage } { [file_name(argument(a.1, "CurrentURI")) for a in Stage.screen().actions if a.0 == "SetAVTransportURI"] }
+
+/// The body of the last action named `name`.
+fn sent(name: str) -> str needs { Stage } {
+    let last = ""
+    for a in Stage.screen().actions { if a.0 == name { last = a.1.clone() } }
+    last
+}
+
+/// Waits until the only cast is as `done` says, for ten seconds at most.
+fn until(c: Casts, what: str, done: |core.Cast| -> bool) -> core.Cast fails { core.Error } {
+    for _ in 0..500u64 {
+        for cast in c.list().casts { if done(cast) { return cast.clone() } }
+        nap(20)
+    }
+    fail core.Error.internal("the cast never reached $what: ${[cast.state.word() for cast in c.list().casts]}")
+}
+
+fn seen(what: str, done: |Screen| -> bool) needs { Stage } fails { core.Error } {
+    for _ in 0..500u64 {
+        if done(Stage.screen()) { return }
+        nap(20)
+    }
+    fail core.Error.internal("the fake TV never saw $what: ${[a.0.clone() for a in Stage.screen().actions]}")
+}
+
+fn kept() -> str needs { Stage } { match Stage.desk().watched { .Some(w) => "${decimal(w.position)} of ${decimal(w.duration ?? 0.0)}", .None => "nothing" } }
+
+/// Waits until an ended cast has let everything go, for ten seconds at most, and says when it leaves the list. It shows
+/// that it ended a moment before that.
+fn leaves(c: Casts, number: u64) -> u64 fails { core.Error } {
+    for _ in 0..500u64 {
+        let at: Option<u64> = c.state.with { mut s => match s.cast(number) { .Some(i) => s.casts[i].leaves, .None => .None } }
+        if at is .Some(at) { return at }
+        nap(20)
+    }
+    fail core.Error.internal("the cast never got a time to leave the list")
+}
+
+/// Moves the clock ahead and wakes whatever waits for a time.
+fn pass(c: Casts, seconds: u64) needs { Stage } {
+    Stage.pass(seconds)
+    c.bell.ring()
+}
+
+test "a cast plays a download on the TV through its grant, and the grant ends with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.tape(Tape { id: 80, files: [("Night/Night.mkv", 4_194_304), ("Night/Night.srt", 1_000)] })
+            let tvs = c.search(true).tvs
+            check(1, core.json.encode(tvs) == "[{\"id\":\"uuid:fake-tv@$TV\",\"name\":\"Fake TV\",\"address\":\"$TV\",\"plays\":[\"mkv\",\"mp4\"],\"decodes\":\"h264\",\"volume\":true}]")?
+            let number = c.start(core.CastRequest { tv: .Some("fake"), subtitle: .Some(1), ..film(80)? })?
+            let playing = c.playing(number)?
+            check(2, playing.name == "Night of the Living Dead (1968)" && playing.state is .Playing)?
+            check(3, playing.subtitle == Option.Some("Night/Night.srt") && playing.file == Option.Some(0))?
+            let first = [a.0.clone() for a in Stage.screen().actions]
+            check(4, first[0] == "GetProtocolInfo" && first[1] == "SetAVTransportURI" && first[2] == "Play")?
+            let uri = Stage.screen().uri
+            check(5, uri.starts_with("http://$HOME:$PORT/cast/") && uri.ends_with("/Night.mkv"))?
+            let metadata = argument(sent("SetAVTransportURI"), "CurrentURIMetaData")
+            check(6, metadata.contains("<dc:title>Night of the Living Dead (1968)</dc:title>") && metadata.contains("object.item.videoItem.movie"))?
+            check(7, metadata.contains("http-get:*:video/x-mkv:${daemon.cast.didl.FEATURES}\" size=\"4194304\"") && metadata.contains("<sec:CaptionInfoEx sec:type=\"srt\">http://"))?
+            let path = uri[("http://$HOME:$PORT").len()..uri.len()].clone()
+            let headers = match c.served(path) { .Some(dlna) => "${dlna.mime} ${dlna.headers()}", .None => "" }
+            check(8, headers.starts_with("video/x-mkv transferMode.dlna.org: Streaming") && headers.contains("CaptionInfo.sec: http://$HOME:$PORT/cast/"))?
+
+            Stage.at(600)
+            let _ = until(c, "ten minutes in", { cast => cast.position == Option.Some(600.0) })?
+            let paused = c.control(.None, .Pause)?
+            check(9, paused.state is .Paused && Stage.screen().transport == "PAUSED_PLAYBACK" && kept() == "600 of 5760")?
+            let sought = c.control(.None, .Seek { position: 1_800.0 })?
+            check(10, sought.position == Option.Some(1_800.0) && sent("Seek").contains("<Unit>REL_TIME</Unit><Target>0:30:00</Target>"))?
+            check(11, c.control(.None, .Resume)?.state is .Playing)?
+            check(12, c.control(.None, .Volume { level: 30 })?.volume == Option.Some(30))?
+            check(13, sent("SetVolume").contains("<Channel>Master</Channel><DesiredVolume>30</DesiredVolume>"))?
+            let late: Result<core.Cast, core.Error> = try c.control(.None, .Seek { position: 9_000.0 })
+            check(14, late == .Err(core.Error.new(.Usage, "9000 is not a time in this video")))?
+
+            let _ = until(c, "half an hour in", { cast => cast.position == Option.Some(1_800.0) })?
+            let before = std.sys.Clock.now()
+            let stopped = c.control(.None, .Stop)?
+            check(15, stopped.state == core.CastState.Ended { error: .None } && Stage.screen().actions[Stage.screen().actions.len() - 1].0 == "Stop")?
+            check(16, kept() == "1800 of 5760")?
+            let gone: Result<core.Cast, core.Error> = try c.control(.None, .Pause)
+            check(17, gone == .Err(nothing_plays()))?
+            // An ended cast stays listed for a minute, and by then its grant is long gone.
+            let _ = until(c, "its end", { cast => c.served(path).is_none() && cast.ended() })?
+            let at = leaves(c, number)?
+            check(20, at >= before + 60 * SECOND && at <= std.sys.Clock.now() + 60 * SECOND)?
+            pass(c, 59)
+            nap(50)
+            check(18, c.list().casts.len() == 1)?
+            pass(c, 2)
+            for _ in 0..500u64 { if c.view(number).is_some() { nap(20) } }
+            check(19, c.list().casts.is_empty() && c.view(number).is_none())?
+        } })?
+    } } }
+}
+
+test "a cast stopped on the TV ends and keeps where it stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.tape(Tape { id: 81, files: [("Night.mp4", 2_097_152)] })
+            let _ = c.playing(c.start(core.CastRequest { start_at: .Some(90.0), ..film(81)? })?)?
+            seen("the seek to where it starts", { s => s.position == 90 })?
+            check(1, sent("Seek").contains("<Target>0:01:30</Target>"))?
+            Stage.at(1_200)
+            let _ = until(c, "twenty minutes in", { cast => cast.position == Option.Some(1_200.0) })?
+            Stage.transport("STOPPED")
+            let ended = until(c, "its end", { cast => cast.ended() })?
+            // The TV stopped it, so it is not told to.
+            check(2, ended.state == core.CastState.Ended { error: .None } && kept() == "1200 of 5760" && !told("Stop"))?
+        } })?
+    } } }
+}
+
+test "a cast that resumes shows where it resumes while the TV seeks there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.tape(Tape { id: 89, files: [("Night.mp4", 2_097_152)] })
+            // As an LG TV does, it starts at the top and gets where the seek sends it a moment later.
+            Stage.at(1)
+            Stage.way("lags", "")
+            let number = c.start(core.CastRequest { start_at: .Some(2_473.0), ..film(89)? })?
+            let shown: Vec<Option<f64>> = []
+            let there = false
+            for _ in 0..1_000u64 {
+                let cast = c.view(number) ?? fail core.Error.internal("it left")
+                if shown.is_empty() || shown[shown.len() - 1] != cast.position { shown.push(cast.position) }
+                if cast.position == Option.Some(2_480.0) { break }
+                if Stage.screen().going == Option.Some(2_473) && Stage.screen().actions.len() > 9 && !there {
+                    there = true
+                    Stage.at(2_480)
+                }
+                nap(10)
+            }
+            // Never the top of the film.
+            check(1, shown == [Option.None, .Some(2_473.0), .Some(2_480.0)])?
+            let _ = c.control(.None, .Stop)?
+        } })?
+    } } }
+}
+
+test "a cast keeps the TV's place every five seconds, unless a tab took it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.tape(Tape { id: 1, files: [("Night.1968.720p.mkv", 2_097_152)], release: "Night.of.the.Living.Dead.1968.720p.x264" })
+            let _ = c.playing(c.start(by_hand(.Title(video()?)))?)?
+            Stage.at(1_200)
+            let _ = until(c, "twenty minutes in", { cast => cast.position == Option.Some(1_200.0) })?
+            check(1, kept() == "nothing")?
+            pass(c, 5)
+            for _ in 0..200u64 { if kept() == "nothing" { nap(20) } }
+            check(2, kept() == "1200 of 5760")?
+            // A tab that resumes the film keeps its place until the TV resumes.
+            Stage.keep(TAB)
+            check(3, Stage.save(TAB, core.Watched { video: video()?, position: 100.0, duration: .Some(5_760.0), at: 1 }))?
+            let _ = c.control(.None, .Pause)?
+            check(4, kept() == "100 of 5760")?
+            let _ = c.control(.None, .Resume)?
+            Stage.at(1_300)
+            let _ = until(c, "more", { cast => cast.position == Option.Some(1_300.0) })?
+            check(5, !Stage.save(TAB, core.Watched { video: video()?, position: 110.0, duration: .Some(5_760.0), at: 2 }))?
+            let _ = c.control(.None, .Stop)?
+            check(6, kept() == "1300 of 5760")?
+            // The cast lets go of the place before it answers the stop.
+            check(7, Stage.save(TAB, core.Watched { video: video()?, position: 1_310.0, duration: .Some(5_760.0), at: 3 }))?
+        } })?
+    } } }
+}
+
+/// Night of the Living Dead on the TV from the first of two sources, twenty minutes in. No one shares the second.
+fn twenty_minutes_in(c: Casts) needs { Engine, Lan, Stage, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    Stage.tape(Tape { id: 0xc1, files: [("Night.1968.1080p.mkv", 2_097_152)], release: "Night.of.the.Living.Dead.1968.1080p.x264" })
+    Stage.tape(Tape { id: 0xc2, files: [("Night.1968.720p.mkv", 2_097_152)], release: "Night.of.the.Living.Dead.1968.720p.x264", shared: false })
+    let playing = c.playing(c.start(by_hand(.Title(video()?)))?)?
+    assert playing.download == hex(0xc1)
+    Stage.at(1_200)
+    let _ = until(c, "twenty minutes in", { cast => cast.position == Option.Some(1_200.0) })?
+}
+
+fn source(id: u8) -> Option<core.ReleaseId> { .Some(.Torrent(torrent_id(id))) }
+
+fn streamed() -> Vec<str> needs { Stage } { [torrent_id(s.1).hex()[0..2].clone() for s in Stage.desk().streams] }
+
+fn let_go_of() -> Vec<str> needs { Stage } { [line.clone() for line in Stage.desk().log if line.starts_with("let go")] }
+
+test "a switch plays the old source until the new one starts, and goes on from the same place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            twenty_minutes_in(c)?
+            let asked = c.switch_to(.None, source(0xc2))?
+            check(1, asked.switching == source(0xc2))?
+            Stage.at(1_230)
+            let waiting = until(c, "half a minute more", { cast => cast.position == Option.Some(1_230.0) })?
+            check(2, waiting.state is .Playing && waiting.download == hex(0xc1) && files_sent() == ["Night.1968.1080p.mkv"])?
+
+            Stage.share(0xc2)
+            seen("the new source", { s => s.uri.ends_with("/Night.1968.720p.mkv") })?
+            let after = until(c, "the switch", { cast => cast.switching.is_none() })?
+            check(3, after.download == hex(0xc2) && after.switch_error.is_none())?
+            // Both sources stay until the TV has played the new one for five seconds.
+            check(4, streamed() == ["c1", "c2"] && let_go_of().is_empty())?
+            seen("the seek to the same place", { s => s.actions.any { a => a.0 == "Seek" } })?
+            check(5, sent("Seek").contains("<Target>0:20:30</Target>") && !told("Stop"))?
+            let _ = until(c, "the place", { cast => cast.position == Option.Some(1_230.0) })?
+            pass(c, 5)
+            for _ in 0..200u64 { if streamed().len() == 2 { nap(20) } }
+            check(6, streamed() == ["c2"] && let_go_of() == ["let go c1"])?
+            let _ = c.control(.None, .Stop)?
+            check(7, kept() == "1230 of 5760")?
+        } })?
+    } } }
+}
+
+test "a source the TV refuses gives way to the one it played" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            twenty_minutes_in(c)?
+            Stage.way("refuses", "720p.mkv")
+            Stage.share(0xc2)
+            let _ = c.switch_to(.None, source(0xc2))?
+            let back = until(c, "the old source again", { cast => cast.switch_error.is_some() })?
+            check(1, back.download == hex(0xc1) && back.switching.is_none())?
+            let _ = until(c, "the old source playing", { cast => cast.state is .Playing })?
+            seen("the seek to where it was", { s => s.actions.any { a => a.0 == "Seek" } })?
+            check(2, sent("Seek").contains("<Target>0:20:00</Target>"))?
+            // The TV that refused it was stopped and asked once more.
+            check(3, files_sent() == ["Night.1968.1080p.mkv", "Night.1968.720p.mkv", "Night.1968.720p.mkv", "Night.1968.1080p.mkv"])?
+            check(4, let_go_of() == ["let go c2"] && streamed() == ["c1"])?
+            let _ = c.control(.None, .Stop)?
+            check(5, kept() == "1200 of 5760")?
+        } })?
+    } } }
+}
+
+test "a source the TV takes and does not play gives way to the one it played" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            twenty_minutes_in(c)?
+            Stage.way("cannot_play", "720p.mkv")
+            Stage.share(0xc2)
+            let _ = c.switch_to(.None, source(0xc2))?
+            seen("the new source", { s => s.uri.ends_with("/Night.1968.720p.mkv") })?
+            let _ = until(c, "the new source starting", { cast => cast.state is .Loading })?
+            nap(1_100)
+            check(1, c.list().casts[0].switch_error.is_none() && streamed() == ["c1", "c2"])?
+            pass(c, 8)
+            let back = until(c, "the old source again", { cast => cast.switch_error.is_some() })?
+            check(2, back.download == hex(0xc1) && match back.switch_error { .Some(e) => e.message == "Fake TV took the new source but did not play it", .None => false })?
+            let _ = until(c, "the old source playing", { cast => cast.state is .Playing })?
+            check(3, files_sent() == ["Night.1968.1080p.mkv", "Night.1968.720p.mkv", "Night.1968.1080p.mkv"])?
+            let _ = c.control(.None, .Stop)?
+            check(4, kept() == "1200 of 5760")?
+        } })?
+    } } }
+}
+
+test "a second switch right after the first gives way to the source that played last" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            twenty_minutes_in(c)?
+            Stage.share(0xc2)
+            let _ = c.switch_to(.None, source(0xc2))?
+            let _ = until(c, "the first switch", { cast => cast.switching.is_none() && cast.download == hex(0xc2) })?
+            Stage.way("cannot_play", "1080p.mkv")
+            let _ = c.switch_to(.None, source(0xc1))?
+            seen("the first source again", { s => s.uri.ends_with("/Night.1968.1080p.mkv") })?
+            nap(1_100)
+            pass(c, 8)
+            let after = until(c, "the way back", { cast => cast.switch_error.is_some() && cast.state is .Playing })?
+            check(1, after.download == hex(0xc2))?
+            check(2, files_sent() == ["Night.1968.1080p.mkv", "Night.1968.720p.mkv", "Night.1968.1080p.mkv", "Night.1968.720p.mkv"])?
+            let _ = c.control(.None, .Stop)?
+        } })?
+    } } }
+}
+
+test "a switch given up, or to a source that does not start, leaves the cast as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            twenty_minutes_in(c)?
+            let _ = c.switch_to(.None, source(0xc2))?
+            let kept_on = c.switch_to(.None, .None)?
+            check(1, kept_on.switching.is_none() && kept_on.download == hex(0xc1))?
+            Stage.share(0xc2)
+            nap(1_500)
+            // A switch given up never reaches the TV.
+            check(2, files_sent() == ["Night.1968.1080p.mkv"])?
+
+            Stage.way("cannot_play", "720p.mkv")
+            let _ = c.switch_to(.None, source(0xc2))?
+            seen("the new source", { s => s.uri.ends_with("/Night.1968.720p.mkv") })?
+            let _ = until(c, "the new source starting", { cast => cast.state is .Loading })?
+            check(3, c.switch_to(.None, .None)?.switching.is_none())?
+            let back = until(c, "the source before", { cast => cast.state is .Playing })?
+            check(4, back.download == hex(0xc1) && back.switch_error.is_none())?
+            check(5, files_sent() == ["Night.1968.1080p.mkv", "Night.1968.720p.mkv", "Night.1968.1080p.mkv"])?
+
+            let _ = c.switch_to(.None, source(0xc3))?
+            let refused = until(c, "a switch that failed", { cast => cast.switch_error.is_some() })?
+            check(6, refused.state is .Playing && refused.download == hex(0xc1) && files_sent().len() == 3)?
+            let _ = c.control(.None, .Stop)?
+        } })?
+    } } }
+}
+
+test "a switch given up never puts its source back on when the one before fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            twenty_minutes_in(c)?
+            Stage.share(0xc2)
+            Stage.way("cannot_play", "720p.mkv")
+            let _ = c.switch_to(.None, source(0xc2))?
+            seen("the new source", { s => s.uri.ends_with("/Night.1968.720p.mkv") })?
+            let _ = until(c, "the new source starting", { cast => cast.state is .Loading })?
+            Stage.way("refuses", "1080p.mkv")
+            let _ = c.switch_to(.None, .None)?
+            let over = until(c, "the end", { cast => cast.ended() })?
+            check(1, over.state is .Ended { error } && error.is_some())?
+            check(2, [name.clone() for name in files_sent() if name == "Night.1968.720p.mkv"].len() == 1)?
+        } })?
+    } } }
+}
+
+test "a video in a container the TV does not take is refused before it downloads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.way("sink", "http-get:*:video/mp4:*")
+            Stage.tape(Tape { id: 82, files: [("Night/Night.avi", 2_097_152)] })
+            let error: Result<core.Cast, core.Error> = try c.playing(c.start(by_hand(.Prefix("82")))?)
+            check(1, error == .Err(core.Error.new(.Usage, "Fake TV does not play AVI files, only MP4").hinted("play it here, or choose a source in a format the TV plays")))?
+            check(2, [a.0.clone() for a in Stage.screen().actions] == ["GetProtocolInfo"] && Stage.desk().log.is_empty())?
+        } })?
+    } } }
+}
+
+test "a title cast tells its steps, and a source the TV cannot decode is refused by name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.tape(Tape { id: 0xb6, files: [("Night.1968.1080p.mkv", 2_097_152)], release: "Night.of.the.Living.Dead.1968.1080p.x265" })
+            let error: Result<core.Cast, core.Error> = try c.playing(c.start(by_hand(.Title(video()?)))?)
+            check(1, error == .Err(core.Error.new(.NoSource, "no source of Night of the Living Dead (1968) plays now")))?
+            let number = c.start(core.CastRequest { source: .Some("b6b6b6b6"), ..by_hand(.Title(video()?)) })?
+            let error: Result<core.Cast, core.Error> = try c.playing(number)
+            check(2, error == .Err(core.Error.new(.Usage, "Fake TV cannot decode the video of this source").hinted("let torrential choose a source, or play it here")))?
+            check(3, c.step(number, 0).is_none())?
+            check(4, [a.0.clone() for a in Stage.screen().actions] == ["GetProtocolInfo"])?
+
+            Stage.tape(Tape { id: 0xb7, files: [("Night.1968.720p.mkv", 2_097_152)], release: "Night.of.the.Living.Dead.1968.720p.x264" })
+            let number = c.start(by_hand(.Title(video()?)))?
+            let (step, after) = c.step(number, 0) ?? fail core.Error.internal("no step")
+            check(5, step is .Resolved { title, .. } && title.name == "Night of the Living Dead" && after == 1)?
+            check(6, c.step(number, after).is_none() && c.playing(number)?.download == hex(0xb7))?
+            let _ = c.control(.None, .Stop)?
+        } })?
+    } } }
+}
+
+test "a cast holds off an update while it finds its source, and none starts while one installs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.tape(Tape { id: 0xb5, files: [("Night.1968.720p.mkv", 2_097_152)], release: "Night.of.the.Living.Dead.1968.720p.x264", shared: false })
+            let number = c.start(by_hand(.Title(video()?)))?
+            check(1, Stage.desk().open == 1 && c.list().casts[0].state is .Finding)?
+            let early: Result<core.Cast, core.Error> = try c.control(.None, .Pause)
+            check(2, early == .Err(core.Error.new(.Usage, "the cast has not reached the TV yet").hinted("wait until it plays, or stop it")))?
+            let stopped: Result<core.Cast, core.Error> = try c.control(.None, .Stop)
+            check(3, stopped == .Err(core.Error.new(.Interrupted, "the cast stopped before it started")))?
+            let _ = until(c, "its end", { cast => cast.state == core.CastState.Ended { error: .None } })?
+            check(4, Stage.desk().open == 0 && c.view(number).is_some())?
+            Stage.updating(true)
+            let refused: Result<u64, core.Error> = try c.start(by_hand(.Title(video()?)))
+            check(5, refused == .Err(core.Error.new(.DaemonUnavailable, "torrential is updating, try again in a few seconds")))?
+        } })?
+    } } }
+}
+
+test "a TV that stops while it fails to say where it is ends the cast and its grant" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.tape(Tape { id: 83, files: [("Night.mp4", 2_097_152)] })
+            let _ = c.playing(c.start(by_hand(.Prefix("83")))?)?
+            let asked = Stage.screen().actions.len()
+            Stage.way("fault", "GetPositionInfo")
+            seen("a position ask the TV fails", { s => s.actions[asked..].any { a => a.0 == "GetPositionInfo" } })?
+            Stage.transport("STOPPED")
+            let ended = until(c, "its end", { cast => cast.ended() })?
+            check(1, ended.state == core.CastState.Ended { error: .None })?
+        } })?
+    } } }
+}
+
+test "a cast that takes the TV waits until the one before lets go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.tape(Tape { id: 84, files: [("Night/Night.mkv", 2_097_152), ("Night/Extra.mkv", 2_097_152)] })
+            let _ = c.search(true)
+            Stage.way("slow", "SetAVTransportURI")
+            let first = c.start(core.CastRequest { file: .Some(0), ..by_hand(.Prefix("84")) })?
+            nap(500)
+            let second = c.start(core.CastRequest { file: .Some(1), ..by_hand(.Prefix("84")) })?
+            let after = c.playing(second)?
+            // The first cast left the TV to the second, and its late SetAVTransportURI came before the second's.
+            check(1, c.playing(first)?.state == core.CastState.Ended { error: .None })?
+            check(2, after.state is .Playing && after.file == Option.Some(1) && files_sent() == ["Night.mkv", "Extra.mkv"])?
+            nap(1_100)
+            check(3, Stage.screen().uri.ends_with("/Extra.mkv") && !told("Stop") && c.list().casts.len() == 1)?
+            let _ = c.control(.None, .Stop)?
+        } })?
+    } } }
+}
+
+test "a TV that hangs up on the new video is never told to play" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.tape(Tape { id: 85, files: [("Night.mp4", 2_097_152)] })
+            Stage.way("hang_up", "SetAVTransportURI")
+            let error: Result<core.Cast, core.Error> = try c.playing(c.start(by_hand(.Prefix("85")))?)
+            check(1, error is .Err(e) && e.code == core.ErrorCode.NetworkUnavailable && e.message == "Fake TV cannot be reached (it did not answer in time)")?
+            // No Play to bring back what the TV had.
+            check(2, [a.0.clone() for a in Stage.screen().actions] == ["GetProtocolInfo", "SetAVTransportURI"])?
+        } })?
+    } } }
+}
+
+test "a paused cast keeps its download" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.tape(Tape { id: 87, files: [("older.mkv", 2_147_483_648)] })
+            let _ = c.playing(c.start(by_hand(.Prefix("87")))?)?
+            let _ = c.control(.None, .Pause)?
+            nap(1_200)
+            check(1, Stage.desk().streams.len() == 1 && c.list().casts[0].state is .Paused)?
+            let _ = c.control(.None, .Stop)?
+        } })?
+    } } }
+}
+
+test "a cast never gives the TV an address where another program answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.tape(Tape { id: 98, files: [("Night.mkv", 2_097_152)] })
+            Stage.way("hello", "ok")
+            let number = c.start(by_hand(.Prefix("98")))?
+            nap(300)
+            pass(c, 5)
+            let error: Result<core.Cast, core.Error> = try c.playing(number)
+            check(1, error == .Err(core.Error.new(.NetworkUnavailable, "the TV cannot reach torrential at $HOME:$PORT")))?
+            check(2, [a.0.clone() for a in Stage.screen().actions] == ["GetProtocolInfo"])?
+        } })?
+    } } }
+}
+
+test "a TV without relative seeks is sought by the absolute time, and one that goes silent is given up on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.NetworkCalls, Stage.Mem } { provide { Moved } { provide { Room, Backstage } {
+        on_tv({ (c: Casts) -> Result<(), core.Error> => try {
+            Stage.tape(Tape { id: 90, files: [("Night.mkv", 2_097_152)] })
+            Stage.way("no_rel_time", "")
+            let _ = c.playing(c.start(film(90)?)?)?
+            Stage.at(60)
+            let _ = until(c, "a minute in", { cast => cast.position == Option.Some(60.0) })?
+            let _ = c.control(.None, .Seek { position: 125.4 })?
+            check(1, [argument(a.1, "Unit") for a in Stage.screen().actions if a.0 == "Seek"] == ["REL_TIME", "ABS_TIME"] && sent("Seek").contains("<Target>0:02:05</Target>"))?
+            Stage.way("hang_up", "GetTransportInfo")
+            pass(c, 15)
+            let ended = until(c, "its end", { cast => cast.ended() })?
+            check(2, ended.state is .Ended { error } && error is .Some(e) && e.message == "Fake TV stopped answering")?
+        } })?
+    } } }
+}

@@ -1,0 +1,336 @@
+/// Downloads: what each is, where it stands, and which of its files it takes.
+namespace core
+
+/// A download. Its ID is the torrent's ID, so a search result keeps its ID when downloaded.
+@derive(Eq, Show)
+pub struct Job {
+    pub id: TorrentId
+    pub info_hash: InfoHash
+    /// Unknown until metadata arrives for a bare infohash.
+    pub name: Option<str>
+    pub dir: str
+    /// `dir` joined with the torrent's name, once the name is known.
+    pub path: Option<str>
+    pub status: JobStatus
+    pub progress: Progress
+    pub selection: Selection
+    /// Unix seconds.
+    pub added_at: i64
+    /// The title the download was made for, when playing a title made it.
+    pub title: Option<TitleLink> = .None
+    pub place: Place = .Folder
+    /// The network interface this download reaches peers through, named while it is missing or down.
+    /// Nothing arrives until it is back.
+    pub waiting_for: Option<str> = .None
+}
+
+/// A job as it is read from the wire, with the status's own members beside the job's. They are not a flattened
+/// `StatusWire`, and the one default is a plain word, since the derived reader goes over any other record twice.
+@derive(core.Wire)
+struct JobWire {
+    id: TorrentId
+    info_hash: InfoHash
+    name: Option<str>
+    dir: str
+    path: Option<str>
+    state: str
+    @core.Wire(omit_empty: true) finished_at: Option<i64>
+    @core.Wire(omit_empty: true) error: Option<Error>
+    progress: Progress
+    selection: Selection
+    added_at: i64
+    @core.Wire(omit_empty: true) title: Option<TitleLink>
+    place: str = "folder"
+    @core.Wire(omit_empty: true) waiting_for: Option<str>
+}
+
+impl core.Wire for Job {
+    fn blank() -> Job {
+        Job {
+            id: core.Wire.blank(), info_hash: core.Wire.blank(), name: .None, dir: "", path: .None, status: .Queued, progress: core.Wire.blank(),
+            selection: .All, added_at: 0,
+        }
+    }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let w: JobWire = core.Wire.blank()
+        w.read_json(src, mut r)
+        if r.failed() { return }
+        let .Some(status) = (StatusWire { state: w.state.clone(), finished_at: w.finished_at, error: std.mem.replace(mut w.error, .None) }).read() else {
+            r.refuse(src, start, "a download's state", .Str)
+            return
+        }
+        match w.place {
+            "folder" => x.place = .Folder,
+            "plays" => x.place = .Plays,
+            _ => {
+                r.refuse(src, start, "Place", .Str)
+                return
+            }
+        }
+        x.id = w.id
+        x.info_hash = w.info_hash
+        x.name = std.mem.replace(mut w.name, .None)
+        x.dir = std.mem.replace(mut w.dir, "")
+        x.path = std.mem.replace(mut w.path, .None)
+        x.status = move status
+        x.progress = w.progress
+        x.selection = std.mem.replace(mut w.selection, .All)
+        x.added_at = w.added_at
+        x.title = std.mem.replace(mut w.title, .None)
+        x.waiting_for = std.mem.replace(mut w.waiting_for, .None)
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
+        core.json.put(mut out, "{\"id\":")
+        x.id.write_json(mut out)
+        core.json.put(mut out, ",\"info_hash\":")
+        x.info_hash.write_json(mut out)
+        core.json.put(mut out, ",\"name\":")
+        x.name.write_json(mut out)
+        core.json.put(mut out, ",\"dir\":")
+        x.dir.write_json(mut out)
+        core.json.put(mut out, ",\"path\":")
+        x.path.write_json(mut out)
+        core.json.put(mut out, ",\"state\":")
+        x.status.name().write_json(mut out)
+        match x.status {
+            .Done { finished_at } => {
+                core.json.put(mut out, ",\"finished_at\":")
+                finished_at.write_json(mut out)
+            }
+            .Error { error } => {
+                core.json.put(mut out, ",\"error\":")
+                error.write_json(mut out)
+            }
+            _ => {}
+        }
+        core.json.put(mut out, ",\"progress\":")
+        x.progress.write_json(mut out)
+        core.json.put(mut out, ",\"selection\":")
+        x.selection.write_json(mut out)
+        core.json.put(mut out, ",\"added_at\":")
+        x.added_at.write_json(mut out)
+        core.json.put_known(mut out, ",\"title\":", x.title)
+        core.json.put(mut out, ",\"place\":")
+        x.place.write_json(mut out)
+        core.json.put_known(mut out, ",\"waiting_for\":", x.waiting_for)
+        core.json.put(mut out, "}")
+    }
+}
+
+/// Where a download's files live, which says who deletes them.
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
+pub enum Place {
+    /// The downloads folder or a folder the person chose. Its files stay until the person deletes them.
+    Folder,
+    /// A folder of its own inside torrential's plays folder, which torrential empties as it fills.
+    Plays,
+}
+
+@derive(Eq, Show)
+pub enum JobStatus {
+    /// Waiting for a free download slot.
+    Queued,
+    /// Fetching the file list from peers.
+    Metadata,
+    /// Hashing data already on disk.
+    Checking,
+    Downloading,
+    Paused,
+    /// Every selected piece passed its hash check and was written. Nothing uploads after this.
+    Done { finished_at: i64 },
+    Error { error: Error },
+}
+
+@derive(core.Wire)
+struct StatusWire {
+    state: str
+    @core.Wire(omit_empty: true) finished_at: Option<i64> = .None
+    @core.Wire(omit_empty: true) error: Option<Error> = .None
+}
+
+pub fn JobStatus.name(s: JobStatus) -> str {
+    match s {
+        .Queued => "queued",
+        .Metadata => "metadata",
+        .Checking => "checking",
+        .Downloading => "downloading",
+        .Paused => "paused",
+        .Done { .. } => "done",
+        .Error { .. } => "error",
+    }
+}
+
+/// No further progress happens without a user action.
+pub fn JobStatus.is_stopped(s: JobStatus) -> bool { s is .Paused | .Done { .. } | .Error { .. } }
+
+fn JobStatus.wire(s: JobStatus) -> StatusWire {
+    StatusWire {
+        state: s.name(),
+        finished_at: match s { .Done { finished_at } => .Some(finished_at), _ => .None },
+        error: match s { .Error { error } => .Some(error.clone()), _ => .None },
+    }
+}
+
+fn StatusWire.read(w: StatusWire) -> Option<JobStatus> {
+    match w.state {
+        "queued" => .Some(.Queued),
+        "metadata" => .Some(.Metadata),
+        "checking" => .Some(.Checking),
+        "downloading" => .Some(.Downloading),
+        "paused" => .Some(.Paused),
+        "done" => match w.finished_at { .Some(finished_at) => .Some(.Done { finished_at }), .None => .None },
+        "error" => match w.error { .Some(e) => .Some(.Error { error: e.clone() }), .None => .None },
+        _ => .None,
+    }
+}
+
+impl core.Wire for JobStatus {
+    fn blank() -> JobStatus { .Queued }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        match (core.json.read<StatusWire>(src, mut r)).read() { .Some(s) => x = s, .None => r.refuse(src, start, "a download's state", .Str) }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { x.wire().write_json(mut out) }
+}
+
+@derive(Copy, Eq, Show, core.Wire)
+pub struct Progress {
+    /// Bytes selected for download. None until metadata arrives.
+    pub size: Option<u64> = .None
+    /// Selected bytes in pieces that passed their hash check.
+    pub verified: u64
+    @core.Wire(omit_empty: true) pub piece_map: Option<PieceMap> = .None
+    /// Payload bytes per second.
+    pub down_rate: u64
+    pub up_rate: u64
+    pub peers: u32
+    pub seeds: u32
+    /// Seconds to completion at the current rate. None until the rate has stayed above zero for ten seconds.
+    pub eta: Option<u64> = .None
+}
+
+/// The progress of a download that has none.
+pub fn Progress.none() -> Progress { Progress { verified: 0, down_rate: 0, up_rate: 0, peers: 0, seeds: 0 } }
+
+pub fn Progress.fraction(p: Progress) -> Option<f64> {
+    match p.size { .Some(size) => if size == 0 { .Some(1.0) } else { .Some(p.verified.to_f64() / size.to_f64()) }, .None => .None }
+}
+
+/// How many runs a piece map cuts a torrent into.
+pub const SLICES: u64 = 64
+
+/// Where a download's data has arrived. The torrent's pieces are cut into `SLICES` equal runs in torrent
+/// order, and each `Slice` says how much of its run passed the hash check. With fewer pieces than slices, one
+/// piece covers several slices.
+///
+/// None until the engine first samples it, which needs the file list, and once the download is done, when
+/// every selected piece has arrived. A paused or failed download keeps the map from its last save.
+///
+/// In JSON it is a string with one character per slice: `0` to `8` for the eighths of the run's selected
+/// pieces that arrived, and `-` for a run with no selected piece.
+@derive(Copy, Eq)
+pub struct PieceMap { pub slices: [Slice; 64] }
+
+@derive(Copy, Eq, Show)
+pub enum Slice {
+    /// No piece in the run belongs to a selected file, so nothing will arrive there.
+    Unwanted,
+    /// The share of the run's selected pieces that passed their hash check, in eighths from 0 to 8.
+    Wanted(u8),
+}
+
+/// Rounds to the nearest eighth, except that only a run with no verified piece reads 0 and only a complete
+/// run reads 8.
+pub fn Slice.of(verified: u32, wanted: u32) -> Slice {
+    if wanted == 0 { return .Unwanted }
+    if verified == 0 { return .Wanted(0) }
+    if verified >= wanted { return .Wanted(8) }
+    let eighths = (verified.to_u64() * 8 + wanted.to_u64() / 2) / wanted.to_u64()
+    .Wanted(std.num.min<u64>(std.num.max<u64>(eighths, 1), 7).to_u8())
+}
+
+/// Every selected piece of the run has arrived.
+pub fn Slice.is_complete(s: Slice) -> bool { match s { .Wanted(n) => n == 8, .Unwanted => false } }
+
+/// The character for this slice in a piece map: `0` to `8`, or `-`.
+pub fn Slice.symbol(s: Slice) -> u8 { match s { .Wanted(n) => '0' + n, .Unwanted => '-' } }
+
+pub fn PieceMap.text(m: PieceMap) -> str {
+    let out = ""
+    for s in m.slices { std.text.push_byte(mut out, s.symbol()) }
+    out
+}
+
+pub fn PieceMap.of_text(s: str) -> Option<PieceMap> {
+    if s.len() != SLICES { return .None }
+    let slices: [Slice; 64] = [Slice.Unwanted; 64]
+    for i in 0..SLICES {
+        let b = std.text.byte(s, i)
+        if b >= '0' && b <= '8' { slices[i] = .Wanted(b - '0') } else if b != '-' { return .None }
+    }
+    .Some(PieceMap { slices })
+}
+
+impl std.Show for PieceMap { fn show(x: Self, mut s: str) { std.text.push(mut s, x.text()) } }
+
+impl core.Wire for PieceMap {
+    fn blank() -> PieceMap { PieceMap { slices: [Slice.Unwanted; 64] } }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        match PieceMap.of_text(r.text(src)) { .Some(v) => x = v, .None => r.refuse_text(src, start, "64 characters of 0 to 8 or -") }
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) { core.json.put_str(mut out, x.text()) }
+}
+
+/// Which files to download. Patterns apply once the file list is known.
+@derive(Eq, Show)
+pub enum Selection {
+    All,
+    /// Globs or exact relative paths. `*` also matches `/`.
+    Patterns(Vec<str>),
+}
+
+@derive(core.Wire)
+struct SelectionWire {
+    kind: str
+    @core.Wire(omit_empty: true) value: Option<Vec<str>>
+}
+
+impl core.Wire for Selection {
+    fn blank() -> Selection { .All }
+    fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
+        let start = r.at
+        let SelectionWire { kind, value } = core.json.read<SelectionWire>(src, mut r)
+        if kind == "all" { return }
+        if kind == "patterns" { if move value is .Some(p) { x = .Patterns(move p); return } }
+        r.refuse(src, start, "a selection of files", .Str)
+    }
+    fn write_json(x: Self, mut out: std.bytes.Bytes) {
+        match x {
+            .All => core.json.put(mut out, "{\"kind\":\"all\"}"),
+            .Patterns(p) => {
+                core.json.put(mut out, "{\"kind\":\"patterns\",\"value\":")
+                p.write_json(mut out)
+                core.json.put(mut out, "}")
+            }
+        }
+    }
+}
+
+@derive(Eq, Show, core.Wire)
+pub struct TorrentFile {
+    pub index: u32
+    /// Relative to the torrent's folder, sanitized.
+    pub path: str
+    pub size: u64
+    pub selected: bool
+    pub verified: u64
+    @core.Wire(omit_empty: true) pub risk: Option<FileRisk> = .None
+}
+
+@derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")
+pub enum FileRisk {
+    /// A program or script inside a torrent that otherwise holds media.
+    Executable,
+}

@@ -1,0 +1,91 @@
+/// `crates/core/tests/fixtures/format.json`, which the other screens read too, as a table.
+namespace web.format
+
+test "sizes read as the shared vectors say" {
+    let rows: [(f64, str); 11] = [
+        (0.0f64, "0 B"),
+        (512.0f64, "512 B"),
+        (1023.0f64, "1.0 KiB"),
+        (1024.0f64, "1.0 KiB"),
+        (1536.0f64, "1.5 KiB"),
+        (10240.0f64, "10.0 KiB"),
+        (1048576.0f64, "1.0 MiB"),
+        (104857600.0f64, "100 MiB"),
+        (1072693248.0f64, "1.0 GiB"),
+        (1610612736.0f64, "1.5 GiB"),
+        (5497558138880.0f64, "5.0 TiB"),
+    ]
+    for (count, text) in rows { assert bytes(count) == text }
+}
+
+test "ages read as the shared vectors say" {
+    let rows: [(f64, str); 17] = [
+        (0.0f64, "now"),
+        (30.0f64, "now"),
+        (59.0f64, "now"),
+        (60.0f64, "1m"),
+        (119.0f64, "1m"),
+        (3599.0f64, "59m"),
+        (3600.0f64, "1h"),
+        (7199.0f64, "1h"),
+        (86399.0f64, "23h"),
+        (86400.0f64, "1d"),
+        (172800.0f64, "2d"),
+        (5097600.0f64, "59d"),
+        (5184000.0f64, "60d"),
+        (31449600.0f64, "364d"),
+        (31536000.0f64, "1y"),
+        (63072000.0f64, "2y"),
+        (94608000.0f64, "3y"),
+    ]
+    for (seconds, text) in rows { assert age(0.0, seconds) == text }
+}
+
+test "percents read as the shared vectors say" {
+    let rows: [(f64, f64, str); 5] = [
+        (0.0f64, 1000.0f64, "0%"),
+        (1.0f64, 3.0f64, "33%"),
+        (999.0f64, 1000.0f64, "99%"),
+        (9999.0f64, 10000.0f64, "99%"),
+        (1000.0f64, 1000.0f64, "100%"),
+    ]
+    for (done, size, text) in rows { assert percent(done / size) == text }
+}
+
+test "clocks read as the shared vectors say" {
+    let rows: [(f64, str); 7] = [
+        (0.0f64, "0:00"),
+        (7.0f64, "0:07"),
+        (247.0f64, "4:07"),
+        (3599.0f64, "59:59"),
+        (3600.0f64, "1:00:00"),
+        (3847.0f64, "1:04:07"),
+        (36000.0f64, "10:00:00"),
+    ]
+    for (seconds, text) in rows { assert clock(seconds) == text }
+}
+
+test "a video is finished where the shared vectors say" {
+    let rows: [(f64, f64, bool); 7] = [
+        (0.0f64, 5400.0f64, false),
+        (5000.0f64, 5400.0f64, false),
+        (5250.0f64, 5400.0f64, true),
+        (5380.0f64, 5400.0f64, true),
+        (100.0f64, 110.0f64, true),
+        (80.0f64, 110.0f64, false),
+        (0.0f64, 0.0f64, false),
+    ]
+    for (position, duration, finished) in rows { assert core.is_finished(position, .Some(duration)) == finished }
+}
+
+test "a number is written as JavaScript writes it" {
+    provide { web.js.Js.Fake } {
+        let said: Vec<str> = [web.text.number(x) for x in [0.5f64, 12.0f64, 0.0000026899663032963873f64, 0.00000025f64, 34818275598809124.0f64, 1.5e21f64, -0.000001f64]]
+        assert said == ["0.5", "12", "0.0000026899663032963873", "2.5e-7", "34818275598809124", "1.5e+21", "-0.000001"]
+    }
+}
+
+test "a number with fixed digits is written as JavaScript writes it" {
+    let said: Vec<str> = [web.text.fixed(x.0, x.1) for x in [(1.005f64, 2u64), (2.5, 0), (0.05, 1), (-0.04, 1), (1234.5678, 3), (0.0, 3), (0.000244140625, 3), (99.95, 1), (8.345, 2)]]
+    assert said == ["1.00", "3", "0.1", "-0.0", "1234.568", "0.000", "0.000", "100.0", "8.35"]
+}

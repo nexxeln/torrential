@@ -1,0 +1,120 @@
+/// The ways to reach a peer: uTP, which many homes' routers let through where TCP cannot come in, and TCP.
+namespace cli.tests
+
+/// What a seeder offers, and which of its three shares of the pieces it has. 3 is all of them.
+struct Offer { utp: bool = true, tcp: bool = true, share: u64 = 3 }
+
+/// A seeding session of the library, and how its peers came to it.
+struct Offering {
+    offer: Offer
+    /// 0 until it seeds.
+    port: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    over_utp: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    over_tcp: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+fn Offering.seed(o: Offering, f: Fixture, torrent: str, over: std.sync.Atomic<bool>) needs { torrents.Running } fails { btorrent.Error, btorrent.Fault, std.sys.IoError } {
+    let set = btorrent.Settings {
+        listen_interfaces: "127.0.0.1:0", enable_dht: false, enable_lsd: false, enable_upnp: false, enable_natpmp: false, allow_multiple_connections_per_ip: true,
+        enable_incoming_utp: o.offer.utp, enable_incoming_tcp: o.offer.tcp, enable_outgoing_utp: false, enable_outgoing_tcp: false, upload_rate_limit: 1_000_000,
+    }
+    let (session, lanes) = btorrent.start(btorrent.Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer session.stop()
+        // A peer on this machine is outside the session's limits unless every address is under them.
+        let everyone = btorrent.policy.IpFilter.new()
+        let _ = everyone.add_rule(.V4(std.sys.Ipv4Addr.UNSPECIFIED), .V4(std.sys.Ipv4Addr { addr: 0xffff_ffff }), 1)
+        session.set_peer_class_filter(move everyone)
+        let add = btorrent.AddTorrent.from_torrent(std.sys.Fs.read(torrent)?, "$torrent.seed")?
+        let have = btorrent.Bitfield.full(f.total() / PIECE_SIZE)
+        if o.offer.share < 3 { for n in 0..f.total() / PIECE_SIZE { if n % 3 != o.offer.share { have.remove(n) } } }
+        add.have_pieces = .Some(have)
+        let id = session.add(move add)?.torrent
+        while !over.load(.Acquire) && (session.listen_port() == 0 || session.status(id)?.state is .CheckingResumeData | .CheckingFiles) { let _ = session.wait_alerts(5_000_000)? }
+        o.port.store(session.listen_port().to_u64(), .Release)
+        while !over.load(.Acquire) {
+            let _ = session.wait_alerts(5_000_000)?
+            for p in session.peers(id)? { if p.transport is .Utp { o.over_utp.store(1, .Release) } else { o.over_tcp.store(1, .Release) } }
+        }
+    }
+}
+
+fn Offering.seeds(o: Offering) -> bool { o.port.load(.Acquire) > 0 }
+
+fn Offering.address(o: Offering) -> str { "127.0.0.1:${o.port.load(.Acquire)}" }
+
+fn expect(ok: bool) { assert ok }
+
+/// Runs `body` with the addresses in `at` and those of a seeder for each of `all` from `n` on, once every one of them seeds.
+fn offered(all: Vec<Offering>, n: u64, at: Vec<str>, f: Fixture, torrent: str, body: |str| -> () from { body }) needs { torrents.Running } {
+    if n == all.len() { body(std.text.join(at, ",")); return }
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let work = fork { let _: Option<()> = try all[n].seed(f, torrent, over) }
+        defer work.join_ok()
+        defer over.store(true, .Release)
+        expect(eventually(20, { => all[n].seeds() }))
+        let more = at.clone()
+        more.push(all[n].address())
+        offered(all, n + 1, more, f, torrent, { peers => body(peers) })
+    }
+}
+
+fn Offering.way(o: Offering) -> str {
+    let utp = o.over_utp.load(.Acquire) > 0
+    let tcp = o.over_tcp.load(.Acquire) > 0
+    if utp && tcp { "both" } else if utp { "utp" } else if tcp { "tcp" } else { "none" }
+}
+
+/// Downloads a file from a seeder for each of `offers`, and answers over which ways each was reached.
+fn reached(offers: Vec<Offer>) -> Vec<str> needs { std.sys.Env, torrents.Running } fails { std.sys.IoError } {
+    let f = Fixture.new("film", [("film.mkv", 60 * PIECE_SIZE)], 91)
+    let home = Home.seeded("")?
+    defer (move home).close()
+    let torrent = f.torrent_file(home)
+    // What the seeders send.
+    std.sys.Fs.make_dir_all("$torrent.seed/${f.name}")?
+    std.sys.Fs.write("$torrent.seed/${f.name}/film.mkv", f.file("film.mkv"))?
+    let all: Vec<Offering> = []
+    for o in offers { all.push(Offering { offer: o }) }
+    offered(all, 0, [], f, torrent, { peers =>
+        home.set(daemon.hooks.PEERS, peers)
+        let _ = home.get(torrent)
+        let wait = home.ask("wait ${f.short()} --timeout 30s")
+        expect(wait.code == 0 && wait.err == "" && f.all_intact(home))
+    })
+    let ways: Vec<str> = []
+    for n in 0..all.len() { ways.push(all[n].way()) }
+    ways
+}
+
+@timeout(secs: 90)
+test "a peer that answers only over uTP is reached" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        if asked_for() { assert reached([Offer { tcp: false }])? == ["utp"] }
+    }
+}
+
+@timeout(secs: 90)
+test "a peer that answers only over TCP is reached" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        if asked_for() { assert reached([Offer { utp: false }])? == ["tcp"] }
+    }
+}
+
+@timeout(secs: 90)
+test "a peer that answers over both is reached over uTP" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        if asked_for() { assert reached([Offer {}])? == ["utp"] }
+    }
+}
+
+@timeout(secs: 90)
+test "peers that each have a third of a film, over uTP, over TCP and over both, make it whole" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        if asked_for() { assert reached([Offer { tcp: false, share: 0 }, Offer { utp: false, share: 1 }, Offer { share: 2 }])? == ["utp", "tcp", "utp"] }
+    }
+}

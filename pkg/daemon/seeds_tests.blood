@@ -1,0 +1,55 @@
+/// The web seeds the engine looks up for the torrents it adds.
+namespace daemon
+
+/// How many requests are open, the most that ever were, and whether four were at once.
+struct Crowd { open: u64 = 0, most: u64 = 0, met: bool = false }
+
+/// Redirects `/a/` to `/b/`. No request is answered before four have been open at once.
+layer Meeting(crowd: std.sync.Shared<std.sync.Mutex<Crowd>>): search.Web needs { std.sys.Clock, std.tasks.Tasks } {
+    fn ask(ask: search.Ask, _at: u64, _events: std.sync.Channel<search.Event>) -> search.Reply fails { search.FetchError } {
+        crowd.with { c => c.with { mut c =>
+            c.open += 1
+            c.most = std.num.max<u64>(c.most, c.open)
+            if c.open == SEEKERS { c.met = true }
+        } }
+        while !crowd.with({ c => c.with { mut c => c.met } }) && std.sys.Clock.now() < ask.until { let _: Option<()> = try std.tasks.sleep(std.time.millis(1)) }
+        crowd.with { c => c.with { mut c => c.open -= 1 } }
+        let landed: Option<std.url.Url> = try std.url.parse("https://mirror.example/b/${ask.url.path[3..ask.url.path.len()]}")
+        match landed { .Some(url) => search.Reply { status: 206, url }, .None => fail .Timeout(0) }
+    }
+}
+
+fn seeded_id(start: str) -> core.TorrentId { core.TorrentId.of_hex("$start${"0".repeat(40 - start.len())}") ?? core.TorrentId { bytes: [0; 20] } }
+
+test "every torrent has its web seeds looked up, four at a time" {
+    let crowd: std.sync.Shared<std.sync.Mutex<Crowd>> = std.sync.Shared.new(std.sync.Mutex.new<Crowd>(Crowd {}))
+    defer std.sync.Shared.release_with(move crowd, { move c => let _ = std.sync.Mutex.into_inner(move c) })
+    provide { std.sys.Host, std.tasks.PoolTasks, Meeting(crowd) } {
+        let searches = search.Search.new(search.SearchConfig {}, search.ResultCache.new())?
+        defer searches.close().close()
+        let hub = Hub.new()
+        defer hub.close()
+        let ids = [seeded_id("a${n}") for n in 0..9u64]
+        for id in ids { hub.seek_seeds(SeedAsk { id, name: "Set", file: .Some("Set/1.mkv"), web_seeds: ["https://mirror.example/a/"] }) }
+        // One with nothing to ask holds none of the others up.
+        hub.seek_seeds(SeedAsk { id: seeded_id("b"), name: "Set", file: .None, web_seeds: [] })
+        hub.seeds.close()
+        find_seeds(hub, searches)
+        let found: Vec<core.TorrentId> = []
+        loop {
+            match hub.engine.try_recv() {
+                .Ok(letter) => {
+                    if letter.order is .AddWebSeeds { id, seeds } {
+                        assert seeds == ["https://mirror.example/b/"]
+                        found.push(id)
+                    }
+                    letter.drop()
+                }
+                .Err(_) => break
+            }
+        }
+        assert found.len() == ids.len()
+        for id in ids { assert found.contains(id) }
+        assert crowd.with({ c => c.with { mut c => c.most } }) == SEEKERS
+    }
+}

@@ -1,0 +1,244 @@
+/// `Web` over the network.
+namespace search
+
+/// Each kind of request has a client, so that a lookup under a browser's name never
+/// shares a connection with the engine's.
+struct Clients {
+    engine: fetch.Client
+    browser: fetch.Client
+    named: fetch.Client
+    /// For the public internet alone.
+    seeds: fetch.Client
+    pictures: fetch.Client
+}
+
+/// They share one copy of `roots`.
+fn Clients.new(roots: tls.TrustStore, proxies: fetch.Proxies) -> Clients {
+    let engine = fetch.Client.new(fetch.Options { agent: "", roots: roots.clone(), proxies: proxies.clone() })
+    Clients { browser: engine.beside(false), named: engine.beside(false), seeds: engine.beside(true), pictures: engine.beside(true), engine }
+}
+
+fn Clients.close(move c: Clients) needs { std.sys.Net, std.sys.Poll } {
+    let Clients { engine, browser, named, seeds, pictures } = c
+    engine.close()
+    browser.close()
+    named.close()
+    seeds.close()
+    pictures.close()
+}
+
+/// Trusts `roots`, goes through `proxies`, and keeps connections for the requests that follow.
+pub layer Web.Live(roots: tls.TrustStore, proxies: fetch.Proxies): Web needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    let clients: Clients = Clients.new(roots, proxies)
+    defer Clients.close(move clients)
+
+    fn ask(ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply fails { FetchError } { clients.ask(ask, at, events)? }
+}
+
+/// The same with the certificates this machine trusts, which take 130 KB. They are read for the first request.
+pub layer Web.System(proxies: fetch.Proxies): Web needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let later: Later = Later.new(proxies)
+    defer Later.close(move later)
+
+    fn ask(ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply fails { FetchError } { later.ask(ask, at, events)? }
+}
+
+/// Clients that the first request makes.
+struct Later { proxies: fetch.Proxies, made: std.sync.Mutex<Option<std.sync.Shared<Clients>>> }
+
+fn Later.new(proxies: fetch.Proxies) -> Later { Later { proxies: proxies.clone(), made: std.sync.Mutex.new<Option<std.sync.Shared<Clients>>>(.None) } }
+
+fn Later.close(move l: Later) needs { std.sys.Net, std.sys.Poll } {
+    let Later { made, .. } = l
+    match move std.sync.Mutex.into_inner(move made) { .Some(c) => let_go(move c), .None => {} }
+}
+
+fn let_go(move clients: std.sync.Shared<Clients>) needs { std.sys.Net, std.sys.Poll } { std.sync.Shared.release_with(move clients, { move c => c.close() }) }
+
+fn Later.ask(l: Later, ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { FetchError } {
+    let clients = match move l.clients() { .Ok(c) => move c, .Err(e) => fail .Connect("cannot read the certificates this machine trusts: $e") }
+    defer let_go(move clients)
+    let reply: Result<Reply, FetchError> = clients.with { c => try c.ask(ask, at, events) }
+    reply?
+}
+
+fn Later.clients(l: Later) -> Result<std.sync.Shared<Clients>, tls.Error> needs { std.sys.Net, std.sys.Poll, std.sys.TlsRoots } {
+    l.made.with { mut m => try {
+        let kept: Option<std.sync.Shared<Clients>> = match m { .Some(c) => .Some(c.share()), .None => .None }
+        match move kept {
+            .Some(c) => move c,
+            .None => {
+                let c = std.sync.Shared.new(Clients.new(tls.TrustStore.system()?, l.proxies))
+                match move std.mem.replace<Option<std.sync.Shared<Clients>>>(mut m, .Some(c.share())) { .Some(old) => let_go(move old), .None => {} }
+                move c
+            }
+        }
+    } }
+}
+
+fn Clients.ask(c: Clients, ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { FetchError } {
+    match ask.reach {
+        .Anywhere => match ask.agent {
+            .Engine => asked(c.engine, ask, at, events)?,
+            .Browser => asked(c.browser, ask, at, events)?,
+            .Named => asked(c.named, ask, at, events)?,
+        },
+        .Public => asked(c.seeds, ask, at, events)?,
+        .Pictures(_) => asked(c.pictures, ask, at, events)?,
+    }
+}
+
+/// The headers of a request in the order 0.8.1 sends them. The body is asked for packed, and unpacked here, since
+/// a client that hands over a head before its body leaves the packing alone.
+fn headers_of(ask: Ask, referer: Option<str>) -> Vec<fetch.Header> {
+    let out: Vec<fetch.Header> = []
+    let accept = "*/*"
+    if ask.json.is_some() {
+        out.push(fetch.Header { name: "content-type", value: "application/json" })
+        accept = "application/json"
+    }
+    if ask.landing { out.push(fetch.Header { name: "range", value: "bytes=0-0" }) }
+    out.push(fetch.Header { name: "accept", value: accept })
+    out.push(fetch.Header { name: "user-agent", value: ask.agent.text() })
+    out.push(fetch.Header { name: "accept-encoding", value: "gzip,br" })
+    if referer is .Some(from) { out.push(fetch.Header { name: "referer", value: from.clone() }) }
+    out
+}
+
+/// What the head of an answer means for the request.
+@derive(Eq, Show)
+enum Step { Final, Go(std.url.Url), TooMany }
+
+/// What comes after an answer that leads to `next`, the `hops`th redirect of the request. The client follows the
+/// redirects of anything but a picture itself.
+fn step(reach: Reach, next: Option<std.url.Url>, hops: u32) -> Step {
+    let from: PictureFrom = match reach { .Pictures(from) => from.clone(), _ => return .Final }
+    let to: std.url.Url = match next { .Some(to) => to.clone(), .None => return .Final }
+    if hops >= PICTURE_REDIRECTS { return .TooMany }
+    if from.allows(to) { .Go(to) } else { .Final }
+}
+
+fn asked(client: fetch.Client, ask: Ask, at: u64, events: std.sync.Channel<Event>) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { FetchError } {
+    let redirects: fetch.Redirects = match ask.reach { .Anywhere => .Follow { most: 10 }, .Public => .Follow { most: SEED_REDIRECTS - 1 }, .Pictures(_) => .Stop }
+    // A packed body that comes to the cap may be a little larger than it.
+    let limits = fetch.Limits { until: ask.until, cap: ask.cap + ask.cap / 1000 + 65536 }
+    let url = ask.url.clone()
+    let referer: Option<str> = .None
+    let hops: u32 = 0
+    loop {
+        hops += 1
+        let request = fetch.Request {
+            method: if ask.json.is_some() { "POST" } else { "GET" }, url: url.text.clone(), headers: headers_of(ask, referer),
+            body: std.bytes.of_str(ask.json ?? ""), redirects,
+        }
+        let packed: Vec<u8> = []
+        let packing = Packing.Plain
+        let then: Step = .Final
+        let too_large = false
+        let begun = false
+        let got: Result<fetch.Reply, fetch.Error> = try {
+            client.stream(request, limits) { reply, part =>
+                if begun {
+                    packed.push_bytes(part)
+                    packing != Packing.Plain || packed.len() <= ask.cap
+                } else {
+                    begun = true
+                    then = step(ask.reach, reply.next(), hops)
+                    if then is .Final { let _ = events.send(.Head { at, status: reply.status }) }
+                    packing = Packing.of(reply)
+                    too_large = !ask.landing && reply.is_success() && packing == Packing.Plain && length_of(reply) > ask.cap
+                    reply.is_success() && !ask.landing && !too_large
+                }
+            }?
+        }
+        let reply: fetch.Reply = match got { .Ok(r) => r.clone(), .Err(e) => fail failure_of(e, ask.cap) }
+        match then {
+            .TooMany => fail FetchError.Connect("error following redirect: too many redirects"),
+            .Go(to) => {
+                if url.scheme == "http" || to.scheme == "https" { referer = .Some(bare(url)) }
+                url = to.clone()
+            }
+            .Final => {
+                if too_large { fail FetchError.TooLarge(ask.cap) }
+                // Without a redirect it is where it was asked, down to what a request leaves out.
+                let landed = if reply.url.text == bare(url) { url.clone() } else { reply.url.clone() }
+                // A body that was not packed is there already.
+                let body = if packing == Packing.Plain && packed.len() <= ask.cap { packed.clone() } else { unpacked(packing, packed, ask.cap)? }
+                return Reply { status: reply.status, url: landed, body }
+            }
+        }
+    }
+}
+
+fn length_of(r: fetch.Reply) -> u64 { match fetch.header(r.headers, "content-length") { .Some(n) => std.text.parse_u64(n) ?? 0, .None => 0 } }
+
+/// `url` without its user and its fragment, as a request names it.
+fn bare(url: std.url.Url) -> str {
+    let host = match url.port { .Some(port) => "${url.host}:$port", .None => url.host.clone() }
+    let query = match url.query { .Some(q) => "?$q", .None => "" }
+    "${url.scheme}://$host${url.path}$query"
+}
+
+fn failure_of(e: fetch.Error, cap: u64) -> FetchError {
+    match e {
+        .Timeout | .Cancelled => .Timeout(0),
+        .TooLarge { .. } => .TooLarge(cap),
+        .Connect { fault } => .Connect(fault.reason()),
+        .Decode { fault } => .Decode(fault.reason()),
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Packing { Plain, Gzip, Brotli }
+
+/// How the body of `r` is packed. A packing that was not asked for passes as it is.
+fn Packing.of(r: fetch.Reply) -> Packing { match fetch.header(r.headers, "content-encoding") ?? "" { "gzip" => .Gzip, "br" => .Brotli, _ => .Plain } }
+
+/// Bytes one step of gzip may unpack, so that a small body cannot fill the memory.
+const GZIP_STEP: u64 = 262144
+
+/// A whole body as it was before it was packed, which may come to `cap` bytes. A packed body of nothing is empty.
+fn unpacked(packing: Packing, packed: [u8], cap: u64) -> Vec<u8> fails { FetchError } {
+    if packed.len == 0 { return [] }
+    match packing {
+        .Plain => if packed.len > cap { fail FetchError.TooLarge(cap) } else { std.slice.to_vec(packed) },
+        .Gzip => gunzipped(packed, cap)?,
+        .Brotli => brotli.decompress(packed, cap) catch { e => fail match e {
+            .OutputTooLarge => FetchError.TooLarge(cap),
+            .Truncated => undecodable("reached unexpected EOF"),
+            _ => undecodable("Invalid Data"),
+        } },
+    }
+}
+
+fn undecodable(why: str) -> FetchError { .Decode("error decoding response body: $why") }
+
+fn gunzipped(packed: [u8], cap: u64) -> Vec<u8> fails { FetchError } {
+    let decoder = std.compress.gzip.Decoder.new()
+    let out: Vec<u8> = []
+    let part = packed
+    loop {
+        let made: Result<u64, std.compress.gzip.Error> = try {
+            let (_, n) = if decoder.is_finished() { (0u64, 0u64) } else { decoder.push_bounded(part, GZIP_STEP, mut out)? }
+            n
+        }
+        part = b""
+        if out.len() > cap { fail FetchError.TooLarge(cap) }
+        match made {
+            .Ok(n) => if n == 0 { break },
+            // What follows a whole stream only ends it.
+            .Err(e) => if e == std.compress.gzip.Error.BadMagic && decoder.bytes_out() > 0 { return out } else { fail undecodable(gzip_text(e)) },
+        }
+    }
+    while !decoder.is_finished() {
+        let ended: Result<(), std.compress.gzip.Error> = try { let _ = decoder.finish_bounded(GZIP_STEP, mut out)? }
+        if out.len() > cap { fail FetchError.TooLarge(cap) }
+        if ended is .Err(e) { if e == std.compress.gzip.Error.BadMagic && decoder.bytes_out() > 0 { return out } else { fail undecodable(gzip_text(e)) } }
+    }
+    out
+}
+
+fn gzip_text(e: std.compress.gzip.Error) -> str {
+    match e { .BadMagic => "Invalid gzip header", .Truncated => "unexpected end of file", .ChecksumMismatch => "corrupt gzip stream does not have a matching checksum", _ => "corrupt deflate stream" }
+}

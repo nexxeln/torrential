@@ -1,0 +1,43 @@
+/// How devices outside the home reach the engine: `server` and `public_address` in config.yaml.
+namespace daemon
+
+@derive(Eq, Show)
+pub struct Exposure {
+    /// `server: true`: the engine listens on the network with nothing paired, and lets a paired device in by
+    /// whatever address it uses.
+    pub server: bool = false
+    /// `public_address`, which pairing links and QR codes use.
+    pub public_address: Option<PublicAddress> = .None
+}
+
+/// Whether a request that names `host` came through the HTTPS public address, so the device cookie it gets
+/// must say `Secure`.
+pub fn Exposure.secure(e: Exposure, host: Option<str>) -> bool {
+    match e.public_address {
+        .Some(public) => match host { .Some(host) => public.https && host == public.host, .None => false },
+        .None => false,
+    }
+}
+
+/// Where devices reach the engine from outside the home, such as `https://tv.example.com` with a reverse
+/// proxy in front, or `http://box.tailnet.ts.net:47919`.
+@derive(Eq, Show)
+pub struct PublicAddress {
+    /// The scheme, host and any port, with no slash after them.
+    pub origin: str
+    /// What a browser sends as `Host` there, lowercased.
+    pub host: str
+    pub https: bool
+}
+
+/// An HTTP or HTTPS origin, with no path, query or user name.
+pub fn PublicAddress.parse(text: str) -> Option<PublicAddress> {
+    // `std.url` does not map the case of letters beyond ASCII in a host, and nothing here has a case to keep.
+    let read: Option<std.url.Url> = try std.url.parse(core.text.lower_each(core.text.trim(text)))
+    let url = match read { .Some(url) => url, .None => return .None }
+    let https = match url.scheme { "https" => true, "http" => false, _ => return .None }
+    let bare = url.username().is_empty() && url.password().is_empty() && url.path == "/" && url.query.is_none() && url.fragment.is_none()
+    if !bare || url.host.is_empty() { return .None }
+    let host = match url.port { .Some(port) => "${url.host}:$port", .None => url.host.clone() }
+    .Some(PublicAddress { origin: "${url.scheme}://$host", host, https })
+}

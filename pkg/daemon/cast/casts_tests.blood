@@ -1,0 +1,148 @@
+namespace daemon.cast
+
+fn at(path: str, address: str) -> std.url.Url fails { std.NotFound } {
+    let url: Option<std.url.Url> = try std.url.parse("http://$address:1876$path")
+    url.get()?
+}
+
+/// A TV with the UDN `udn` that answered a search from `address`.
+fn known(udn: str, address: str) -> Known fails { std.NotFound } {
+    let description = daemon.cast.upnp.Description {
+        udn: udn.clone(), name: "LG TV", rendering: .None, connection: .None,
+        transport: daemon.cast.upnp.Service { kind: "urn:schemas-upnp-org:service:AVTransport:1", control: at("/AVTransport", address)? },
+    }
+    Known { renderer: daemon.cast.upnp.Renderer.new(description, address, []), location: at("/", address)?.text }
+}
+
+fn listed(s: State) -> Vec<str> { ["${tv.id} ${tv.name} ${tv.address}" for tv in s.named()] }
+
+fn chosen(s: State, wanted: str) -> str {
+    let got: Result<daemon.cast.upnp.Renderer, core.Error> = try s.choose(.Some(wanted.clone()))
+    match got { .Ok(r) => r.tv.address.clone(), .Err(e) => "${e.line()} (${e.hint ?? ""})" }
+}
+
+test "a device that copies a TV's UDN from another address is listed as another TV" {
+    let s = State {}
+    s.found([known("uuid:lg", "192.168.1.40")?], 0)
+    s.found([known("uuid:lg", "192.168.1.40")?, known("uuid:lg", "192.168.1.66")?], 1)
+    assert listed(s) == ["uuid:lg@192.168.1.40 LG TV 192.168.1.40", "uuid:lg@192.168.1.66 LG TV 192.168.1.66"]
+    assert chosen(s, "lg") == "ambiguous_ref: 2 TVs answered: LG TV at 192.168.1.40, LG TV at 192.168.1.66 (name one with --tv, by its address if they share a name)"
+    assert chosen(s, "192.168.1.66") == "192.168.1.66" && chosen(s, "uuid:lg@192.168.1.40") == "192.168.1.40"
+    assert chosen(s, "sony") == "not_found: no TV named sony answered (run torrential tv to list the TVs on the network)"
+
+    // A TV at a new address is a new entry, and the old ones stay a search.
+    s.found([known("uuid:lg", "192.168.1.41")?], 2)
+    assert listed(s).len() == 3
+    s.found([known("uuid:lg", "192.168.1.41")?], 3)
+    assert listed(s) == ["uuid:lg@192.168.1.41 LG TV 192.168.1.41"]
+}
+
+test "a TV a cast plays on stays listed while it misses searches" {
+    let s = State { current: [("uuid:lg@192.168.1.40", 1)] }
+    s.found([known("uuid:lg", "192.168.1.40")?, known("uuid:sony", "192.168.1.50")?], 0)
+    for i in 1..5u64 { s.found([], i) }
+    assert listed(s) == ["uuid:lg@192.168.1.40 LG TV 192.168.1.40"]
+}
+
+test "a TV is named by its ID, its address or any part of its name" {
+    let id = "uuid:6a3e0b2c@192.168.1.40"
+    let name = "[LG] webOS TV OLED55C1"
+    for wanted in ["uuid:6a3e0b2c@192.168.1.40", "192.168.1.40", "lg", " oled55 "] { assert names_tv(wanted, id, name) }
+    // A UDN alone names any device that claims it, and an address names a TV whole.
+    for wanted in ["uuid:6a3e0b2c", "192.168.1.4", "samsung", "  "] { assert !names_tv(wanted, id, name) }
+}
+
+test "a TV gets the DLNA headers, and Samsung its subtitle" {
+    let video = Dlna { mime: "video/x-mkv", caption: .Some("http://192.168.1.23:47919/cast/9e1d/a.srt"), video: true }
+    assert video.headers() == "transferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\nCaptionInfo.sec: http://192.168.1.23:47919/cast/9e1d/a.srt\r\n"
+    let subtitle = Dlna { mime: "text/srt", caption: .None, video: false }
+    assert subtitle.headers() == "transferMode.dlna.org: Interactive\r\n"
+}
+
+fn held(span: core.Span) -> str fails { core.Error } {
+    match video_of(core.TitleLink { title: core.TitleId.parse("tt0063350")?, span, release: .None }) { .Some(video) => video.text(), .None => "-" }
+}
+
+test "a download made by playing one film or episode names it" {
+    assert held(.Film)? == "tt0063350"
+    assert held(.Episode(core.Episode { season: 3, episode: 5 }))? == "tt0063350:3:5"
+    // A season pack holds many.
+    assert held(.Season(3))? == "-"
+}
+
+test "a TV that does not take the container is refused in a sentence" {
+    let tv = core.Tv { id: "uuid:6a3e", name: "LG TV", address: "192.168.1.40", plays: core.Containers.of([.Mkv, .Mp4]), decodes: .H264, volume: true }
+    let error = refused(tv, "Night/Night.avi")
+    assert error.message == "LG TV does not play AVI files, only MKV and MP4"
+    assert error.hint == Option.Some("play it here, or choose a source in a format the TV plays")
+}
+
+fn thirty_two(first: u64) -> Vec<Known> fails { std.NotFound } {
+    let out: Vec<Known> = []
+    for n in first..first + 32 { out.push(known("uuid:$n", "10.0.0.$n")?) }
+    out
+}
+
+test "the list keeps thirty-two TVs, and drops those the last search missed first" {
+    let s = State {}
+    s.found(thirty_two(1)?, 0)
+    s.found(thirty_two(101)?, 1)
+    let tvs = s.named()
+    assert tvs.len() == 32
+    for tv in tvs { assert tv.address.starts_with("10.0.0.1") && tv.address.len() == 10 }
+}
+
+const START: u64 = 1_000 * SECOND
+
+fn after(seconds: u64) -> u64 { START + seconds * SECOND }
+
+fn state(said: str) -> Result<Polled, daemon.cast.upnp.Failed> {
+    .Ok(Polled.read("<u:GetTransportInfoResponse>$said</u:GetTransportInfoResponse>", "", .None))
+}
+
+fn why(c: Contact, seconds: u64) -> str { match c.lost(after(seconds), "LG TV") { .Some(e) => e.message.clone(), .None => "-" } }
+
+test "a cast gives up on a TV that answers its polls without saying what it does" {
+    let contact = Contact { played: true, ..Contact.new(START) }
+    contact.heard(after(1), state(""))
+    contact.heard(after(2), state("<CurrentTransportState></CurrentTransportState>"))
+    for second in 3..61u64 { contact.heard(after(second), state("<CurrentTransportState>WARMING_UP</CurrentTransportState>")) }
+    assert why(contact, 60) == "LG TV stopped saying what it plays"
+
+    let contact = Contact { played: true, ..Contact.new(START) }
+    contact.heard(after(30), state("<CurrentTransportState>PLAYING</CurrentTransportState>"))
+    contact.heard(after(80), state(""))
+    // PLAYING says what it does.
+    assert why(contact, 89) == "-" && why(contact, 90) == "LG TV stopped saying what it plays"
+}
+
+test "a cast gives up on a TV that stops answering, fails every poll, or never plays" {
+    let silent = Contact.new(START)
+    assert why(silent, 14) == "-" && why(silent, 15) == "LG TV stopped answering"
+
+    // A fault is an answer.
+    let faulting = Contact { played: true, answered: after(59), ..Contact.new(START) }
+    assert why(faulting, 59) == "-"
+    faulting.answered = after(60)
+    assert why(faulting, 60) == "LG TV stopped saying what it plays"
+
+    let loading = Contact { answered: after(89), said: after(89), ..Contact.new(START) }
+    assert why(loading, 89) == "-" && why(loading, 90) == "LG TV took the video but did not start playing it"
+    loading.played = true
+    assert why(loading, 90) == "-"
+}
+
+test "a cast shows where it resumes until the TV gets there or has had half a minute to" {
+    let due = Resume.new(2_473.0)
+    // The TV has not taken the seek yet.
+    assert !due.over(.None, after(0)) && !due.over(.Some(1.0), after(120))
+    let taken = Resume { at: 2_473.0, seek: .Taken { at: after(10) } }
+    assert !taken.over(.Some(1.0), after(39)) && !taken.over(.Some(2_472.0), after(39))
+    // A TV that took the seek and stayed at the top is done too.
+    assert taken.over(.Some(2_473.0), after(11)) && taken.over(.Some(1.0), after(40))
+}
+
+test "numbers are written as Rust writes them" {
+    let cases: Vec<(f64, str)> = [(9_000.0, "9000"), (0.5, "0.5"), (-1.0, "-1"), (1.0e21, "1000000000000000000000"), (1.5e-7, "0.00000015"), (0.1 + 0.2, "0.30000000000000004"), (0.0, "0"), (12.25, "12.25")]
+    for c in cases { assert decimal(c.0) == c.1 }
+}

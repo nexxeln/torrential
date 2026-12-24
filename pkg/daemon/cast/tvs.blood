@@ -1,0 +1,100 @@
+/// The TVs on the home network, by ID, so a device that copies a TV's UDN from another address is another TV.
+namespace daemon.cast
+
+/// A TV that misses this many searches in a row leaves the list.
+const MISSES: u8 = 2
+
+struct Known { renderer: daemon.cast.upnp.Renderer, location: str, missed: u8 = 0 }
+
+/// Takes in the renderers one search found. A TV that misses `MISSES` searches in a row leaves the list, unless a
+/// cast plays on it, and one that missed the last search leaves to keep the list to `ssdp.MOST`.
+fn State.found(mut s: State, seen: Vec<Known>, now: u64) {
+    let kept: Vec<Known> = []
+    for known in s.tvs {
+        // The one seen last stands.
+        if (seen.any { k => k.renderer.tv.id == known.renderer.tv.id }) { continue }
+        let missed = known.missed.saturating_add(1)
+        if missed < MISSES || s.plays_on(known.renderer.tv.id) { kept.push(Known { missed, ..known.clone() }) }
+    }
+    for i in 0..seen.len() {
+        let id = seen[i].renderer.tv.id.clone()
+        let later = false
+        for j in i + 1..seen.len() { later = later || seen[j].renderer.tv.id == id }
+        if !later { kept.push(seen[i].clone()) }
+    }
+    kept.sort_by { a, b => std.text.cmp(a.renderer.tv.id, b.renderer.tv.id) }
+    let i = kept.len()
+    while i > 0 && kept.len() > daemon.cast.ssdp.MOST {
+        i -= 1
+        if kept[i].missed > 0 && !s.plays_on(kept[i].renderer.tv.id) { let _: Option<Known> = try kept.remove(i) }
+    }
+    s.tvs = kept
+    s.searched = .Some(now)
+}
+
+/// Whether a cast is listed for the TV with this ID.
+fn State.plays_on(s: State, id: str) -> bool { s.current.any { c => c.0 == id } }
+
+/// The TVs by name.
+fn State.named(s: State) -> Vec<core.Tv> {
+    let tvs = [k.renderer.tv.clone() for k in s.tvs]
+    tvs.sort_by { a, b => if a.name == b.name { std.text.cmp(a.id, b.id) } else { std.text.cmp(a.name, b.name) } }
+    tvs
+}
+
+/// The TV `wanted` names by its ID or a part of its name, or the only TV on the network.
+fn State.choose(s: State, wanted: Option<str>) -> daemon.cast.upnp.Renderer fails { core.Error } {
+    let found: Vec<daemon.cast.upnp.Renderer> = []
+    for k in s.tvs {
+        let tv = k.renderer.tv
+        let named = match wanted { .Some(wanted) => names_tv(wanted, tv.id, tv.name), .None => true }
+        if named { found.push(k.renderer.clone()) }
+    }
+    if found.len() == 1 { return found[0].clone() }
+    if found.is_empty() {
+        match wanted {
+            .None => fail core.Error.new(.NotFound, "no TV answered on the home network")
+                .hinted("check that the TV is on and on the same network as the computer running torrential, and that its DLNA or media sharing setting is on")
+            .Some(wanted) => fail core.Error.new(.NotFound, "no TV named $wanted answered")
+                .hinted("run torrential tv to list the TVs on the network").then("torrential tv")
+        }
+    }
+    let names = [at_address(r.tv.name, r.tv.id) for r in found]
+    fail core.Error.new(.AmbiguousRef, "${names.len()} TVs answered: ${core.text.join(names, ", ")}").hinted("name one with --tv, by its address if they share a name")
+}
+
+/// Whether `wanted` is the TV's ID or address, or a part of its name in any case.
+fn names_tv(wanted: str, id: str, name: str) -> bool {
+    let wanted = core.text.trim(wanted)
+    !wanted.is_empty() && (id == wanted || address(id) == wanted || core.text.lower(name).contains(core.text.lower(wanted)))
+}
+
+/// The address in a TV's ID, which is its UDN and its address.
+fn address(id: str) -> str { match core.text.rsplit_once(id, "@") { .Some(p) => p.1, .None => "" } }
+
+/// A TV's name with its address, which tells apart two TVs of the same name.
+fn at_address(name: str, id: str) -> str { "$name at ${address(id)}" }
+
+/// The renderer that answered a search, with what its ConnectionManager says it plays. None for a device that is not
+/// one, or does not answer.
+fn renderer(heard: daemon.cast.ssdp.Heard) -> Option<daemon.cast.upnp.Renderer> needs { Lan, std.sys.Clock } {
+    let got: Option<Answer> = try Lan.ask(Ask { url: heard.location.text.clone(), until: std.sys.Clock.now() + DESCRIBE_WITHIN })
+    let answer = got?
+    if answer.status < 200 || answer.status > 299 { return .None }
+    let description = daemon.cast.upnp.describe(std.text.from_utf8_lossy(answer.body), heard.location, heard.from)?
+    let sink: Vec<daemon.cast.upnp.Takes> = []
+    if description.connection is .Some(connection) {
+        let said: Option<str> = try daemon.cast.upnp.call(connection, "GetProtocolInfo", [], description.name)
+        if said is .Some(said) { sink = daemon.cast.upnp.sink(daemon.cast.xml.text(said, "Sink") ?? "") }
+    }
+    .Some(daemon.cast.upnp.Renderer.new(description, heard.from.text(), sink))
+}
+
+/// Who a title play for `tv` ranks for. A TV says what it decodes but not its screen, and 1080p plays well on any TV.
+pub fn player(tv: core.Tv) -> core.Player { .Device(core.Viewer { screen: .P1080, playback: tv.decodes }) }
+
+fn refused(tv: core.Tv, path: str) -> core.Error {
+    let plays = [daemon.cast.upnp.ascii_upper(c.name()) for c in tv.plays.list()]
+    core.Error.new(.Usage, "${tv.name} does not play ${daemon.cast.upnp.ascii_upper(core.extension(path))} files, only ${core.text.join(plays, " and ")}")
+        .hinted("play it here, or choose a source in a format the TV plays")
+}

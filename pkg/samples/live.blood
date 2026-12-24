@@ -1,0 +1,31 @@
+/// Searches the live sources for "ubuntu" over the network and prints what each answered.
+namespace samples.live
+
+pub fn run() -> bool needs { search.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { core.Error } {
+    let s = search.Search.new(search.SearchConfig {}, search.ResultCache.new())?
+    let got: Result<core.SearchResult, core.Error> = try { samples.searched(s, core.SearchQuery.new("ubuntu"))? }
+    search.ResultCache.close(search.Search.close(move s))
+    let result: core.SearchResult = match got { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
+
+    samples.say("${samples.left("SOURCE", 18)} ${samples.left("OUTCOME", 14)} ${samples.right("RESULTS", 7)} ${samples.right("ELAPSED", 8)}")
+    let answered: u64 = 0
+    for report in result.sources {
+        let (outcome, results) = match report.outcome {
+            .Ok { results } => ("ok", "$results"),
+            .Cached { results } => ("cached", "$results"),
+            other => (core.text.after("$other", "Outcome.") ?? "$other", "-"),
+        }
+        if report.outcome is .Ok { results } { if results > 0 { answered += 1 } }
+        samples.say("${samples.left(report.source, 18)} ${samples.left(outcome, 14)} ${samples.right(results, 7)} ${samples.right("${report.elapsed_ms}", 6)}ms")
+    }
+    samples.say("# ${result.releases.len()} of ${result.total} results in ${result.elapsed_ms} ms")
+    for r in result.releases {
+        let flags: Vec<str> = [core.codec.word(f) for f in r.flags]
+        let seeders = match r.seeders { .Some(n) => "$n", .None => "-" }
+        samples.say("${r.id.text()[0..8]}\t$seeders\t${core.text.join(r.sources, "+")}\t${core.text.join(flags, ",")}\t${r.name}")
+    }
+
+    if answered < 4 { samples.complain("fewer than four sources returned results") }
+    if result.elapsed_ms > 6200 { samples.complain("took ${result.elapsed_ms} ms") }
+    answered >= 4 && result.elapsed_ms <= 6200
+}

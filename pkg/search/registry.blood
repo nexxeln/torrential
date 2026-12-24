@@ -1,0 +1,155 @@
+/// The sources a search may use: the built-in ones, and the Torznab indexers the person added.
+namespace search
+
+@derive(Copy, Eq, Show)
+enum Adapter { Archlinux, Ubuntu, Debian, ArchiveOrg, AcademicTorrents, Knaben, Apibay, Nyaa, Torznab }
+
+struct Builtin {
+    name: str
+    lawful: bool
+    /// It can list films and series, so a title's search asks it.
+    video: bool
+    base: str
+    adapter: Adapter
+}
+
+const BUILTINS: u64 = 8
+
+/// The built-in sources by authority, the lowest first. A release that several sources list takes its name, size
+/// and links from the one with the least, and their reports are listed in this order.
+fn builtin_at(authority: u64) -> Builtin {
+    match authority {
+        0 => Builtin { name: "archlinux", lawful: true, video: false, base: "https://archlinux.org/", adapter: .Archlinux },
+        1 => Builtin { name: "ubuntu", lawful: true, video: false, base: "https://releases.ubuntu.com/", adapter: .Ubuntu },
+        2 => Builtin { name: "debian", lawful: true, video: false, base: "https://cdimage.debian.org/", adapter: .Debian },
+        3 => Builtin { name: "archive.org", lawful: true, video: true, base: "https://archive.org/", adapter: .ArchiveOrg },
+        4 => Builtin { name: "academictorrents", lawful: true, video: false, base: "https://academictorrents.com/", adapter: .AcademicTorrents },
+        5 => Builtin { name: "knaben", lawful: false, video: true, base: "https://api.knaben.org/", adapter: .Knaben },
+        6 => Builtin { name: "apibay", lawful: false, video: true, base: "https://apibay.org/", adapter: .Apibay },
+        _ => Builtin { name: "nyaa", lawful: false, video: true, base: "https://nyaa.si/", adapter: .Nyaa },
+    }
+}
+
+@derive(Eq, Show)
+struct Source {
+    meta: SourceMeta
+    /// It can list films and series. A Torznab indexer is assumed to.
+    video: bool
+    base: std.url.Url
+    adapter: Adapter
+    /// Only a Torznab indexer has one.
+    api_key: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct SourceInfo {
+    pub name: str
+    /// A catalog of content its publishers share, ranked ahead of general indexes.
+    pub lawful: bool
+}
+
+@derive(Eq, Show)
+struct Registry { enabled: Vec<Source>, disabled: Vec<str> }
+
+/// Whether a built-in source is named `name`.
+pub fn builtin(name: str) -> bool {
+    for i in 0..BUILTINS { if builtin_at(i).name == name { return true } }
+    false
+}
+
+/// Whether the built-in source named `name` is a lawful catalog. A Torznab indexer never is.
+pub fn lawful(name: str) -> bool {
+    for i in 0..BUILTINS { if builtin_at(i).name == name { return builtin_at(i).lawful } }
+    false
+}
+
+fn config_error(message: str) -> core.Error { core.Error.new(.Usage, message).hinted("fix the sources section of the torrential config") }
+
+/// `raw` as a base that relative paths join under, with a slash at its end.
+fn base_url(name: str, raw: str) -> std.url.Url fails { core.Error } {
+    let url = web_address(raw) ?? fail config_error("the endpoint for $name must be an http or https URL")
+    if url.path.ends_with("/") { url } else { with_path(url, "${url.path}/") }
+}
+
+fn web_address(raw: str) -> Option<std.url.Url> {
+    let url = parse_url(raw) ?? return .None
+    if is_http(url) { .Some(url) } else { .None }
+}
+
+fn is_source_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = std.text.byte(name, i)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' && b != '_' && b != '.' { return false }
+    }
+    !name.is_empty()
+}
+
+fn Registry.new(config: SearchConfig) -> Registry fails { core.Error } {
+    let named: Vec<str> = config.endpoints.keys()
+    named.sort_by({ a, b => std.text.cmp(a, b) })
+    for name in named { if !builtin(name) { fail config_error("endpoints names an unknown source ${core.text.quoted(name)}") } }
+    let all: Vec<Source> = []
+    for i in 0..BUILTINS {
+        let row = builtin_at(i)
+        let base = base_url(row.name, config.endpoints.get(row.name) ?? row.base.clone())?
+        all.push(Source { meta: SourceMeta { name: row.name.clone(), authority: i.to_u16(), lawful: row.lawful, public: true }, video: row.video, base, adapter: row.adapter })
+    }
+    for i in 0..config.torznab.len() {
+        let t = config.torznab[i].clone()
+        let shown = core.text.quoted(t.name)
+        if !is_source_name(t.name) { fail config_error("torznab source name $shown must be lowercase letters, digits, '-', '_', or '.'") }
+        if all.any({ s => s.meta.name == t.name }) { fail config_error("source name $shown is used twice") }
+        let base = web_address(t.url) ?? fail config_error("torznab source $shown needs an http or https URL")
+        let authority: u16 = if BUILTINS + i > 0xFFFF { 0xFFFF } else { (BUILTINS + i).to_u16() }
+        all.push(Source { meta: SourceMeta { name: t.name.clone(), authority, lawful: false, public: false }, video: true, base, adapter: .Torznab, api_key: t.api_key.clone() })
+    }
+    for name in config.disabled {
+        if !all.any({ s => s.meta.name == name }) { fail config_error("sources.disabled lists an unknown source ${core.text.quoted(name)}") }
+    }
+    Registry { enabled: [s.clone() for s in all if !config.disabled.contains(s.meta.name)], disabled: config.disabled.clone() }
+}
+
+fn Registry.named(r: Registry, name: str) -> Option<Source> {
+    for s in r.enabled { if s.meta.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+/// The sources `names` name, each once, or all of them when it names none.
+fn Registry.select(r: Registry, names: Vec<str>) -> Vec<Source> fails { core.Error } {
+    if names.is_empty() { return r.enabled.clone() }
+    let chosen: Vec<Source> = []
+    for name in names {
+        let wanted = trim(name)
+        let found: Option<Source> = .None
+        for s in r.enabled { if found.is_none() && core.text.eq_ascii_case(s.meta.name, wanted) { found = .Some(s.clone()) } }
+        let source: Source = match found { .Some(s) => s.clone(), .None => fail r.missing(name) }
+        if !chosen.any({ c => c.meta.name == source.meta.name }) { chosen.push(source) }
+    }
+    chosen
+}
+
+fn Registry.missing(r: Registry, name: str) -> core.Error {
+    for off in r.disabled {
+        if core.text.eq_ascii_case(off, trim(name)) {
+            return core.Error.new(.Usage, "source ${core.text.quoted(off)} is disabled").hinted("remove it from sources.disabled in the torrential config")
+        }
+    }
+    let known: Vec<str> = [s.meta.name.clone() for s in r.enabled]
+    core.Error.new(.Usage, "unknown source ${core.text.quoted(name)}").hinted("available sources: ${core.text.join(known, ", ")}")
+}
+
+/// What the answers cached for this source depend on beside the query.
+fn Source.scope(s: Source) -> str { if s.adapter == Adapter.Torznab { torznab.scope(s.base, s.api_key) } else { s.base.text.clone() } }
+
+/// The link at `url` as a later engine keeps it. Only a Torznab source's links are saved.
+fn Source.save_link(s: Source, url: str) -> Option<SavedLink> {
+    if s.adapter == Adapter.Torznab { torznab.save_link(s.meta.name, s.api_key, url) } else { .None }
+}
+
+/// A saved link with the key it needs now.
+fn Source.link(s: Source, saved: SavedLink) -> Option<str> {
+    if s.adapter == Adapter.Torznab { return torznab.link(saved, s.api_key) }
+    if !saved.key_params.is_empty() { return .None }
+    let url = parse_url(saved.url) ?? return .None
+    .Some(url.text.clone())
+}

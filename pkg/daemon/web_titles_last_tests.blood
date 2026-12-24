@@ -1,0 +1,4 @@
+namespace daemon.web
+
+/// The last line the web app gets of a title play that ended as `outcome`.
+pub fn said_last(ctx: daemon.Ctx, outcome: daemon.titles.Outcome) -> str needs { std.sys.Clock } { core.text.trim(std.text.from_utf8_lossy(last(ctx, outcome))).clone() }

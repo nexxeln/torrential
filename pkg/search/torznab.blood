@@ -1,0 +1,108 @@
+/// A Torznab endpoint the user configured: Jackett, Prowlarr, or bitmagnet. Its indexers may be private
+/// trackers, so a row that only links a `.torrent` keeps the link as a locator. Fetching it here could count
+/// as a grab.
+namespace search.torznab
+
+/// The endpoint, and a digest of the key, since another key may see other indexers.
+pub fn scope(endpoint: std.url.Url, api_key: Option<str>) -> str {
+    match api_key {
+        .Some(key) => "${endpoint.text} key:${std.enc.hex_str(search.sha1(std.bytes.of_str(key)))[0..16]}",
+        .None => endpoint.text.clone(),
+    }
+}
+
+/// Where a search for `text` is asked.
+pub fn question(endpoint: std.url.Url, api_key: Option<str>, text: str) -> std.url.Url {
+    let asked = search.with_query(endpoint, [("t", "search"), ("q", text.clone())])
+    match api_key { .Some(key) => search.with_query(asked, [("apikey", key.clone())]), .None => asked }
+}
+
+/// `url` without the query parameters whose value is the key. None when the key is elsewhere in it.
+pub fn save_link(source: str, api_key: Option<str>, url: str) -> Option<search.SavedLink> {
+    let url = search.parse_url(url) ?? return .None
+    let key_params: Vec<str> = []
+    let key = api_key ?? ""
+    if !key.is_empty() {
+        let kept: Vec<str> = []
+        for pair in core.text.split(url.query ?? "", "&") {
+            let read = search.query_pairs(pair)
+            if !read.is_empty() && read[0].1 == key { key_params.push(read[0].0.clone()) } else { kept.push(pair.clone()) }
+        }
+        let query = core.text.join(kept, "&")
+        url = search.replace_query(url, if query.is_empty() { .None } else { .Some(query) })
+        let all = search.query_pairs(url.text)
+        for i in 0..all.len() { if all[i].0.contains(key) || all[i].1.contains(key) { return .None } }
+    }
+    .Some(search.SavedLink { source: source.clone(), url: url.text.clone(), key_params })
+}
+
+/// A saved link with the current key back in its parameters.
+pub fn link(saved: search.SavedLink, api_key: Option<str>) -> Option<str> {
+    let url = search.parse_url(saved.url) ?? return .None
+    if !saved.key_params.is_empty() {
+        let key: str = api_key ?? return .None
+        for name in saved.key_params { url = search.with_query(url, [(name.clone(), key.clone())]) }
+    }
+    .Some(url.text.clone())
+}
+
+pub fn parse(body: [u8]) -> Vec<search.Observation> fails { search.Unread } {
+    let out: Vec<search.Observation> = []
+    let known = search.Trackers.new()
+    for item in search.rss.items(body)? { if observation(item, mut known) is .Some(o) { out.push(o) } }
+    out
+}
+
+fn observation(item: search.rss.Item, mut known: search.Trackers) -> Option<search.Observation> {
+    let links: Vec<str> = []
+    if item.enclosure is .Some(url) { links.push(url.clone()) }
+    if item.get("link") is .Some(url) { links.push(url) }
+    let magnet: Option<search.Magnet> = match item.attr("magneturl") { .Some(m) => known.magnet(m), .None => .None }
+    let torrent_url: Option<str> = .None
+    for link in links {
+        if magnet.is_none() { magnet = known.magnet(link) }
+        if torrent_url.is_none() { torrent_url = search.web_url(link) }
+    }
+    let named: Option<core.InfoHash> = match item.attr("infohash") { .Some(h) => search.infohash(h), .None => .None }
+    let hash: Option<core.InfoHash> = if named.is_some() { named } else { match magnet { .Some(m) => .Some(m.hash), .None => .None } }
+    let identity: search.Identity = match hash {
+        .Some(hash) => .Hash { hash, torrent_url },
+        .None => match torrent_url { .Some(url) => .Locator { torrent_url: url }, .None => return .None },
+    }
+    let ids: Vec<u32> = []
+    for c in item.attrs("category") { if core.text.parse_u32(search.trim(c)) is .Some(id) { ids.push(id) } }
+    for c in item.all("category") { if core.text.parse_u32(search.trim(c)) is .Some(id) { ids.push(id) } }
+    let o = search.Observation.new(identity, item.get("title") ?? return .None) ?? return .None
+    o.flag(.Adult, ids.any { id => id >= 6000 && id < 7000 })
+    let seeders = count(item, "seeders")
+    // Torznab's `peers` counts seeders and leechers together.
+    let leechers = count(item, "leechers")
+    if leechers.is_none() {
+        if count(item, "peers") is .Some(p) { if seeders is .Some(s) { if p >= s { leechers = .Some(p - s) } } }
+    }
+    o.peers = search.Peers.new(seeders, leechers)
+    let size: Option<str> = item.attr("size")
+    if size.is_none() { size = item.get("size") }
+    o.size = match size { .Some(s) => core.text.parse_u64(search.trim(s)), .None => .None }
+    o.published = match item.get("pubDate") { .Some(d) => search.dates.rfc2822(d), .None => .None }
+    for id in ids { if o.category.is_none() { o.category = category(id) } }
+    o.trackers = match magnet { .Some(m) => m.trackers.clone(), .None => [] }
+    o.info_url = match item.get("comments") { .Some(c) => search.web_url(c), .None => .None }
+    .Some(o)
+}
+
+fn count(item: search.rss.Item, name: str) -> Option<u32> { match item.attr(name) { .Some(n) => search.count(n), .None => .None } }
+
+/// Newznab's standard categories. Indexer-specific IDs (100000 and up) are skipped.
+fn category(id: u32) -> Option<core.Category> {
+    if id == 4050 { return .Some(.Game) }
+    match id / 1000 {
+        1 => .Some(.Game),
+        2 | 5 | 6 => .Some(.Video),
+        3 => .Some(.Audio),
+        4 => .Some(.Software),
+        7 => .Some(.Book),
+        8 => .Some(.Other),
+        _ => .None,
+    }
+}

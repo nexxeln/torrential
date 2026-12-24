@@ -1,0 +1,232 @@
+/// Files of downloads, sent as they arrive.
+namespace daemon.http
+
+const CHUNK: u64 = 1_048_576
+/// How much is read at once for a player that has kept the engine waiting, which takes little at a time and may leave the rest,
+/// until it has taken `KEEPS_UP` without a wait in the hall.
+const MORSEL: u64 = 262_144
+const KEEPS_UP: u64 = 4 * CHUNK
+const POLL: u64 = 100_000_000
+const STALL: u64 = 300 * daemon.SECOND
+/// How often an answer measures how far the film on disk runs ahead of its player.
+const MEASURE_EVERY: u64 = daemon.SECOND
+
+/// What the engine has written of a file at an offset.
+@derive(Copy, Eq, Show)
+enum Arrived {
+    /// This many bytes from the offset on, at least one.
+    Bytes(u64),
+    /// The whole download is done, which takes it out of the engine, so every byte is on disk.
+    Done,
+    NotYet,
+}
+
+/// Asks the engine for the pieces under a range of a file, and answers what is there of it now.
+fn arrived(ctx: daemon.Ctx, id: core.TorrentId, file: u32, offset: u64, length: u64, reader: u64 = 0) -> Arrived fails { core.Error } {
+    let have: Option<daemon.Said> = ctx.hub.with { h => try h.ask_engine(.WantRange { id, file, offset, length, reader }) }
+    if have is .Some(.Have(bytes)) { if bytes > 0 { return .Bytes(bytes) } }
+    if ctx.stream_file(id, file)?.complete { .Done } else { .NotYet }
+}
+
+/// Bytes `start..end` of a download's file, waiting for the pieces that hold them. Fails with why they cannot be read.
+pub fn read(ctx: daemon.Ctx, id: core.TorrentId, index: u32, file: daemon.StreamFile, start: u64, end: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Unread } {
+    let last = std.num.min<u64>(end, file.size)
+    if last <= start { return [] }
+    let (offset, complete, since) = (start, file.complete, std.sys.Clock.now())
+    while offset < last && !complete {
+        match (try arrived(ctx, id, index, offset, std.num.min<u64>(CHUNK, last - offset))) {
+            .Ok(.Bytes(bytes)) => { offset += bytes; since = std.sys.Clock.now() },
+            .Ok(.Done) => complete = true,
+            .Ok(.NotYet) => {
+                if std.sys.Clock.now() - since >= STALL { fail Unread { why: "timed out" } }
+                let slept: Option<()> = try std.tasks.sleep(std.time.nanos(POLL))
+                if slept.is_none() { fail Unread { why: "the request was given up" } }
+            }
+            .Err(e) => fail Unread { why: e.message.clone() },
+        }
+    }
+    try {
+        let fd = std.sys.Fs.open(file.path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_exact_at(fd, start, last - start)?
+    } catch { e => fail Unread { why: daemon.files.why(e) } }
+}
+
+/// Why bytes of a download's file cannot be read.
+@derive(Eq, Show)
+pub struct Unread { pub why: str }
+
+/// One answer that streams part of a file. It holds no task while its player takes nothing, or its bytes have not arrived.
+struct Sending {
+    id: core.TorrentId
+    index: u32
+    path: str
+    size: u64
+    lease: u64
+    /// Every byte of the file is on disk.
+    complete: bool
+    /// When the lead is measured next.
+    due: u64 = 0
+    /// The bytes to send yet.
+    at: u64 = 0
+    end: u64 = 0
+    /// How many of them, from `at` on, are on disk and on their way to the player.
+    ready: u64 = 0
+    /// Since when it waits for the engine to write the bytes at `at`, if it does.
+    since: Option<u64> = .None
+    disk: Option<std.os.Fd> = .None
+    /// The player has kept the engine waiting.
+    slow: bool = false
+}
+
+/// The answer has ended.
+fn Sending.over(move s: Sending, ctx: daemon.Ctx) needs { std.sys.Fs, std.sys.Clock } {
+    let Sending { id, lease, complete, disk, .. } = s
+    ctx.hub.with { h => {
+        h.end_lease(lease)
+        if !complete { h.order(.ReaderGone { id, reader: lease }) }
+    } }
+    match move disk { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+}
+
+/// Sends file `index` of download `id` to a player on this machine, a paired device, or a cast, with the type and headers a TV
+/// playing a cast reads when `dlna` says them. Its lease holds off an update's switch, and none is handed out once the switch
+/// waits for none.
+fn Connection.file(mut c: Connection, ctx: daemon.Ctx, request: Request, id: core.TorrentId, index: u32, dlna: Option<daemon.cast.Dlna>) -> bool needs { Serving } fails { Gone } {
+    match (try ctx.stream(id, index)) {
+        .Err(e) => {
+            if e.code != .DaemonUnavailable { return c.empty(ctx, "404 Not Found", "", request.keep_alive)? }
+            let message: [u8] = e.message
+            c.send(ctx, "503 Service Unavailable", "text/plain; charset=utf-8", "Retry-After: 5\r\n", message, request)?
+        }
+        .Ok(streaming) => {
+            let (file, lease) = streaming
+            let s = Sending { id, index, path: file.path.clone(), size: file.size, lease, complete: file.complete }
+            let keep: Result<bool, Gone> = try c.file_as(ctx, request, mut s, dlna)
+            if keep is .Ok(_) && s.at < s.end { c.keep_sending(ctx, move s) } else { s.over(ctx) }
+            keep?
+        }
+    }
+}
+
+/// Answers with the head, and has `s` say which bytes follow it.
+fn Connection.file_as(mut c: Connection, ctx: daemon.Ctx, request: Request, mut s: Sending, dlna: Option<daemon.cast.Dlna>) -> bool needs { Serving } fails { Gone } {
+    let keep = request.keep_alive
+    let (status, start, end, extra): (str, u64, u64, str) = match range(request.range, s.size) {
+        .Unsatisfiable => return c.empty(ctx, "416 Range Not Satisfiable", "Content-Range: bytes */${s.size}\r\n", keep)?,
+        .Part(start, end) => ("206 Partial Content", start, end, "Content-Range: bytes $start-${end - 1}/${s.size}\r\n"),
+        .Whole => ("200 OK", 0, s.size, ""),
+    }
+    let (kind, headers): (str, str) = match dlna { .Some(d) => (d.mime.clone(), d.headers()), .None => (content_type(s.path), "") }
+    // A torrent's infohash fixes every byte of its files, so this tag never names other bytes, and a browser that keeps it can
+    // resume a cut download.
+    let tag = "ETag: \"${s.id.hex()}-${s.index}\"\r\n"
+    let close = if keep { "" } else { "Connection: close\r\n" }
+    let head: [u8] = "HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${end - start}\r\nAccept-Ranges: bytes\r\n$tag$NOSNIFF$extra$headers$close\r\n"
+    c.finish(ctx, head, head[0..0])?
+    if request.method != .Head { s.at = start; s.end = end }
+    keep
+}
+
+fn Connection.keep_sending(mut c: Connection, ctx: daemon.Ctx, move s: Sending) needs { std.sys.Fs, std.sys.Clock } {
+    match move std.mem.replace<Option<Sending>>(mut c.sending, .Some(s)) { .Some(old) => old.over(ctx), .None => {} }
+}
+
+/// Goes on sending the file, and says what to wait for in the hall. None once all of it is sent.
+fn Connection.send_on(mut c: Connection, ctx: daemon.Ctx) -> Option<Pause> needs { Serving } fails { Gone } {
+    match move std.mem.replace<Option<Sending>>(mut c.sending, .None) {
+        .None => .None,
+        .Some(s) => {
+            let got: Result<Option<Pause>, Gone> = try c.send_some(ctx, mut s)
+            if got is .Ok(.Some(_)) { c.keep_sending(ctx, move s) } else { s.over(ctx) }
+            got?
+        }
+    }
+}
+
+fn Connection.send_some(mut c: Connection, ctx: daemon.Ctx, mut s: Sending) -> Option<Pause> needs { Serving } fails { Gone } {
+    if c.late && s.ready > 0 {
+        s.measure(ctx)
+        return .Some(.Wait { writing: true, until: s.due })
+    }
+    let (chunk, began) = (std.bytes.Bytes.new(), s.at)
+    while s.at < s.end {
+        if s.at - began >= KEEPS_UP { s.slow = false }
+        if s.ready == 0 {
+            if !s.arrive(ctx)? {
+                // A player that seeks closes this connection and opens another.
+                c.look(ctx)?
+                return .Some(.Wait { writing: false, until: std.sys.Clock.now() + POLL })
+            }
+            ctx.hub.with { h => h.leases.writing(s.lease, s.at, std.sys.Clock.now()) }
+        }
+        s.load(mut chunk)?
+        let (from, until): (u64, u64) = (0, std.sys.Clock.now() + PATIENCE)
+        while from < chunk.len() {
+            let sent = c.push(chunk.view_range(from, chunk.len()), chunk.view_range(0, 0))?
+            from += sent
+            s.at += sent
+            s.ready -= sent
+            s.measure(ctx)
+            if sent > 0 { until = std.sys.Clock.now() + PATIENCE; continue }
+            if std.sys.Clock.now() >= until { s.slow = true; return .Some(.Wait { writing: true, until: s.due }) }
+            c.wait_to_send(ctx, std.num.min<u64>(until, s.due))?
+        }
+    }
+    .None
+}
+
+/// Whether the engine has written bytes at `at`, and then `ready` says how many. It fails after `STALL` without any.
+fn Sending.arrive(mut s: Sending, ctx: daemon.Ctx) -> bool needs { std.sys.Clock } fails { Gone } {
+    let length = std.num.min<u64>(CHUNK, s.end - s.at)
+    let since: u64 = match s.since {
+        .Some(since) => since,
+        .None => {
+            ctx.hub.with { h => h.leases.waiting(s.lease, s.at) }
+            std.sys.Clock.now()
+        }
+    }
+    s.since = .Some(since)
+    s.measure(ctx)
+    if s.complete {
+        s.ready = length
+    } else {
+        match (try arrived(ctx, s.id, s.index, s.at, length, s.lease)) {
+            .Ok(.Bytes(bytes)) => s.ready = std.num.min<u64>(bytes, length),
+            .Ok(.Done) => { s.complete = true; s.ready = length },
+            .Ok(.NotYet) => if std.sys.Clock.now() - since >= STALL { fail Gone {} } else { return false },
+            .Err(_) => fail Gone {},
+        }
+    }
+    s.since = .None
+    true
+}
+
+/// Reads the first of the bytes that are `ready` into `chunk`.
+fn Sending.load(mut s: Sending, mut chunk: std.bytes.Bytes) needs { std.sys.Fs } fails { Gone } {
+    // The file may only be there once its first bytes are.
+    if s.disk is .None {
+        let opened: Option<std.os.Fd> = try std.sys.Fs.open(s.path, .Read)
+        match move opened {
+            .Some(disk) => match move std.mem.replace<Option<std.os.Fd>>(mut s.disk, .Some(disk)) { .Some(old) => std.sys.Fs.close_quiet(move old), .None => {} },
+            .None => fail Gone {},
+        }
+    }
+    chunk.clear()
+    let length = std.num.min<u64>(s.ready, if s.slow { MORSEL } else { CHUNK })
+    chunk.reserve(length)
+    while chunk.len() < length {
+        let got: Option<u64> = match s.disk { .Some(disk) => try std.sys.Fs.read_at(disk, s.at + chunk.len(), length - chunk.len(), mut chunk), .None => .None }
+        if (got ?? 0) == 0 { fail Gone {} }
+    }
+}
+
+/// Measures the lead when it is time to.
+fn Sending.measure(mut s: Sending, ctx: daemon.Ctx) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < s.due { return }
+    let runtime = ctx.media.runtime(s.id, s.index)
+    ctx.hub.with { h => h.leases.measure(s.lease, h, s.id, s.index, s.size, runtime) }
+    s.due = std.sys.Clock.now() + MEASURE_EVERY
+}

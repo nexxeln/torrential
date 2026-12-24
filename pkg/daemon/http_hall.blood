@@ -1,0 +1,134 @@
+/// Where connections wait while they have nothing to do: for a client's next request, for a player to take more of a file, or for
+/// more of the file to arrive. They wait together at one poller, so a connection costs a task only while it is being answered.
+namespace daemon.http
+
+/// The connections that wait at one poller, each in a row of its own, and until when.
+struct Rows { rows: Vec<Option<Row>>, free: Vec<u64> = [], timers: std.sys.TimerHeap }
+
+struct Row { c: Connection, writing: bool }
+
+/// The tokens below are the listening sockets'.
+const FIRST_ROW: u64 = 16
+
+fn Rows.new() -> Rows { Rows { rows: Vec.new_linear<Option<Row>>(), timers: std.sys.TimerHeap.new() } }
+
+/// Has `c` wait until it can be read, or written with `writing`, or until `until`. It closes when it must or cannot wait.
+fn Rows.sit(mut r: Rows, mut poll: std.sys.Poller, ctx: daemon.Ctx, move c: Connection, writing: bool, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    if c.must_close(ctx) { return c.close(ctx) }
+    let at: u64 = match (try r.free.pop()) { .Ok(at) => at, .Err(_) => { r.rows.push_linear(.None); r.rows.len_linear() - 1 } }
+    let watched: Option<()> = try std.sys.Poll.register_fd(mut poll, c.fd.borrow(), std.sys.Token { raw: FIRST_ROW + at }, interest(writing))
+    if watched.is_none() { r.free.push(at); return c.close(ctx) }
+    r.timers.set(at, if until == NEVER { .None } else { .Some(until) })
+    c.late = false
+    match move std.mem.replace<Option<Row>>(mut r.rows[at], .Some(Row { c, writing })) { .Some(old) => { let Row { c, .. } = old; c.close(ctx) }, .None => {} }
+}
+
+/// Takes the connection in row `at` out, if one waits there.
+fn Rows.leave(mut r: Rows, mut poll: std.sys.Poller, at: u64) -> Option<Connection> needs { std.sys.Poll } {
+    match move std.mem.replace<Option<Row>>(mut r.rows[at], .None) {
+        .Some(row) => {
+            let Row { c, .. } = row
+            let _: Option<()> = try std.sys.Poll.deregister_fd(mut poll, c.fd.borrow())
+            r.timers.set(at, .None)
+            r.free.push(at)
+            .Some(c)
+        }
+        .None => .None,
+    }
+}
+
+/// The row that `e` wakes, and whether that is because its time is up.
+fn Rows.woken(mut r: Rows, e: std.sys.PollEvent) -> Option<(u64, bool)> {
+    if e.token.timer_slot() is .Some(at) { return if r.timers.take_fired(at) { .Some((at, true)) } else { .None } }
+    if e.token == std.sys.WAKE_TOKEN || e.token.raw < FIRST_ROW { return .None }
+    .Some((e.token.raw - FIRST_ROW, false))
+}
+
+/// Takes out the connection that `e` wakes, if it has something to do. One whose request did not come in time closes.
+fn Rows.ready(mut r: Rows, mut poll: std.sys.Poller, ctx: daemon.Ctx, e: std.sys.PollEvent) -> Option<Connection> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let (at, late) = r.woken(e) ?? return .None
+    match move r.leave(mut poll, at) {
+        .Some(c) => {
+            if late && c.sending is .None { c.close(ctx); return .None }
+            c.late = late
+            .Some(c)
+        }
+        .None => .None,
+    }
+}
+
+/// The rows that wait to read.
+fn Rows.reading(r: Rows) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for at in 0..r.rows.len_linear() { if r.rows[at] is .Some(row) { if !row.writing { out.push(at) } } }
+    out
+}
+
+/// Closes the connections that must close now.
+fn Rows.sweep(mut r: Rows, mut poll: std.sys.Poller, ctx: daemon.Ctx) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<u64> = []
+    for at in 0..r.rows.len_linear() { if r.rows[at] is .Some(row) { if row.c.must_close(ctx) { out.push(at) } } }
+    for at in out { match move r.leave(mut poll, at) { .Some(c) => c.close(ctx), .None => {} } }
+}
+
+fn Rows.close(move r: Rows, ctx: daemon.Ctx) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let Rows { rows, .. } = r
+    for row in move rows {
+        match move row { .Some(row) => { let Row { c, .. } = row; c.close(ctx) }, .None => {} }
+    }
+}
+
+/// What the accept loop, its workers and the herald hand one another.
+struct Hall {
+    /// Connections with something to do, in the order they had it.
+    ready: std.sync.Channel<Connection>
+    /// Connections a worker is done with for now, and what each waits for.
+    back: std.sync.Channel<Back>
+    /// Connections on their way to the herald.
+    following: std.sync.Channel<Connection>
+    /// The workers whose task is over.
+    done: std.sync.Mutex<Vec<u64>>
+    /// Rings when there is something in `back` or `done`.
+    bell: daemon.Bell
+    /// Rings when there is something in `following`.
+    streams: daemon.Bell
+}
+
+struct Back { c: Connection, pause: Pause }
+
+fn Hall.new() -> Hall {
+    Hall {
+        ready: std.sync.Channel.unbounded<Connection>(), back: std.sync.Channel.unbounded<Back>(), following: std.sync.Channel.unbounded<Connection>(),
+        done: std.sync.Mutex.new<Vec<u64>>([]), bell: daemon.Bell.new(), streams: daemon.Bell.new(),
+    }
+}
+
+fn Hall.close(move h: Hall, ctx: daemon.Ctx) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let Hall { ready, back, following, done, bell, streams } = h
+    ready.close_drain({ move c => c.close(ctx) })
+    back.close_drain({ move b => let Back { c, .. } = b; c.close(ctx) })
+    following.close_drain({ move c => c.close(ctx) })
+    let _ = std.sync.Mutex.into_inner(move done)
+    bell.close()
+    streams.close()
+}
+
+/// Puts `c` in one of the hall's queues, which take everything until they close.
+fn hand_on<T: ?Discard + std.Portable>(queue: std.sync.Channel<T>, move one: T, close: |move T| -> ()) { match move daemon.hand(queue, move one) { .Some(back) => close(move back), .None => {} } }
+
+/// Serves the connections that are ready, and then its task is over.
+fn work(ctx: daemon.Ctx, hall: Hall, number: u64) needs { Serving } {
+    while move hall.ready.try_recv() is .Ok(c) {
+        let next: Option<Pause> = try c.go(ctx)
+        c.rise()
+        match next ?? .Over {
+            .Over => c.close(ctx),
+            pause => {
+                hand_on(hall.back, Back { c, pause }, { move b => let Back { c, .. } = b; c.close(ctx) })
+                hall.bell.ring()
+            }
+        }
+    }
+    hall.done.with { mut d => d.push(number) }
+    hall.bell.ring()
+}

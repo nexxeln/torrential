@@ -1,0 +1,170 @@
+/// The console on Windows, which understands the same sequences as a terminal once it is asked to.
+namespace tui.term
+
+pub shareable extern service Console {
+    @target(os = "windows") fn GetStdHandle(which: i32) -> Option<std.ffi.Ptr<u8>> = "GetStdHandle";
+    @target(os = "windows") fn GetConsoleMode(console: u64, mut mode: u32) -> i32 = "GetConsoleMode";
+    @target(os = "windows") fn SetConsoleMode(console: u64, mode: u32) -> i32 = "SetConsoleMode";
+    @target(os = "windows") fn GetConsoleScreenBufferInfo(console: u64, @ptr mut out: [u16]) -> i32 = "GetConsoleScreenBufferInfo";
+    @target(os = "windows") fn PeekConsoleInputW(console: u64, @ptr mut out: [u16], room: u32, @ptr mut count: [u32]) -> i32 = "PeekConsoleInputW";
+    @target(os = "windows") fn ReadConsoleInputW(console: u64, @ptr mut out: [u16], room: u32, @ptr mut count: [u32]) -> i32 = "ReadConsoleInputW";
+    @target(os = "windows") fn WriteConsoleW(console: u64, @ptr text: [u16], len: u32, @ptr mut count: [u32], reserved: u64) -> i32 = "WriteConsoleW";
+    @target(os = "windows") fn CreateEventW(security: Option<std.ffi.Ptr<u8>>, manual: i32, set: i32, name: Option<std.ffi.Ptr<u8>>) -> u64 = "CreateEventW";
+    @target(os = "windows") fn WaitForMultipleObjects(count: u32, @ptr handles: [u64], all: i32, ms: u32) -> u32 = "WaitForMultipleObjects";
+    @target(os = "windows") fn CloseHandle(handle: u64) -> i32 = "CloseHandle";
+}
+
+const STDIN: i32 = -10
+const STDOUT: i32 = -11
+
+/// What each kind of console input has switched on: lines, their echo and Ctrl-C as a signal go, and sequences and changes
+/// of the window's size come.
+const LINES_ECHO_AND_SIGNALS: u32 = 0x7
+const SIZES_AND_SEQUENCES: u32 = 0x208
+/// Mouse input, and selecting text with it. Without the second the program gets the first.
+const SELECTING: u32 = 0x80 | 0x40
+const DRAWS_SEQUENCES: u32 = 0x4 | 0x1
+
+/// An input record is 20 bytes: its kind, then what happened.
+const RECORD: u64 = 10
+const KEY: u16 = 1
+const SIZE: u16 = 4
+
+fn refused() -> std.os.Errno { std.os.Errno { code: std.os.EIO } }
+
+fn console(which: i32) -> u64 needs { Console } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        match Console.GetStdHandle(which) { .Some(handle) => return handle.raw(), .None => {} }
+    }
+    fail std.os.Errno { code: std.os.ENOTTY }
+}
+
+fn mode_of(console: u64) -> u32 needs { Console } fails { std.os.Errno } {
+    let mode: u32 = 0
+    if std.os.target() is .Windows { if Console.GetConsoleMode(console, mut mode) == 0 { fail std.os.Errno { code: std.os.ENOTTY } } }
+    mode
+}
+
+fn set_mode(console: u64, mode: u32) needs { Console } fails { std.os.Errno } {
+    if std.os.target() is .Windows { if Console.SetConsoleMode(console, mode) == 0 { fail refused() } }
+}
+
+fn enter_console() -> Tty needs { Console } fails { std.os.Errno } {
+    let (input, output) = (console(STDIN)?, console(STDOUT)?)
+    let (typed, drawn) = (mode_of(input)?, mode_of(output)?)
+    let bell: u64 = if std.os.target() is .Windows { Console.CreateEventW(.None, 0, 0, .None) } else { 0 }
+    if bell == 0 { fail refused() }
+    let tty = Tty { bell, was: typed.to_u64() << 32 | drawn.to_u64() }
+    set_mode(input, typed & ~LINES_ECHO_AND_SIGNALS & ~0x10 | SIZES_AND_SEQUENCES | SELECTING)?
+    let on: Result<(), std.os.Errno> = try { set_mode(output, drawn | DRAWS_SEQUENCES)?; write_console(tui.draw.ENTER)? }
+    if on is .Err(e) { let _ = try restore(tty); fail e }
+    tty
+}
+
+fn restore(tty: Tty) needs { Console } fails { std.os.Errno } {
+    if std.os.target() is .Windows { let _ = Console.CloseHandle(tty.bell) }
+    set_mode(console(STDIN)?, (tty.was >> 32).to_u32())?
+    set_mode(console(STDOUT)?, (tty.was & 0xffff_ffff).to_u32())?
+}
+
+fn leave_console(tty: Tty) needs { Console } fails { std.os.Errno } {
+    let wrote = try write_console(BACK)
+    restore(tty)?
+    if wrote is .Err(e) { fail e }
+}
+
+/// Columns and rows of the part of the console that shows.
+fn console_size() -> (u16, u16) needs { Console } fails { std.os.Errno } {
+    let info: [u16; 11] = [0; 11]
+    let output = console(STDOUT)?
+    if std.os.target() is .Windows { if Console.GetConsoleScreenBufferInfo(output, mut info) == 0 { fail refused() } }
+    // The window's left, top, right and bottom.
+    (info[7] - info[5] + 1, info[8] - info[6] + 1)
+}
+
+/// Whether the record holds something typed. An Alt code gives its character as the Alt key goes up.
+fn is_typed(record: [u16]) -> bool { record[0] == KEY && record[7] != 0 && (record[2] != 0 || record[5] == 0x12) }
+
+fn wait_console(tty: Tty, keys: bool, timeout: Option<u64>) -> Woke needs { Console, std.sys.Clock } fails { std.os.Errno } {
+    let input = console(STDIN)?
+    let handles = [tty.bell, input]
+    let end: Option<u64> = match timeout { .Some(ns) => .Some(std.sys.Clock.now() + std.num.min(ns, 1 << 62)), .None => .None }
+    loop {
+        if keys { if next_input(input)? is .Some(woke) { return woke } }
+        let ms: u32 = match end {
+            .Some(end) => {
+                let now = std.sys.Clock.now()
+                if now >= end { 0 } else { std.num.min((end - now + 999_999) / 1_000_000, 0xffff_fffe).to_u32() }
+            },
+            .None => 0xffff_ffff,
+        }
+        let got: u32 = if std.os.target() is .Windows { Console.WaitForMultipleObjects(if keys { 2 } else { 1 }, handles, 0, ms) } else { 0 }
+        // 0 is the bell, 1 the console, and 258 the end of the time.
+        match got { 1 => {}, 0 | 258 => return Woke {}, _ => fail refused() }
+    }
+}
+
+/// What the console holds next, and None when it is nothing for the UI. The records before it, such as a key going up or a
+/// window getting the focus, are taken out.
+fn next_input(input: u64) -> Option<Woke> needs { Console } fails { std.os.Errno } {
+    let record: [u16; 10] = [0; 10]
+    let count: [u32; 1] = [0]
+    if std.os.target() is .Windows {
+        loop {
+            if Console.PeekConsoleInputW(input, mut record, 1, mut count) == 0 { fail refused() }
+            if count[0] == 0 { return .None }
+            if is_typed(record) { return .Some(Woke { input: true }) }
+            if Console.ReadConsoleInputW(input, mut record, 1, mut count) == 0 { fail refused() }
+            if record[0] == SIZE { return .Some(Woke { resized: true }) }
+        }
+    }
+    .None
+}
+
+/// What was typed, as much as `into` holds, in UTF-8. The console gives it as UTF-16, one unit a record.
+fn read_console(mut into: [u8]) -> u64 needs { Console } {
+    let at: u64 = 0
+    // The first half of a character of two units.
+    let half: u32 = 0
+    let record: [u16; 10] = [0; 10]
+    let count: [u32; 1] = [0]
+    let input = match (try console(STDIN)) { .Ok(input) => input, .Err(_) => return 0 }
+    if std.os.target() is .Windows {
+        while at + 4 <= into.len {
+            // Only the second half of a character is waited for.
+            if half == 0 {
+                if Console.PeekConsoleInputW(input, mut record, 1, mut count) == 0 || count[0] == 0 { break }
+                // A change of size stays for the next wait.
+                if record[0] == SIZE { break }
+            }
+            if Console.ReadConsoleInputW(input, mut record, 1, mut count) == 0 { break }
+            if !is_typed(record) { continue }
+            let unit = record[7].to_u32()
+            if unit >= 0xd800 && unit < 0xdc00 { half = unit; continue }
+            let scalar = if unit >= 0xdc00 && unit < 0xe000 { if half == 0 { 0xfffd } else { 0x10000 + ((half - 0xd800) << 10) + (unit - 0xdc00) } } else { unit }
+            half = 0
+            let text = ""
+            std.text.push_scalar(mut text, scalar)
+            let bytes: [u8] = text
+            for b in bytes { into[at] = b; at += 1 }
+        }
+    }
+    at
+}
+
+fn write_console(text: [u8]) needs { Console } fails { std.os.Errno } {
+    let output = console(STDOUT)?
+    let units = std.sys.utf8_to_utf16_nul(std.text.from_utf8_lossy(text))
+    let end = units.len() - 1
+    let at: u64 = 0
+    let count: [u32; 1] = [0]
+    if std.os.target() is .Windows {
+        while at < end {
+            let next = std.num.min(at + 8192, end)
+            // Never between the halves of a character.
+            if next < end && units[next - 1] >= 0xd800 && units[next - 1] < 0xdc00 { next -= 1 }
+            if Console.WriteConsoleW(output, units[at..next], (next - at).to_u32(), mut count, 0) == 0 || count[0] == 0 { fail refused() }
+            at += count[0].to_u64()
+        }
+    }
+}

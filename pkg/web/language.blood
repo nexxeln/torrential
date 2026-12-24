@@ -1,0 +1,108 @@
+/// Subtitle and audio tracks name their language as an ISO 639-2 code, and subtitle files in their names.
+namespace web.language
+
+/// ISO 639-1 codes, each with its ISO 639-2 codes (both forms where they differ) and English names.
+const LANGUAGES: [str; 39] = [
+    "en eng english",
+    "fr fre fra french",
+    "de ger deu german",
+    "es spa spl spanish castellano latino",
+    "it ita italian",
+    "pt por pob portuguese brazilian",
+    "nl dut nld dutch",
+    "sv swe swedish",
+    "no nor nob norwegian",
+    "da dan danish",
+    "fi fin finnish",
+    "pl pol polish",
+    "cs cze ces czech",
+    "hu hun hungarian",
+    "ro rum ron romanian",
+    "el gre ell greek",
+    "tr tur turkish",
+    "ru rus russian",
+    "uk ukr ukrainian",
+    "ar ara arabic",
+    "he heb hebrew",
+    "hi hin hindi",
+    "ja jpn japanese",
+    "ko kor korean",
+    "zh chi zho zht zhe chinese chs cht",
+    "th tha thai",
+    "vi vie vietnamese",
+    "id ind indonesian",
+    "ml mal malayalam",
+    "ta tam tamil",
+    "te tel telugu",
+    "kn kan kannada",
+    "bn ben bengali bangla",
+    "mr mar marathi",
+    "pa pan punjabi",
+    "gu guj gujarati",
+    "ur urd urdu",
+    "tl tgl fil tagalog filipino",
+    "fa per fas persian farsi",
+]
+
+/// Codes that are also words and names, so a file's name that holds one says nothing of its language.
+const WORDS: [str; 8] = ["ben", "mar", "pan", "per", "fil", "ta", "te", "pa"]
+
+/// The ISO 639-1 code for a track's language tag. None when it is unknown or undetermined.
+pub fn code(tag: str) -> Option<str> {
+    let lower = core.text.lower(tag)
+    if lower.is_empty() || lower == "und" { return .None }
+    for i in 0..LANGUAGES.len {
+        let row: view str = LANGUAGES[i]
+        let at: u64 = 0
+        while at < row.len() {
+            let end = std.text.skip_bytes(row, at, { b => b != ' ' })
+            if row[at..end] == lower { return .Some(row[0..2].clone()) }
+            at = end + 1
+        }
+    }
+    .None
+}
+
+/// The language a subtitle file's name states, such as `en` for `Subs/2_English.srt` or `Show.S01E02.en.srt`.
+pub fn in_path(path: str) -> Option<str> {
+    let lower = core.text.lower(path)
+    let end = lower.len()
+    let dot = std.text.rskip_bytes(lower, end, { b => b >= 'a' && b <= 'z' || web.text.is_digit(b) })
+    if dot > 0 && dot < end && std.text.byte(lower, dot - 1) == '.' { end = dot - 1 }
+    while end > 0 {
+        let from = std.text.rskip_bytes(lower, end, { b => b >= 'a' && b <= 'z' })
+        if from < end && !core.text.has(WORDS, lower[from..end]) {
+            let found = code(lower[from..end])
+            if found.is_some() { return found }
+        }
+        end = if from == end { end - 1 } else { from }
+    }
+    .None
+}
+
+pub fn name(code: str) -> str needs { web.Browser } { web.Browser.language(code) }
+
+/// A name for any language tag a track carries, falling back to the tag itself.
+pub fn label(tag: str) -> str needs { web.js.Js, web.Browser } {
+    // Subtitle sites' own codes for the regional forms of a language.
+    match core.text.lower(tag) {
+        "pob" => "Portuguese (Brazil)",
+        "spl" => "Spanish (Latin America)",
+        "zht" => "Chinese (Traditional)",
+        "zhe" => "Chinese (bilingual)",
+        _ => match code(tag) { .Some(c) => name(c), .None => web.text.upper(tag) },
+    }
+}
+
+/// The languages to try, best first: the one chosen before, then the browser's.
+pub fn preferred(chosen: Option<str>) -> Vec<str> needs { web.js.Js } {
+    let out: Vec<str> = []
+    if chosen is .Some(c) && !c.is_empty() { out.push(c.clone()) }
+    let tags = web.js.GLOBAL.get("navigator").get("languages")
+    for i in 0..tags.get_number("length").to_u64() {
+        let tag = core.text.lower(tags.at(i).to_text())
+        let two = tag[0..std.text.floor_char_boundary(tag, 2)].clone()
+        if !out.contains(two) { out.push(two) }
+    }
+    out
+}

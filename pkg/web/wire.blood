@@ -1,0 +1,747 @@
+/// Reads the engine's answers, and writes what it is asked. The readers and writers `std.Json` derives come to more than a
+/// third of the app, so here one parser lists what a text holds, and each type takes its fields from the list by name. A
+/// reader that misses something it needs goes on with a blank and says so at the end, since leaving halfway through every
+/// type is most of what such code costs. An error's code and details, a search the terminal UI shows and the plan of a
+/// search are left out: no page shows them.
+namespace web.wire
+
+@derive(Copy, Eq)
+pub enum Kind { Null, No, Yes, Number, Text, List, Object }
+
+/// One value of a text, listed before what it holds.
+@derive(Copy)
+struct Item {
+    kind: Kind
+    /// Where the insides of a string are.
+    from: u32 = 0
+    to: u32 = 0
+    /// Where the name is, for a member of an object.
+    name: u32 = 0
+    name_end: u32 = 0
+    /// Where the list goes on after what this value holds.
+    end: u32 = 0
+    number: f64 = 0.0
+}
+
+pub struct Reader { text: str, items: Vec<Item> = [], bad: bool = false }
+
+/// A value that is not there.
+const NOWHERE: u32 = 0xFFFF_FFFF
+const DEEPEST: u64 = 64
+
+pub trait Wire { fn of(mut r: Reader, v: u32) -> Self }
+
+/// What `text` holds, or None when it is not what the engine writes.
+pub fn read<T: Wire>(text: str) -> Option<T> needs { web.js.Js } {
+    let r = Reader.of(text)
+    let out: T = Wire.of(mut r, 0)
+    if r.bad { .None } else { .Some(out) }
+}
+
+/// The values of a text. One that is no JSON holds nothing.
+pub fn Reader.of(text: str) -> Reader needs { web.js.Js } {
+    let r = Reader { text: text.clone() }
+    let at: u64 = 0
+    r.value(mut at, 0, 0, 0)
+    r.space(mut at)
+    if r.bad || at != text.len() {
+        r.items.clear()
+        r.items.push(Item { kind: .Null })
+        r.bad = true
+    }
+    r
+}
+
+fn Reader.byte(r: Reader, at: u64) -> u8 { if at < r.text.len() { std.text.byte(r.text, at) } else { 0 } }
+
+fn Reader.space(r: Reader, mut at: u64) {
+    while true {
+        let b = r.byte(at)
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' { return }
+        at += 1
+    }
+}
+
+/// Moves past `b`, when it is what comes next.
+fn Reader.takes(r: Reader, mut at: u64, b: u8) -> bool {
+    r.space(mut at)
+    let there = r.byte(at) == b
+    if there { at += 1 }
+    there
+}
+
+/// Moves past a string, and answers where its insides are.
+fn Reader.string(mut r: Reader, mut at: u64) -> (u32, u32) {
+    if !r.takes(mut at, '"') { r.bad = true }
+    let from = at
+    while !r.bad && r.byte(at) != '"' {
+        if r.byte(at) < ' ' { r.bad = true }
+        at += if r.byte(at) == '\\' { 2 } else { 1 }
+    }
+    at += 1
+    (from.to_u32(), (at - 1).to_u32())
+}
+
+fn Reader.value(mut r: Reader, mut at: u64, name: u32, name_end: u32, depth: u64) needs { web.js.Js } {
+    r.space(mut at)
+    let own = r.items.len()
+    let item = Item { kind: .Null, name, name_end }
+    r.items.push(item)
+    let b = r.byte(at)
+    if b == '"' {
+        let inside = r.string(mut at)
+        item.kind = .Text
+        item.from = inside.0
+        item.to = inside.1
+    } else if b == '{' || b == '[' {
+        let object = b == '{'
+        let close: u8 = if object { '}' } else { ']' }
+        item.kind = if object { .Object } else { .List }
+        at += 1
+        if depth == DEEPEST { r.bad = true }
+        let ended = r.takes(mut at, close)
+        while !ended && !r.bad {
+            let named: (u32, u32) = if object { r.string(mut at) } else { (0, 0) }
+            if object && !r.takes(mut at, ':') { r.bad = true }
+            if !r.bad { r.value(mut at, named.0, named.1, depth + 1) }
+            ended = r.takes(mut at, close)
+            if !ended && !r.takes(mut at, ',') { r.bad = true }
+        }
+    } else {
+        let from = at
+        while r.byte(at) > ' ' && r.byte(at) != ',' && r.byte(at) != ']' && r.byte(at) != '}' { at += 1 }
+        let word = r.text[from..at]
+        if word == "true" { item.kind = .Yes } else if word == "false" { item.kind = .No } else if word != "null" {
+            item.kind = .Number
+            item.number = number(word)
+            if std.f64.is_nan(item.number) { r.bad = true }
+        }
+    }
+    item.end = r.items.len().to_u32()
+    r.items[own] = item
+}
+
+/// `Number(text)`, without asking the browser about one that a float holds as it is written.
+fn number(text: str) -> f64 needs { web.js.Js } {
+    let minus = std.text.starts_with(text, "-")
+    let from: u64 = if minus { 1 } else { 0 }
+    let size: view str = text[from..text.len()]
+    let x = if size.len() < 16 { web.text.decimal(size) } else { std.f64.NAN }
+    if std.f64.is_nan(x) { return if text.is_empty() { x } else { web.js.text(text).number() } }
+    if minus { -x } else { x }
+}
+
+fn Reader.item(r: Reader, v: u32) -> Item { if v == NOWHERE { Item { kind: .Null } } else { r.items[v.to_u64()] } }
+pub fn Reader.kind(r: Reader, v: u32) -> Kind { r.item(v).kind }
+pub fn Reader.there(r: Reader, v: u32) -> bool { r.item(v).kind != Kind.Null }
+
+/// The values in a list or an object, in order.
+pub fn Reader.kids(r: Reader, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let end = r.item(v).end
+    let i = v + 1
+    while i < end {
+        out.push(i)
+        i = r.items[i.to_u64()].end
+    }
+    out
+}
+
+/// The member called `name`.
+pub fn Reader.member(r: Reader, v: u32, name: str) -> u32 {
+    if r.kind(v) != Kind.Object { return NOWHERE }
+    let end = r.item(v).end
+    let i = v + 1
+    while i < end {
+        let k = r.items[i.to_u64()]
+        if (k.name_end - k.name).to_u64() == name.len() && r.text[k.name.to_u64()..k.name_end.to_u64()] == name { return i }
+        i = k.end
+    }
+    NOWHERE
+}
+
+/// Text as it is between the quotes, with its escapes undone.
+fn Reader.unescaped(r: Reader, from: u64, to: u64) -> str {
+    let raw = r.text[from..to]
+    if !std.text.contains(raw, "\\") { return raw.clone() }
+    let out = ""
+    let i = from
+    while i < to {
+        let next = std.text.skip_bytes(raw, i - from, { b => b != '\\' }) + from
+        std.text.push(mut out, r.text[i..next])
+        i = next
+        if i >= to { break }
+        let b = r.byte(i + 1)
+        i += 2
+        match b {
+            'n' => std.text.push(mut out, "\n"),
+            't' => std.text.push(mut out, "\t"),
+            'r' => std.text.push(mut out, "\r"),
+            'b' => std.text.push_scalar(mut out, 8),
+            'f' => std.text.push_scalar(mut out, 12),
+            'u' => {
+                let c = r.unit(i)
+                i += 4
+                if c >= 0xd800 && c < 0xdc00 && r.byte(i) == '\\' && r.byte(i + 1) == 'u' {
+                    let low = r.unit(i + 2)
+                    if low >= 0xdc00 && low < 0xe000 {
+                        c = 0x10000 + (c - 0xd800) * 0x400 + (low - 0xdc00)
+                        i += 6
+                    }
+                }
+                std.text.push_scalar(mut out, if c >= 0xd800 && c < 0xe000 { 0xfffd } else { c })
+            }
+            _ => std.text.push_byte(mut out, b),
+        }
+    }
+    out
+}
+
+/// The number four characters of hex write.
+fn Reader.unit(r: Reader, at: u64) -> u32 {
+    let n: u32 = 0
+    for i in 0..4u64 { n = n * 16 + (std.enc.hex_nibble(r.byte(at + i)) ?? 0).to_u32() }
+    n
+}
+
+pub fn Reader.name(r: Reader, v: u32) -> str {
+    let i = r.item(v)
+    r.unescaped(i.name.to_u64(), i.name_end.to_u64())
+}
+/// A string, and nothing for any other value.
+pub fn Reader.words(r: Reader, v: u32) -> str {
+    let i = r.item(v)
+    if i.kind == Kind.Text { r.unescaped(i.from.to_u64(), i.to.to_u64()) } else { "" }
+}
+pub fn Reader.float(r: Reader, v: u32) -> Option<f64> {
+    let i = r.item(v)
+    if i.kind == Kind.Number { .Some(i.number) } else { .None }
+}
+pub fn Reader.yes(r: Reader, v: u32) -> bool { r.kind(v) == Kind.Yes }
+
+fn Reader.wants(mut r: Reader, v: u32, kind: Kind) { if r.kind(v) != kind { r.bad = true } }
+/// A whole number from `least` to `most`, or 0.
+fn Reader.whole(mut r: Reader, v: u32, least: f64, most: f64) -> f64 {
+    let x = r.float(v) ?? -0.5
+    if x < least || x > most || std.f64.floor(x) != x {
+        r.bad = true
+        return 0.0
+    }
+    x
+}
+/// Which of `words`, parted by spaces, a string is.
+fn Reader.one_of(mut r: Reader, v: u32, words: str) -> u64 {
+    let word = r.words(v)
+    let all = core.text.split(words, " ")
+    for i in 0..all.len() { if all[i] == word { return i } }
+    r.bad = true
+    0
+}
+
+pub fn need<T: Wire>(mut r: Reader, v: u32, name: str) -> T { Wire.of(mut r, r.member(v, name)) }
+
+fn maybe<T: Wire>(mut r: Reader, v: u32, name: str) -> Option<T> {
+    let at = r.member(v, name)
+    if r.there(at) { .Some(Wire.of(mut r, at)) } else { .None }
+}
+
+/// A list, empty where the engine leaves it out.
+fn all<T: Wire>(mut r: Reader, v: u32, name: str) -> Vec<T> { if r.there(r.member(v, name)) { need(mut r, v, name) } else { [] } }
+
+impl<T: Wire> Wire for Vec<T> {
+    fn of(mut r: Reader, v: u32) -> Vec<T> {
+        r.wants(v, .List)
+        let out: Vec<T> = []
+        for k in r.kids(v) { out.push(Wire.of(mut r, k)) }
+        out
+    }
+}
+impl Wire for str {
+    fn of(mut r: Reader, v: u32) -> str {
+        r.wants(v, .Text)
+        r.words(v)
+    }
+}
+impl Wire for bool {
+    fn of(mut r: Reader, v: u32) -> bool {
+        if !r.yes(v) { r.wants(v, .No) }
+        r.yes(v)
+    }
+}
+impl Wire for f64 {
+    fn of(mut r: Reader, v: u32) -> f64 {
+        r.wants(v, .Number)
+        r.item(v).number
+    }
+}
+impl Wire for i64 { fn of(mut r: Reader, v: u32) -> i64 { r.whole(v, -9007199254740992.0, 9007199254740992.0).to_i64() } }
+impl Wire for u64 { fn of(mut r: Reader, v: u32) -> u64 { r.whole(v, 0.0, 9007199254740992.0).to_u64() } }
+impl Wire for u32 { fn of(mut r: Reader, v: u32) -> u32 { r.whole(v, 0.0, 4294967295.0).to_u32() } }
+impl Wire for u16 { fn of(mut r: Reader, v: u32) -> u16 { r.whole(v, 0.0, 65535.0).to_u16() } }
+impl Wire for u8 { fn of(mut r: Reader, v: u32) -> u8 { r.whole(v, 0.0, 255.0).to_u8() } }
+
+/// What `read` makes of a string, or of `blank` when it makes nothing of it.
+fn parsed<T>(mut r: Reader, v: u32, blank: str, read: str -> Option<T>) -> T {
+    if read(r.words(v)) is .Some(x) { return x }
+    r.bad = true
+    blank_of(blank, read)
+}
+
+fn blank_of<T>(blank: str, read: str -> Option<T>) -> T { match read(blank) { .Some(x) => x, .None => blank_of(blank, read) } }
+impl Wire for core.TitleId { fn of(mut r: Reader, v: u32) -> core.TitleId { parsed(mut r, v, "tt0000000", { s => core.TitleId.of_text(s) }) } }
+impl Wire for core.TorrentId { fn of(mut r: Reader, v: u32) -> core.TorrentId { core.TorrentId { bytes: r.hex20(v) } } }
+impl Wire for core.ReleaseId { fn of(mut r: Reader, v: u32) -> core.ReleaseId { parsed(mut r, v, NO_ID, { s => core.ReleaseId.of_text(s) }) } }
+impl Wire for core.Language { fn of(mut r: Reader, v: u32) -> core.Language { parsed(mut r, v, "en", { s => core.Language.from_locale(s) }) } }
+impl Wire for core.Span { fn of(mut r: Reader, v: u32) -> core.Span { parsed(mut r, v, "film", { s => core.Span.of_text(s) }) } }
+impl Wire for core.PieceMap { fn of(mut r: Reader, v: u32) -> core.PieceMap { parsed(mut r, v, NO_PIECES, { s => core.PieceMap.of_text(s) }) } }
+impl Wire for core.VideoRef { fn of(mut r: Reader, v: u32) -> core.VideoRef { parsed(mut r, v, "tt0000000", { s => video_of(s) }) } }
+const NO_ID: str = "0000000000000000000000000000000000000000"
+const NO_PIECES: str = "----------------------------------------------------------------"
+
+fn video_of(s: str) -> Option<core.VideoRef> {
+    let parts = core.text.split(s, ":")
+    let title = core.TitleId.of_text(parts[0]) ?? return .None
+    if parts.len() == 1 { return .Some(core.VideoRef { title, episode: .None }) }
+    if parts.len() != 3 { return .None }
+    let season = core.text.parse_u32(parts[1]) ?? return .None
+    let episode = core.text.parse_u32(parts[2]) ?? return .None
+    .Some(core.VideoRef { title, episode: .Some(core.Episode { season, episode }) })
+}
+
+fn Reader.hex20(mut r: Reader, v: u32) -> [u8; 20] { parsed(mut r, v, NO_ID, { s => core.hex20(s) }) }
+impl Wire for core.InfoHash {
+    fn of(mut r: Reader, v: u32) -> core.InfoHash {
+        let two = r.member(v, "v2")
+        let v2: Option<[u8; 32]> = if r.there(two) { .Some(parsed(mut r, two, web.text.glue(["$NO_ID", NO_ID[0..24]]), { s => core.hex32(s) })) } else { .None }
+        let one = r.member(v, "v1")
+        if v2 is .Some(b) && !r.there(one) { return .V2(b) }
+        let a = r.hex20(one)
+        match v2 { .Some(b) => .Hybrid { v1: a, v2: b }, .None => .V1(a) }
+    }
+}
+impl Wire for core.Error {
+    fn of(mut r: Reader, v: u32) -> core.Error {
+        core.Error { code: .Internal, message: need(mut r, v, "message"), hint: maybe(mut r, v, "hint"), details: .None, next: maybe(mut r, v, "next") }
+    }
+}
+impl Wire for web.api.Error {
+    fn of(mut r: Reader, v: u32) -> web.api.Error { web.api.Error { code: need(mut r, v, "code"), message: need(mut r, v, "message"), hint: maybe(mut r, v, "hint") } }
+}
+
+impl Wire for core.TitleKind { fn of(mut r: Reader, v: u32) -> core.TitleKind { [core.TitleKind.Film, .Series][r.one_of(v, "film series")] } }
+impl Wire for core.Category { fn of(mut r: Reader, v: u32) -> core.Category { core.CATEGORIES[r.one_of(v, "video audio software book game dataset other")] } }
+impl Wire for core.Swarm { fn of(mut r: Reader, v: u32) -> core.Swarm { [core.Swarm.Strong, .Fair, .Weak, .Unknown][r.one_of(v, "strong fair weak unknown")] } }
+impl Wire for core.Flag {
+    fn of(mut r: Reader, v: u32) -> core.Flag {
+        [core.Flag.Official, .Trusted, .PublicDomain, .CreativeCommons, .Cam, .Adult][r.one_of(v, "official trusted public_domain creative_commons cam adult")]
+    }
+}
+impl Wire for core.Place { fn of(mut r: Reader, v: u32) -> core.Place { [core.Place.Folder, .Plays][r.one_of(v, "folder plays")] } }
+impl Wire for core.ChangeResult {
+    fn of(mut r: Reader, v: u32) -> core.ChangeResult {
+        [core.ChangeResult.Paused, .AlreadyPaused, .AlreadyDone, .AlreadyStopped, .Resumed, .AlreadyRunning, .Removed, .AlreadyRemoved, .Checking][
+            r.one_of(v, "paused already_paused already_done already_stopped resumed already_running removed already_removed checking")
+        ]
+    }
+}
+impl Wire for core.Check { fn of(mut r: Reader, v: u32) -> core.Check { [core.Check.FileList, .Start, .FirstBytes][r.one_of(v, "file_list start first_bytes")] } }
+impl Wire for core.Container { fn of(mut r: Reader, v: u32) -> core.Container { core.CONTAINERS[r.one_of(v, "mkv mp4 webm avi ts mov mpeg wmv")] } }
+impl Wire for core.Playback { fn of(mut r: Reader, v: u32) -> core.Playback { [core.Playback.HevcHdr, .Hevc, .H264][r.one_of(v, "hevc-hdr hevc h264")] } }
+impl Wire for web.api.Readiness { fn of(mut r: Reader, v: u32) -> web.api.Readiness { [web.api.Readiness.Ready, .Fetch, .Missing][r.one_of(v, "ready fetch missing")] } }
+
+impl Wire for core.TitleCard {
+    fn of(mut r: Reader, v: u32) -> core.TitleCard {
+        core.TitleCard { id: need(mut r, v, "id"), kind: need(mut r, v, "kind"), name: need(mut r, v, "name"), year: maybe(mut r, v, "year"), rating: maybe(mut r, v, "rating") }
+    }
+}
+impl Wire for core.Episode {
+    fn of(mut r: Reader, v: u32) -> core.Episode { core.Episode { season: need(mut r, v, "season"), episode: need(mut r, v, "episode") } }
+}
+impl Wire for core.EpisodeInfo {
+    fn of(mut r: Reader, v: u32) -> core.EpisodeInfo {
+        core.EpisodeInfo {
+            episode: core.Episode.of(mut r, v), name: maybe(mut r, v, "name"), aired: maybe(mut r, v, "aired"), has_aired: maybe<bool>(mut r, v, "has_aired") ?? false,
+            overview: maybe(mut r, v, "overview"), thumbnail: need(mut r, v, "thumbnail"),
+        }
+    }
+}
+impl Wire for core.Season {
+    fn of(mut r: Reader, v: u32) -> core.Season { core.Season { number: need(mut r, v, "number"), episodes: need(mut r, v, "episodes") } }
+}
+impl Wire for core.Art {
+    fn of(mut r: Reader, v: u32) -> core.Art { core.Art { poster: need(mut r, v, "poster"), background: need(mut r, v, "background"), logo: need(mut r, v, "logo") } }
+}
+impl Wire for core.TitleDetails {
+    fn of(mut r: Reader, v: u32) -> core.TitleDetails {
+        let countries: Vec<core.Country> = []
+        for code in all<str>(mut r, v, "countries") { if core.Country.of_code(code) is .Some(c) { countries.push(c) } else { r.bad = true } }
+        core.TitleDetails {
+            card: core.TitleCard.of(mut r, v), synopsis: maybe(mut r, v, "synopsis"), genres: need(mut r, v, "genres"), runtime_min: maybe(mut r, v, "runtime_min"),
+            cast: need(mut r, v, "cast"), countries: core.Countries.of(countries), art: need(mut r, v, "art"), seasons: need(mut r, v, "seasons"),
+        }
+    }
+}
+impl Wire for core.Watched {
+    fn of(mut r: Reader, v: u32) -> core.Watched {
+        core.Watched { video: need(mut r, v, "video"), position: need(mut r, v, "position"), duration: maybe(mut r, v, "duration"), at: need(mut r, v, "at") }
+    }
+}
+impl Wire for core.Next {
+    fn of(mut r: Reader, v: u32) -> core.Next { core.Next { video: need(mut r, v, "video"), resume_at: maybe(mut r, v, "resume_at") } }
+}
+impl Wire for core.TitlePage {
+    fn of(mut r: Reader, v: u32) -> core.TitlePage {
+        core.TitlePage {
+            details: core.TitleDetails.of(mut r, v), saved: need(mut r, v, "saved"), watched: need(mut r, v, "watched"), next: maybe(mut r, v, "next"),
+            play_target: maybe(mut r, v, "play_target"), downloads: need(mut r, v, "downloads"),
+        }
+    }
+}
+impl Wire for core.Continue {
+    fn of(mut r: Reader, v: u32) -> core.Continue {
+        core.Continue { title: need(mut r, v, "title"), video: need(mut r, v, "video"), episode: maybe(mut r, v, "episode"), resume_at: maybe(mut r, v, "resume_at"), duration: maybe(mut r, v, "duration") }
+    }
+}
+impl Wire for core.Home {
+    fn of(mut r: Reader, v: u32) -> core.Home { core.Home { going_on: need(mut r, v, "continue"), saved: need(mut r, v, "saved") } }
+}
+
+impl Wire for core.SourceReport {
+    fn of(mut r: Reader, v: u32) -> core.SourceReport {
+        let outcome: core.Outcome = match r.words(r.member(v, "outcome")) {
+            "ok" => .Ok { results: need(mut r, v, "results") },
+            "cached" => .Cached { results: need(mut r, v, "results") },
+            "timeout" => .Timeout,
+            "http" => .Http { status: need(mut r, v, "status") },
+            "connect" => .Connect { reason: need(mut r, v, "reason") },
+            "bad_response" => .BadResponse { reason: need(mut r, v, "reason") },
+            "irrelevant" => .Irrelevant,
+            _ => {
+                r.bad = true
+                .Timeout
+            }
+        }
+        core.SourceReport { source: need(mut r, v, "source"), outcome, elapsed_ms: need(mut r, v, "elapsed_ms") }
+    }
+}
+impl Wire for core.Skip {
+    fn of(mut r: Reader, v: u32) -> core.Skip {
+        match r.words(r.member(v, "reason")) {
+            "no_file_list" => .NoFileList { waited_s: need(mut r, v, "waited_s") },
+            "no_video" => .NoVideo,
+            "unplayable" => .Unplayable { container: need(mut r, v, "container") },
+            "not_on_tv" => .NotOnTv { container: need(mut r, v, "container") },
+            "too_large" => .TooLarge { error: need(mut r, v, "error") },
+            "no_data" => .NoData { waited_s: need(mut r, v, "waited_s") },
+            "stalled" => .Stalled,
+            "failed" => .Failed { error: need(mut r, v, "error") },
+            _ => {
+                r.bad = true
+                .NoVideo
+            }
+        }
+    }
+}
+impl Wire for core.Tried {
+    fn of(mut r: Reader, v: u32) -> core.Tried { core.Tried { release: need(mut r, v, "release"), reason: need(mut r, v, "reason") } }
+}
+impl Wire for core.Spoken {
+    fn of(mut r: Reader, v: u32) -> core.Spoken { core.Spoken { languages: need(mut r, v, "languages"), several: need(mut r, v, "several") } }
+}
+impl Wire for core.Release {
+    fn of(mut r: Reader, v: u32) -> core.Release {
+        core.Release {
+            id: need(mut r, v, "id"), name: need(mut r, v, "name"), size: maybe(mut r, v, "size"), seeders: maybe(mut r, v, "seeders"), leechers: maybe(mut r, v, "leechers"),
+            published: maybe(mut r, v, "published"), category: maybe(mut r, v, "category"), flags: need(mut r, v, "flags"), sources: need(mut r, v, "sources"), magnet: maybe(mut r, v, "magnet"),
+            torrent_url: maybe(mut r, v, "torrent_url"), info_url: maybe(mut r, v, "info_url"), span: maybe(mut r, v, "span"), swarm: maybe(mut r, v, "swarm"),
+            spoken: maybe(mut r, v, "spoken"), failed: maybe(mut r, v, "failed"),
+        }
+    }
+}
+
+impl Wire for core.Progress {
+    fn of(mut r: Reader, v: u32) -> core.Progress {
+        core.Progress {
+            size: maybe(mut r, v, "size"), verified: need(mut r, v, "verified"), piece_map: maybe(mut r, v, "piece_map"), down_rate: need(mut r, v, "down_rate"),
+            up_rate: need(mut r, v, "up_rate"), peers: need(mut r, v, "peers"), seeds: need(mut r, v, "seeds"), eta: maybe(mut r, v, "eta"),
+        }
+    }
+}
+impl Wire for core.Selection {
+    fn of(mut r: Reader, v: u32) -> core.Selection {
+        match r.words(r.member(v, "kind")) { "all" => .All, "patterns" => .Patterns(need(mut r, v, "value")), _ => {
+                r.bad = true
+                .All
+            } }
+    }
+}
+impl Wire for core.TitleLink {
+    fn of(mut r: Reader, v: u32) -> core.TitleLink { core.TitleLink { title: need(mut r, v, "title"), span: need(mut r, v, "span"), release: maybe(mut r, v, "release") } }
+}
+impl Wire for core.Job {
+    fn of(mut r: Reader, v: u32) -> core.Job {
+        let status: core.JobStatus = match r.words(r.member(v, "state")) {
+            "queued" => .Queued,
+            "metadata" => .Metadata,
+            "checking" => .Checking,
+            "downloading" => .Downloading,
+            "paused" => .Paused,
+            "done" => .Done { finished_at: need(mut r, v, "finished_at") },
+            "error" => .Error { error: need(mut r, v, "error") },
+            _ => {
+                r.bad = true
+                .Queued
+            }
+        }
+        core.Job {
+            id: need(mut r, v, "id"), info_hash: need(mut r, v, "info_hash"), name: maybe(mut r, v, "name"), dir: need(mut r, v, "dir"), path: maybe(mut r, v, "path"), status,
+            progress: need(mut r, v, "progress"), selection: need(mut r, v, "selection"), added_at: need(mut r, v, "added_at"), title: maybe(mut r, v, "title"),
+            place: maybe<core.Place>(mut r, v, "place") ?? core.Place.Folder, waiting_for: maybe(mut r, v, "waiting_for"),
+        }
+    }
+}
+/// What the downloads' event stream sends.
+pub enum Event { Snapshot { jobs: Vec<core.Job> }, Job { job: core.Job }, Removed { id: str }, Heartbeat }
+impl Wire for Event {
+    fn of(mut r: Reader, v: u32) -> Event {
+        match r.words(r.member(v, "event")) {
+            "snapshot" => .Snapshot { jobs: need(mut r, v, "jobs") },
+            "job" => .Job { job: need(mut r, v, "job") },
+            "removed" => .Removed { id: need(mut r, v, "id") },
+            "heartbeat" => .Heartbeat,
+            _ => {
+                r.bad = true
+                .Heartbeat
+            }
+        }
+    }
+}
+impl Wire for core.Kept { fn of(mut r: Reader, v: u32) -> core.Kept { core.Kept { path: need(mut r, v, "path"), reason: need(mut r, v, "reason") } } }
+impl Wire for core.Change {
+    fn of(mut r: Reader, v: u32) -> core.Change {
+        core.Change {
+            id: need(mut r, v, "id"), name: maybe(mut r, v, "name"), result: need(mut r, v, "result"), path: maybe(mut r, v, "path"), deleted: all(mut r, v, "deleted"),
+            trashed: all(mut r, v, "trashed"), kept: all(mut r, v, "kept"),
+        }
+    }
+}
+impl Wire for core.TorrentFile {
+    fn of(mut r: Reader, v: u32) -> core.TorrentFile {
+        core.TorrentFile { index: need(mut r, v, "index"), path: need(mut r, v, "path"), size: need(mut r, v, "size"), selected: need(mut r, v, "selected"), verified: need(mut r, v, "verified") }
+    }
+}
+/// The files of a torrent.
+pub struct Files { pub files: Vec<core.TorrentFile> }
+impl Wire for Files { fn of(mut r: Reader, v: u32) -> Files { Files { files: need(mut r, v, "files") } } }
+
+impl Wire for core.Tv {
+    fn of(mut r: Reader, v: u32) -> core.Tv {
+        core.Tv { id: need(mut r, v, "id"), name: need(mut r, v, "name"), address: need(mut r, v, "address"), plays: core.Containers.of(need<Vec<core.Container>>(mut r, v, "plays")), decodes: need(mut r, v, "decodes"), volume: need(mut r, v, "volume") }
+    }
+}
+impl Wire for core.Cast {
+    fn of(mut r: Reader, v: u32) -> core.Cast {
+        let state: core.CastState = match r.words(r.member(v, "state")) {
+            "finding" => .Finding,
+            "loading" => .Loading,
+            "playing" => .Playing,
+            "paused" => .Paused,
+            "ended" => .Ended { error: maybe(mut r, v, "error") },
+            _ => {
+                r.bad = true
+                .Finding
+            }
+        }
+        core.Cast {
+            tv: need(mut r, v, "tv"), tv_name: need(mut r, v, "tv_name"), name: need(mut r, v, "name"), video: maybe(mut r, v, "video"), download: maybe(mut r, v, "download"),
+            file: maybe(mut r, v, "file"), subtitle: maybe(mut r, v, "subtitle"), state, position: maybe(mut r, v, "position"), duration: maybe(mut r, v, "duration"),
+            volume: maybe(mut r, v, "volume"), started_at: need(mut r, v, "started_at"), switching: maybe(mut r, v, "switching"), switch_error: maybe(mut r, v, "switch_error"),
+        }
+    }
+}
+impl Wire for core.TvList { fn of(mut r: Reader, v: u32) -> core.TvList { core.TvList { tvs: need(mut r, v, "tvs"), casts: need(mut r, v, "casts") } } }
+impl Wire for core.Device {
+    fn of(mut r: Reader, v: u32) -> core.Device {
+        core.Device { id: need(mut r, v, "id"), name: need(mut r, v, "name"), added_at: need(mut r, v, "added_at"), seen_at: need(mut r, v, "seen_at"), seen_from: maybe(mut r, v, "seen_from") }
+    }
+}
+impl Wire for core.PairingOffer {
+    fn of(mut r: Reader, v: u32) -> core.PairingOffer {
+        core.PairingOffer {
+            code: need(mut r, v, "code"), url: need(mut r, v, "url"), address: need(mut r, v, "address"), lan_address: maybe(mut r, v, "lan_address"),
+            tailnet_address: maybe(mut r, v, "tailnet_address"), expires_at: need(mut r, v, "expires_at"),
+        }
+    }
+}
+impl Wire for web.api.Offer { fn of(mut r: Reader, v: u32) -> web.api.Offer { web.api.Offer { qr: need(mut r, v, "qr"), offer: core.PairingOffer.of(mut r, v) } } }
+impl Wire for web.api.DeviceList {
+    fn of(mut r: Reader, v: u32) -> web.api.DeviceList { web.api.DeviceList { devices: need(mut r, v, "devices"), offer: maybe(mut r, v, "offer"), unreachable: maybe(mut r, v, "unreachable") } }
+}
+impl Wire for web.api.Me { fn of(mut r: Reader, v: u32) -> web.api.Me { web.api.Me { asker: need(mut r, v, "asker") } } }
+impl Wire for web.api.Version { fn of(mut r: Reader, v: u32) -> web.api.Version { web.api.Version { version: need(mut r, v, "version"), notice: maybe(mut r, v, "notice") } } }
+
+impl Wire for web.api.Results {
+    fn of(mut r: Reader, v: u32) -> web.api.Results {
+        web.api.Results { releases: need(mut r, v, "releases"), total: need(mut r, v, "total"), hidden_adult: need(mut r, v, "hidden_adult"), sources: need(mut r, v, "sources") }
+    }
+}
+impl Wire for web.api.SearchMessage {
+    fn of(mut r: Reader, v: u32) -> web.api.SearchMessage {
+        match r.words(r.member(v, "type")) {
+            "update" => .Update { result: need(mut r, v, "result"), pending: need(mut r, v, "pending") },
+            "done" => .Done { result: need(mut r, v, "result") },
+            "error" => .Error { error: need(mut r, v, "error") },
+            _ => {
+                r.bad = true
+                .Error { error: web.api.unreachable() }
+            }
+        }
+    }
+}
+impl Wire for web.api.TitleSearch {
+    fn of(mut r: Reader, v: u32) -> web.api.TitleSearch { web.api.TitleSearch { titles: need(mut r, v, "titles"), offline: maybe<bool>(mut r, v, "offline") ?? false } }
+}
+impl Wire for web.api.Streamed {
+    fn of(mut r: Reader, v: u32) -> web.api.Streamed {
+        web.api.Streamed { index: need(mut r, v, "index"), path: need(mut r, v, "path"), size: need(mut r, v, "size"), url: need(mut r, v, "url"), offset: need(mut r, v, "offset") }
+    }
+}
+impl Wire for web.api.PlayInfo {
+    fn of(mut r: Reader, v: u32) -> web.api.PlayInfo {
+        web.api.PlayInfo {
+            id: need(mut r, v, "id"), name: need(mut r, v, "name"), job: need(mut r, v, "job"), files: need(mut r, v, "files"), total_size: need(mut r, v, "total_size"),
+            video: need(mut r, v, "video"), subtitles: need(mut r, v, "subtitles"),
+        }
+    }
+}
+impl Wire for web.api.VideoTrack {
+    fn of(mut r: Reader, v: u32) -> web.api.VideoTrack {
+        web.api.VideoTrack {
+            stream: need(mut r, v, "stream"), codec: need(mut r, v, "codec"), mime: maybe(mut r, v, "mime"), width: need(mut r, v, "width"), height: need(mut r, v, "height"),
+            bit_depth: need(mut r, v, "bit_depth"), hdr: need(mut r, v, "hdr"), fps: maybe(mut r, v, "fps"),
+        }
+    }
+}
+impl Wire for web.api.AudioTrack {
+    fn of(mut r: Reader, v: u32) -> web.api.AudioTrack {
+        web.api.AudioTrack {
+            stream: need(mut r, v, "stream"), codec: need(mut r, v, "codec"), channels: need(mut r, v, "channels"), language: maybe(mut r, v, "language"),
+            title: maybe(mut r, v, "title"), default: need(mut r, v, "default"),
+        }
+    }
+}
+impl Wire for web.api.SubtitleTrack {
+    fn of(mut r: Reader, v: u32) -> web.api.SubtitleTrack {
+        web.api.SubtitleTrack {
+            stream: need(mut r, v, "stream"), codec: need(mut r, v, "codec"), language: maybe(mut r, v, "language"), title: maybe(mut r, v, "title"),
+            default: need(mut r, v, "default"), forced: need(mut r, v, "forced"), text: need(mut r, v, "text"),
+        }
+    }
+}
+impl Wire for web.api.Chapter {
+    fn of(mut r: Reader, v: u32) -> web.api.Chapter { web.api.Chapter { start: need(mut r, v, "start"), end: need(mut r, v, "end"), title: maybe(mut r, v, "title") } }
+}
+impl Wire for web.api.MediaInfo {
+    fn of(mut r: Reader, v: u32) -> web.api.MediaInfo {
+        web.api.MediaInfo {
+            duration: maybe(mut r, v, "duration"), container: need(mut r, v, "container"), video: maybe(mut r, v, "video"), audio: need(mut r, v, "audio"),
+            subtitles: need(mut r, v, "subtitles"), direct: maybe(mut r, v, "direct"), ffmpeg: need(mut r, v, "ffmpeg"), chapters: need(mut r, v, "chapters"),
+        }
+    }
+}
+impl Wire for web.api.FfmpegMessage {
+    fn of(mut r: Reader, v: u32) -> web.api.FfmpegMessage {
+        match r.words(r.member(v, "type")) {
+            "progress" => .Progress { done: need(mut r, v, "done"), size: need(mut r, v, "size") },
+            "ready" => .Ready,
+            "error" => .Error { error: need(mut r, v, "error") },
+            _ => {
+                r.bad = true
+                .Ready
+            }
+        }
+    }
+}
+impl Wire for web.api.OnlineTitle {
+    fn of(mut r: Reader, v: u32) -> web.api.OnlineTitle { web.api.OnlineTitle { name: need(mut r, v, "name"), year: maybe(mut r, v, "year"), season: maybe(mut r, v, "season"), episode: maybe(mut r, v, "episode") } }
+}
+impl Wire for web.api.OnlineSubtitle {
+    fn of(mut r: Reader, v: u32) -> web.api.OnlineSubtitle {
+        web.api.OnlineSubtitle { id: need(mut r, v, "id"), language: need(mut r, v, "language"), name: maybe(mut r, v, "name"), exact: need(mut r, v, "exact"), source: need(mut r, v, "source") }
+    }
+}
+impl Wire for web.api.OnlineSubtitles {
+    fn of(mut r: Reader, v: u32) -> web.api.OnlineSubtitles { web.api.OnlineSubtitles { title: maybe(mut r, v, "title"), subtitles: need(mut r, v, "subtitles"), hashed: need(mut r, v, "hashed") } }
+}
+impl Wire for web.api.FilePieces { fn of(mut r: Reader, v: u32) -> web.api.FilePieces { web.api.FilePieces { pieces: need(mut r, v, "pieces") } } }
+impl Wire for web.api.PlayMessage {
+    fn of(mut r: Reader, v: u32) -> web.api.PlayMessage {
+        match r.words(r.member(v, "type")) {
+            "resolved" => .Resolved { video: need(mut r, v, "video"), title: need(mut r, v, "title"), episode: maybe(mut r, v, "episode") },
+            "searched" => .Searched { found: need(mut r, v, "found"), sources: need(mut r, v, "sources") },
+            "trying" => .Trying { rank: need(mut r, v, "rank"), of: need(mut r, v, "of"), release: need(mut r, v, "release") },
+            "check" => .Check { check: need(mut r, v, "check") },
+            "skipped" => .Skipped { release: need(mut r, v, "release"), reason: need(mut r, v, "reason") },
+            "playing" => .Playing { video: need(mut r, v, "video"), release: need(mut r, v, "release"), play: need(mut r, v, "play"), resume_at: maybe(mut r, v, "resume_at"), hears: need(mut r, v, "hears") },
+            "failed" => .Failed { error: need(mut r, v, "error"), tried: need(mut r, v, "tried") },
+            _ => {
+                r.bad = true
+                .Check { check: .Start }
+            }
+        }
+    }
+}
+
+/// An object on its way to the engine or to storage, written member by member.
+pub struct Writer { priv out: str }
+pub fn Writer.new() -> Writer { Writer { out: "{" } }
+
+/// `value` is JSON already.
+pub fn Writer.raw(mut w: Writer, name: str, value: str) {
+    if w.out.len() > 1 { std.text.push(mut w.out, ",") }
+    quote(mut w.out, name)
+    std.text.push(mut w.out, ":")
+    std.text.push(mut w.out, value)
+}
+pub fn Writer.text(mut w: Writer, name: str, value: str) {
+    w.raw(name, quoted(value))
+}
+pub fn Writer.flag(mut w: Writer, name: str, value: bool) { w.raw(name, web.word(value)) }
+pub fn Writer.count(mut w: Writer, name: str, value: u32) { w.raw(name, "$value") }
+pub fn Writer.number(mut w: Writer, name: str, value: f64) needs { web.js.Js } { w.raw(name, web.text.number(value)) }
+/// These leave out what is None.
+pub fn Writer.known_text(mut w: Writer, name: str, value: Option<str>) { if value is .Some(v) { w.text(name, v) } }
+pub fn Writer.known_count(mut w: Writer, name: str, value: Option<u32>) { if value is .Some(v) { w.count(name, v) } }
+pub fn Writer.known_number(mut w: Writer, name: str, value: Option<f64>) needs { web.js.Js } { if value is .Some(v) { w.number(name, v) } }
+pub fn Writer.done(move w: Writer) -> str { web.text.glue([w.out, "}"]) }
+
+/// An object with one member, a text.
+pub fn only(name: str, value: str) -> str {
+    let w = Writer.new()
+    w.text(name, value)
+    w.done()
+}
+
+pub fn quoted(s: str) -> str {
+    let out = ""
+    quote(mut out, s)
+    out
+}
+
+fn quote(mut out: str, s: str) {
+    std.text.push(mut out, "\"")
+    let i: u64 = 0
+    while i < s.len() {
+        let next = std.text.skip_bytes(s, i, { b => b >= ' ' && b != '"' && b != '\\' })
+        std.text.push(mut out, s[i..next])
+        if next == s.len() { break }
+        let b = std.text.byte(s, next)
+        std.text.push(mut out, match b { '"' => "\\\"", '\\' => "\\\\", '\n' => "\\n", '\r' => "\\r", '\t' => "\\t", _ => "\\u00" })
+        if b < ' ' && b != '\n' && b != '\r' && b != '\t' {
+            std.text.push_byte(mut out, std.enc.hex_digit_lower((b >> 4).to_u64()))
+            std.text.push_byte(mut out, std.enc.hex_digit_lower((b & 15).to_u64()))
+        }
+        i = next + 1
+    }
+    std.text.push(mut out, "\"")
+}

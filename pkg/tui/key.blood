@@ -1,0 +1,32 @@
+namespace tui
+
+/// The keys the UI has a use for. Any other key is `Other`.
+@derive(Copy, Eq, Show)
+pub enum KeyCode {
+    Char(std.text.Char),
+    F(u8),
+    Enter,
+    Esc,
+    Tab,
+    BackTab,
+    Backspace,
+    Delete,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Other,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Key {
+    pub code: KeyCode
+    pub ctrl: bool = false
+    pub alt: bool = false
+    /// The key came up. Only terminals asked for it say so.
+    pub released: bool = false
+}

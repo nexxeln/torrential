@@ -1,0 +1,5 @@
+/// torrential in Blood. The compiler is pinned: every build uses this version.
+Workspace {
+    members: ["pkg/*", "vendor/btorrent"]
+    toolchain: "0.0.19"
+}

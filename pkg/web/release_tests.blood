@@ -1,0 +1,46 @@
+namespace web.release
+
+fn reads(name: str, title: str, tags: str) -> bool {
+    let r = readable(name)
+    r.title == title && r.tags == tags
+}
+
+test "a scene name reads as its title over its tags" {
+    assert reads("Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GROUP.mkv", "Night of the Living Dead", "1968 1080p BluRay x264-GROUP")
+}
+
+test "a year in parentheses keeps neither parenthesis" {
+    assert reads("Sintel (2010)", "Sintel", "2010")
+    assert reads("Night of the Living Dead (1968) [1080p]", "Night of the Living Dead", "1968 [1080p]")
+}
+
+test "a title that ends in a period before its tags drops the period" {
+    assert reads("Sintel. 2010.1080p", "Sintel", "2010.1080p")
+}
+
+test "a name with no tags is all title" {
+    assert reads("sintel", "sintel", "")
+}
+
+fn file(index: u32, path: str, size: u64, selected: bool) -> core.TorrentFile {
+    core.TorrentFile { index: index, path: path.clone(), size: size, selected: selected, verified: size }
+}
+
+test "savedVideo is the largest video the download kept, not a sample or a skipped file" {
+    let files: Vec<core.TorrentFile> = [
+        file(0, "Sintel/Sintel.2010.1080p.mkv", 1200000000, true),
+        file(1, "Sintel/Sample/sintel-sample.mkv", 1500000000, true),
+        file(2, "Sintel/Sintel.2010.4k.mkv", 4000000000, false),
+        file(3, "Sintel/Sintel.en.srt", 60000, true),
+    ]
+    let kept: Option<u32> = match saved_video(files) { .Some(f) => .Some(f.index), .None => .None }
+    assert kept == .Some(0)
+}
+
+test "savedVideo is nothing for a download without a video" {
+    assert saved_video([file(0, "ubuntu-24.04.iso", 6000000000, true)]).is_none()
+}
+
+test "savedVideo is served at the file route under its own name" {
+    assert file_url("9b5212", file(4, "Night/Night of the Living Dead (1968).mp4", 1, true)) == "/9b5212/4/Night%20of%20the%20Living%20Dead%20(1968).mp4"
+}

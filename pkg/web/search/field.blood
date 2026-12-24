@@ -1,0 +1,162 @@
+/// The search field at the top of the home page and of the torrent search.
+namespace web
+
+@derive(Copy)
+pub enum FieldMsg {
+    Typed,
+    /// A key was pressed in the field.
+    Pressed,
+    /// Typing paused long enough for a search to start.
+    Paused,
+    Clear,
+}
+
+pub struct Field {
+    text: str = ""
+    /// The search this field last asked for. Back and forward change the one in the address from outside it.
+    committed: str = ""
+    timer: Option<Timer> = .None
+}
+
+/// Typing pauses this long before a search starts.
+const TYPING_MS: f64 = 300.0
+
+/// Text that names one torrent instead of describing one: a magnet link, an infohash, or a .torrent URL.
+fn names_torrent(words: str) -> bool {
+    if web.text.skip(words, 0, { c => !web.text.is_space(c) }) < words.len() { return false }
+    let lower = core.text.ascii_lower(words)
+    if lower.starts_with("magnet:?") { return lower.len() > 8 }
+    if lower.len() == 40 && std.text.skip_bytes(lower, 0, { b => std.text.is_ascii_hexdigit(b) }) == 40 { return true }
+    let from: u64 = if lower.starts_with("http://") { 7 } else if lower.starts_with("https://") { 8 } else { return false }
+    if lower.ends_with(".torrent") && lower.len() > from + 8 { return true }
+    match (try std.text.find_from(lower, ".torrent?", from + 1)) { .Ok(_) => true, .Err(_) => false }
+}
+
+pub fn App.field_mounted(mut a: App, query: str) needs { Page } {
+    a.field = Field { text: query.clone(), committed: query.clone() }
+}
+
+/// The search in the address changed.
+pub fn App.field_asked(mut a: App, query: str) needs { Page } {
+    if query != a.field.committed {
+        a.field.committed = query.clone()
+        a.field.text = query.clone()
+    }
+    a.field_waits()
+}
+
+/// Waits for typing to pause, from now, when the field holds a search it has not asked for. It starts over
+/// each time the page around the field changes.
+pub fn App.field_waits(mut a: App) needs { Page } {
+    a.clear(a.field.timer)
+    a.field.timer = .None
+    let words = web.text.trim(a.field.text)
+    if names_torrent(words) || words == web.text.trim(a.field.committed) { return }
+    a.field.timer = a.after(TYPING_MS, .Field(.Paused))
+}
+
+pub fn App.field_leave(mut a: App) needs { Page } {
+    a.clear(a.field.timer)
+    a.field = Field {}
+}
+
+fn App.commit(mut a: App, words: str) needs { Page } {
+    a.field.committed = words.clone()
+    let to = match a.route { .Torrents { everything, .. } => web.route.torrents(words, everything), _ => web.route.home(words) }
+    navigate(mut a, to, true)
+    a.field_waits()
+}
+
+pub fn App.field_heard(mut a: App, m: FieldMsg, ev: web.js.Val) needs { Page } {
+    match m {
+        .Typed => {
+            a.field.text = ev.get("currentTarget").get("value").to_text()
+            a.field_waits()
+        }
+        .Paused => a.commit(web.text.trim(a.field.text)),
+        .Clear => {
+            a.field.text = ""
+            a.commit("")
+            let _ = web.js.find("search input").call("focus", [])
+        }
+        .Pressed => {
+            let key = ev.get("key").to_text()
+            let words = web.text.trim(a.field.text)
+            if key == "Escape" && !a.field.text.is_empty() {
+                let _ = ev.call("preventDefault", [])
+                a.field.text = ""
+                a.commit("")
+            } else if key == "Enter" && names_torrent(words) {
+                let _ = ev.call("stopPropagation", [])
+                navigate(mut a, web.route.watch(words, .None), false)
+            } else if key == "Enter" && words != web.text.trim(a.field.committed) {
+                // Enter before the typing pause ends searches now, instead of opening a result of the previous query.
+                let _ = ev.call("stopPropagation", [])
+                a.commit(words)
+            } else {
+                a.quiet = true
+                if a.route is .Home { .. } { a.home_key(key, ev) }
+            }
+        }
+    }
+}
+
+/// Slash moves to the search field from anywhere but another field.
+pub fn slash(ev: web.js.Val) needs { Page } {
+    if ev.get("key").to_text() != "/" { return }
+    for held in ["metaKey", "ctrlKey", "altKey"] { if ev.get(held).truthy() { return } }
+    if ev.get("target").within("input, textarea, select") { return }
+    let _ = ev.call("preventDefault", [])
+    let input = web.js.find("search input")
+    let _ = input.call("focus", [])
+    let _ = input.call("select", [])
+}
+
+/// `status` is what the page says under the field, and `aside` stands beside that.
+pub fn search_field(a: App, label: [u8], placeholder: [u8], busy: bool, move status: str, aside: web.dom.Node) -> web.dom.Node needs { Page } {
+    let text = a.field.text
+    let said = if names_torrent(web.text.trim(text)) { "Press Enter to play this torrent" } else { status }
+    box("search", "sticky top-0 z-10 -mx-1 flex flex-col gap-2 bg-paper px-1 pt-3 pb-2", [
+        div("grid grid-cols-[--spacing(11)_1fr_auto] items-center", [
+            el("input", "col-span-full row-start-1 h-12 w-full appearance-none rounded-xl bg-raised pr-12 pl-11 text-base text-ink inset-ring inset-ring-white/10 placeholder:text-pencil focus:outline-2 focus:-outline-offset-1 focus:outline-action/70 tv:focus:outline-[0.1875rem] tv:focus:outline-ink [&::-webkit-search-cancel-button]:hidden", [
+                set("type", "search"),
+                set("name", "q"),
+                set("aria-label", label),
+                set("placeholder", placeholder),
+                set("autocomplete", "off"),
+                set("spellcheck", "false"),
+                set("enterkeyhint", "search"),
+                holds(text),
+                on("input", .Field(.Typed)),
+                on("keydown", .Field(.Pressed)),
+                focused(!a.tv && web.js.media("(pointer: fine)")),
+            ], []),
+            div("pointer-events-none col-start-1 row-start-1 flex justify-center", [
+                if busy { spinner("size-4 text-soft") } else { svg(web.icon.MAGNIFYING_GLASS_16, "size-4 fill-pencil") },
+            ]),
+            div("col-start-3 row-start-1 flex items-center pr-2", [
+                if text.is_empty() {
+                    say("kbd", "pointer-events-none mr-1.5 rounded-md px-1.5 py-0.5 font-sans text-xs font-medium text-pencil inset-ring inset-ring-white/10 max-sm:hidden tv:hidden", "/")
+                } else {
+                    press("relative hit-area flex size-8 items-center justify-center rounded-lg hover:bg-white/10", .Field(.Clear), [set("aria-label", "Clear the search")], [svg(web.icon.X_MARK_16, "size-4 fill-soft")])
+                },
+            ]),
+        ]),
+        div("flex min-h-7 items-center justify-between gap-4 px-0.5", [
+            el("p", "truncate text-sm text-pencil tabular-nums", [set("aria-live", "polite")], [txt(said)]),
+            aside,
+        ]),
+    ])
+}
+
+test "a magnet link, an infohash, or the URL of a .torrent file names a torrent" {
+    assert names_torrent("magnet:?xt=urn:btih:9b52")
+    assert names_torrent("9B5212ab9B5212ab9B5212ab9B5212ab9B5212ab")
+    assert names_torrent("https://example.com/sintel.torrent?key=1")
+    assert names_torrent("http://a.torrent")
+    assert !names_torrent("https://.torrent")
+    assert !names_torrent("magnet:?")
+    assert !names_torrent("magnet:?a b")
+    assert !names_torrent("sintel")
+    assert !names_torrent("")
+}

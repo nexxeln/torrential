@@ -1,0 +1,29 @@
+namespace search
+
+test "a config left out is what 0.8.1 starts with" {
+    let search = SearchConfig {}
+    assert search.cache_dir == .None && search.torznab.is_empty() && search.disabled.is_empty()
+    assert search.endpoints.is_empty()
+    let subtitles = SubtitleConfig {}
+    assert subtitles.online && subtitles.endpoints.is_empty()
+    let catalog = CatalogConfig {}
+    assert catalog.online && catalog.endpoint == .None && catalog.imdb_endpoint == .None
+    assert catalog.anilist_endpoint == .None && catalog.wikidata_endpoint == .None && catalog.cache_dir == .None
+}
+
+test "a printed config leaves out its key" {
+    let with_key = TorznabConfig { name: "jackett", url: "http://127.0.0.1:9117/api", api_key: .Some("k3y") }
+    let text = "${SearchConfig { torznab: [with_key.clone()] }}"
+    assert text.contains("<redacted>") && !text.contains("k3y")
+    assert "$with_key" == "TorznabConfig { name: \"jackett\", url: \"http://127.0.0.1:9117/api\", api_key: Some(\"<redacted>\") }"
+}
+
+test "configs with the same endpoints are equal in any order" {
+    let one: Map<str, str> = Map.new()
+    one.insert("nyaa", "http://a/")
+    one.insert("knaben", "http://b/")
+    let other: Map<str, str> = Map.new()
+    other.insert("knaben", "http://b/")
+    other.insert("nyaa", "http://a/")
+    assert SearchConfig { endpoints: one } == SearchConfig { endpoints: other }
+}

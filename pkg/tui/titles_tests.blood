@@ -1,0 +1,415 @@
+/// The films and shows.
+namespace tui
+
+/// What a play says when no player is installed: the address to open instead.
+fn no_player() -> core.Error {
+    let url = "http://127.0.0.1:47919/4c1e9a5d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c/0/night_of_the_living_dead.mp4"
+    core.Error.new(.NotFound, "no media player found (looked for IINA, mpv, and VLC)")
+        .hinted("open $url in any player, or set player: in /Users/ada/.config/torrential/config.yaml to the player's absolute path")
+}
+
+fn play_failed(tried: Vec<core.Tried>) -> Msg {
+    let error = core.Error.new(.NoSource, "no source of Sintel (2010) started").hinted("search the torrents for it by name")
+    error.details = .Some(core.Details { tried: .Some(tried.clone()) })
+    .TitlePlayed(.Err(error))
+}
+
+/// The first `n` rows of the list.
+fn rows(state: State, n: u64) -> Vec<str> { list_lines(state).slice(0, n) }
+
+fn list_lines(state: State) -> Vec<str> {
+    let buf = render(state)
+    [line(buf, y) for y in 4..state.size.1 - 2]
+}
+
+fn title_loading(state: State) -> bool { match state.titles.open { .Some(open) => open.page is .Loading, .None => false } }
+
+test "bare torrential opens on what to go on with and the saved titles" {
+    let state = titles_app((100, 30))
+    assert state.page == .Titles
+    let effects = state.update(.Watch(.Snapshot { jobs: jobs() }))
+    // The engine is asked what to go on with.
+    assert effects.contains(.Home { ask: 1 })
+    state.update(.Home { ask: 1, result: .Ok(home()) })
+    assert rows(state, 6) == [
+        "   continue ● Harbor Lights  S01E03 · Third Light                                         22m left",
+        "            │ Night of the Living Dead (1968)                                           1h01m left",
+        "            │",
+        "      saved │ Night of the Living Dead                                                        1968",
+        "            │ Sintel                                                                          2010",
+        "            │",
+    ]
+    let buf = render(state)
+    assert line(buf, 2) == "     search │ press / to search"
+    assert std.text.trim(footer(state)) == "enter play   l open   / search   d downloads   ? keys"
+    let (x, y) = find(buf, "Harbor Lights")
+    assert cell(buf, x, y).fg == tui.theme.INK
+    assert cell(buf, x, y).bold
+    assert buf.symbol(MARK, y) == "●"
+}
+
+test "enter on what you were watching plays it from where you stopped" {
+    let state = opened((100, 30))
+    let effects = hit(mut state, .Enter)
+    assert effects == [Effect.PlayTitle(video("tt9999901:1:3"))]
+    assert footer(state).starts_with("              Looking up the title")
+    let trying = core.AttemptEvent.Trying { rank: 1, of: 3, release: night()[0].clone() }
+    state.update(Msg.PlayStep(trying))
+    assert footer(state).starts_with("              Trying 1 of 3: Night of the Living Dead (1968)")
+    state.update(Msg.PlayStep(core.AttemptEvent.Check { check: core.Check.FirstBytes }))
+    assert footer(state).starts_with("              Waiting for the first bytes of the video")
+    assert hit(mut state, .Enter) == []
+    let resumed = played("Harbor Lights S01E03", "tt9999901:1:3", .Some(1320.0))
+    state.update(Msg.TitlePlayed(.Ok(("player-stub", resumed))))
+    assert footer(state).starts_with("              Resuming Harbor Lights S01E03 at 22:00 in player-stub")
+    let failed = core.Error.new(.NoSource, "no source of Sintel (2010) started")
+    press(mut state, "jjj")
+    assert press(mut state, "P") == [Effect.PlayTitle(video("tt1727587"))]
+    state.update(Msg.TitlePlayed(.Err(failed)))
+    assert footer(state).starts_with("              Playback failed: no source of Sintel (2010) started")
+}
+
+test "a search finds films and shows by name and enter opens one" {
+    let state = opened((100, 30))
+    press(mut state, "/night of the living dead")
+    assert hit(mut state, .Enter) == [Effect.FindTitles { search: 1, words: "night of the living dead" }]
+    assert line(render(state), 2).ends_with("searching")
+    state.update(Msg.FoundTitles { search: 1, result: .Ok(found()) })
+    assert line(render(state), 2) == "     search │ night of the living dead                                                    3 titles"
+    assert rows(state, 3) == [
+            "     titles ● Night of the Living Dead                                                        1968",
+            "            │ Night of the Living Dead                                                        1990",
+            "            │ Night of the Living Dead: The Series                                   2024 · series",
+        ]
+    assert std.text.trim(footer(state)) == "enter open   P play   / search   d downloads   ? keys"
+    assert hit(mut state, .Enter) == [Effect.Title { ask: 1, id: title_id("tt0063350") }]
+    state.update(Msg.Title { ask: 1, result: .Ok(night_page(.Some(2050.0))) })
+    assert rows(state, 7) == [
+            "       film │ Night of the Living Dead",
+            "            │ 1968 · 96 min · Horror, Thriller · rated 7.8",
+            "            │ A ragtag group of Pennsylvanians barricade themselves in an old farmhouse to remain",
+            "            │ safe from a horde of flesh-eating ghouls that are ravaging the Northeast of the",
+            "            │ United States.",
+            "            │",
+            "            ● Resume                                                                    1h01m left",
+        ]
+    assert std.text.trim(footer(state)) == "enter play   esc back   d downloads   ? keys"
+    assert hit(mut state, .Enter) == [Effect.PlayTitle(video("tt0063350"))]
+}
+
+test "a series lists its seasons and episodes and where you stopped" {
+    let state = opened((100, 30))
+    assert press(mut state, "l") == [Effect.Title { ask: 1, id: title_id("tt9999901") }]
+    assert rows(state, 2) == ["     series │ Harbor Lights", "            │ looking up the title"]
+    state.update(Msg.Title { ask: 1, result: .Ok(harbor_page()) })
+    assert rows(state, 20) == [
+            "     series │ Harbor Lights",
+            "            │ 2019 · 2 seasons · 44 min · Horror, Thriller · rated 8.1",
+            "            │ A keeper and her daughter tend the last manned lighthouse on the coast.",
+            "            │",
+            "            ● Resume S01E03  Third Light                                                  22m left",
+            "            │",
+            "   season 1 │  1  First Light                                                              watched",
+            "            │  2  Low Tide                                                                 watched",
+            "            │  3  Third Light                                                   22m left · up next",
+            "            │  4  Fog Bank",
+            "            │",
+            "   season 2 │  1  Return",
+            "            │  2  Undertow                                                              airs in 5d",
+            "            │",
+            "   specials │  1  Lighthouse Diaries",
+            "            │",
+            "            │",
+            "            │",
+            "            │",
+            "            │",
+        ]
+    press(mut state, "jj")
+    assert hit(mut state, .Enter) == [Effect.PlayTitle(video("tt9999901:1:2"))]
+    state.update(Msg.TitlePlayed(.Ok((
+        "player-stub",
+        played("Harbor Lights S01E02", "tt9999901:1:2", .None),
+    ))))
+    press(mut state, "jjjj")
+    assert state.pick() == Option.Some(tui.titles.Pick.Episode(core.Episode { season: 2, episode: 2 }))
+    assert hit(mut state, .Enter) == []
+    assert footer(state).starts_with("              S02E02 has not aired yet.")
+    press(mut state, "g")
+    assert state.pick() == Option.Some(tui.titles.Pick.Next)
+    assert press(mut state, "P") == [Effect.PlayTitle(video("tt9999901"))]
+}
+
+test "a finished film and a caught up series play from the start" {
+    let state = film((100, 30))
+    state.update(Msg.Title { ask: 1, result: .Ok(night_page(.Some(5750.0))) })
+    assert list_lines(state)[6] == "            ● Play"
+    let caught_up = harbor_page()
+    caught_up.next = .None
+    let state = series((100, 30))
+    state.update(Msg.Title { ask: 1, result: .Ok(caught_up) })
+    assert list_lines(state)[4] == "            ● Play S01E01  First Light"
+}
+
+test "esc steps back from a title to the search to the home lists" {
+    let state = film((100, 30))
+    assert hit(mut state, .Esc) == [Effect.Home { ask: 2 }]
+    assert state.pick() == Option.Some(tui.titles.Pick.Found(title_id("tt0063350")))
+    hit(mut state, .Esc)
+    assert state.titles.found.is_none() == true
+    assert state.titles.query.text == ""
+    assert state.pick() == Option.Some(tui.titles.Pick.Continue(video("tt9999901:1:3")))
+    hit(mut state, .Esc)
+    assert state.titles.typing
+    hit(mut state, .Esc)
+    assert !state.titles.typing
+}
+
+test "the downloads are one key away and t comes back" {
+    let state = opened((100, 30))
+    press(mut state, "d")
+    assert state.page == .Downloads
+    assert cursor_name(state) == "wikipedia-en-2026-09-text"
+    assert footer(state).starts_with("              Press t for films and shows.")
+    assert press(mut state, "t") == [Effect.Home { ask: 2 }]
+    assert state.page == .Titles
+    assert state.toast.is_none() == true
+    assert state.pick() == Option.Some(tui.titles.Pick.Continue(video("tt9999901:1:3")))
+}
+
+test "with no downloads esc in the empty torrent search comes back" {
+    let state = titles_app((100, 30))
+    state.update(Msg.Watch(core.Event.Snapshot { jobs: [] }))
+    state.update(Msg.Home { ask: 1, result: .Ok(home()) })
+    press(mut state, "d")
+    assert state.page == .Downloads
+    assert footer(state).starts_with("              Press esc for films and shows.")
+    press(mut state, "arch")
+    hit(mut state, .Esc)
+    assert state.page == .Downloads
+    assert state.query.text == ""
+    assert hit(mut state, .Esc) == [Effect.Home { ask: 2 }]
+    assert state.page == .Titles
+}
+
+test "the update key shows only where keys are not typed" {
+    let state = opened((100, 30))
+    state.update(Msg.NewerVersion("0.5.1"))
+    state.toast = .None
+    assert footer(state).starts_with("              torrential 0.5.1 available · U update")
+    press(mut state, "/")
+    state.toast = .None
+    assert footer(state).starts_with("              torrential 0.5.1 available ")
+    assert !footer(state).contains("U update")
+}
+
+test "typing d into the search box types it" {
+    let state = empty((100, 30))
+    press(mut state, "dune")
+    assert state.page == .Titles
+    assert state.titles.query.text == "dune"
+}
+
+test "the home lists are asked again when the engine comes back" {
+    let state = opened((100, 30))
+    let effects = state.update(.Watch(.Snapshot { jobs: jobs() }))
+    // The engine was there all along.
+    for e in effects { assert !(e is .Home { .. }) }
+    state.update(.WatchLost(core.Error.new(.DaemonUnavailable, "the engine closed the connection")))
+    assert state.update(.Watch(.Snapshot { jobs: jobs() })).contains(.Home { ask: 2 })
+}
+
+test "an empty home says what to do and an absent engine says so" {
+    let state = empty((100, 30))
+    assert rows(state, 2) == [
+            "            │ Search for a film or a show to watch.",
+            "            │ It plays in your player while it downloads."
+        ]
+    assert state.titles.typing
+    assert std.text.trim(footer(state)) == "enter search   f1 keys"
+    let gone = titles_app((100, 30))
+    gone.update(Msg.WatchLost(core.Error.new(.DaemonUnavailable, "connection refused")))
+    assert list_lines(gone)[..2] == [
+            "     engine │ Cannot reach the engine.",
+            "            │ Films and shows are unavailable until the engine is running.",
+        ]
+    press(mut gone, "nosferatu")
+    hit(mut gone, .Enter)
+    gone.update(Msg.FoundTitles { search: 1, result: .Ok([]) })
+    assert list_lines(gone)[..2] == ["     titles │ No films or shows named \"nosferatu\".", "            │ Try fewer or different words."]
+}
+
+test "a late answer to an old search or title changes nothing" {
+    let state = searching((100, 30))
+    press(mut state, "/sintel")
+    hit(mut state, .Enter)
+    state.update(.FoundTitles { search: 1, result: .Ok(found()) })
+    assert state.titles.found.is_some()
+    if state.titles.found is .Some(f) { assert f.titles is .Loading }
+    state.update(.FoundTitles { search: 2, result: .Ok([sintel()]) })
+    assert hit(mut state, .Enter) == [Effect.Title { ask: 1, id: title_id("tt1727587") }]
+    hit(mut state, .Esc)
+    assert hit(mut state, .Enter) == [Effect.Title { ask: 2, id: title_id("tt1727587") }]
+    state.update(.Title { ask: 1, result: .Ok(night_page(.None)) })
+    assert title_loading(state)
+}
+
+test "a late answer to an older home or title request changes nothing" {
+    let state = opened((100, 30))
+    press(mut state, "d")
+    assert press(mut state, "t") == [Effect.Home { ask: 2 }]
+    press(mut state, "d")
+    assert press(mut state, "t") == [Effect.Home { ask: 3 }]
+    state.update(.Home { ask: 3, result: .Ok(home()) })
+    state.update(.Home { ask: 2, result: .Err(core.Error.new(.DaemonUnavailable, "the engine did not respond in time")) })
+    assert state.titles.home == tui.titles.Load.Ready(home())
+
+    assert press(mut state, "l") == [Effect.Title { ask: 1, id: title_id("tt9999901") }]
+    hit(mut state, .Esc)
+    assert press(mut state, "l") == [Effect.Title { ask: 2, id: title_id("tt9999901") }]
+    state.update(.Title { ask: 1, result: .Err(core.Error.new(.FetchFailed, "cannot look up tt9999901 on Cinemeta")) })
+    assert title_loading(state)
+    state.update(.Title { ask: 2, result: .Ok(harbor_page()) })
+    assert state.titles.open.is_some()
+    if state.titles.open is .Some(open) { assert open.page == tui.titles.Load.Ready(harbor_page()) }
+}
+
+test "esc clears the search box then leaves it even when nothing was found" {
+    let state = opened((100, 30))
+    press(mut state, "/nosferatu")
+    hit(mut state, .Enter)
+    state.update(Msg.FoundTitles { search: 1, result: .Ok([]) })
+    press(mut state, "/")
+    assert state.titles.typing == true
+    assert state.titles.query.text == "nosferatu"
+    hit(mut state, .Esc)
+    assert state.titles.typing == true
+    assert state.titles.query.text == ""
+    hit(mut state, .Esc)
+    assert state.titles.typing == false
+    assert state.titles.found.is_none() == true
+    assert state.pick() == Option.Some(tui.titles.Pick.Continue(video("tt9999901:1:3")))
+
+    let nothing = empty((100, 30))
+    press(mut nothing, "dune")
+    hit(mut nothing, .Esc)
+    hit(mut nothing, .Esc)
+    assert nothing.titles.typing == false
+    assert nothing.titles.query.text == ""
+    assert std.text.trim(footer(nothing)) == "/ search   d downloads   ? keys"
+}
+
+test "a play that fails says why and what to do in place of the list until esc" {
+    let state = opened((100, 30))
+    hit(mut state, .Enter)
+    state.update(.TitlePlayed(.Err(no_player())))
+    assert rows(state, 5) == [
+        "       play │ Playback failed: no media player found (looked for IINA, mpv, and VLC)",
+        "            │ open http://127.0.0.1:47919/4c1e9a5d3b8e2f1c4a5d3b8e2f1c4a5d3b8e2f1c/0/night_of_the_",
+        "            │ living_dead.mp4 in any player, or set player: in",
+        "            │ /Users/ada/.config/torrential/config.yaml to the player's absolute path",
+        "            │",
+    ]
+    assert footer(state).starts_with("              Playback failed: no media player found")
+    later(mut state, 8000)
+    state.update(.Tick)
+    assert std.text.trim(footer(state)) == "esc close   / search   d downloads   ? keys"
+
+    hit(mut state, .Esc)
+    assert rows(state, 1) == ["   continue ● Harbor Lights  S01E03 · Third Light                                         22m left"]
+    press(mut state, "jjj")
+    assert press(mut state, "P") == [Effect.PlayTitle(video("tt1727587"))]
+    assert rows(state, 1) == ["   continue │ Harbor Lights  S01E03 · Third Light                                         22m left"]
+    state.update(play_failed([
+        core.Tried { release: result_id("4c1e9a"), reason: .NoData { waited_s: 30 } }, core.Tried { release: result_id("b7f20d"), reason: .NoVideo },
+    ]))
+    assert rows(state, 5) == [
+        "       play │ Playback failed: no source of Sintel (2010) started",
+        "            │ Skipped 4c1e9a: no data arrived in 30s",
+        "            │ Skipped b7f20d: none of its files is the video",
+        "            │ search the torrents for it by name",
+        "            │",
+    ]
+    hit(mut state, .Esc)
+    assert rows(state, 1) == ["   continue │ Harbor Lights  S01E03 · Third Light                                         22m left"]
+    assert !state.titles.typing
+    assert state.pick() == Option.Some(tui.titles.Pick.Saved(title_id("tt1727587")))
+}
+
+test "a skipped source wraps on a narrow terminal like the message and the hint" {
+    let state = opened((47, 19))
+    hit(mut state, .Enter)
+    state.update(play_failed([
+        core.Tried { release: result_id("4c1e9a"), reason: .Unplayable { container: "mkv" } }, core.Tried { release: result_id("b7f20d"), reason: .NoVideo },
+    ]))
+    assert rows(state, 8) == [
+        "│ play",
+        "│ Playback failed: no source of Sintel (2010)",
+        "│ started",
+        "│ Skipped 4c1e9a: its .mkv file needs ffmpeg,",
+        "│ which is not installed",
+        "│ Skipped b7f20d: none of its files is the",
+        "│ video",
+        "│ search the torrents for it by name",
+    ]
+}
+
+test "a failed play taller than the screen shows from its first row and scrolls on its own" {
+    let state = opened((47, 12))
+    hit(mut state, .Enter)
+    state.update(Msg.TitlePlayed(.Err(no_player())))
+    assert list_lines(state) == [
+            "│ play",
+            "│ Playback failed: no media player found",
+            "│ (looked for IINA, mpv, and VLC)",
+            "│ open http://127.0.0.1:47919/4c1e9a5d3b8e2f1c",
+            "│ 4a5d3b8e2f1c4a5d3b8e2f1c/0/night_of_the_livi",
+            "↓ ng_dead.mp4 in any player, or set player: in",
+        ]
+    press(mut state, "G")
+    assert list_lines(state) == [
+            "↑ (looked for IINA, mpv, and VLC)",
+            "│ open http://127.0.0.1:47919/4c1e9a5d3b8e2f1c",
+            "│ 4a5d3b8e2f1c4a5d3b8e2f1c/0/night_of_the_livi",
+            "│ ng_dead.mp4 in any player, or set player: in",
+            "│ /Users/ada/.config/torrential/config.yaml to",
+            "│ the player's absolute path",
+        ]
+    press(mut state, "k")
+    assert list_lines(state)[0] == "↑ Playback failed: no media player found"
+    assert press(mut state, "P") == []
+
+    hit(mut state, .Esc)
+    assert rows(state, 3) == [
+            "│ continue",
+            "● Harbor Lights  S01E03 · Third Lig…  22m left",
+            "│ Night of the Living Dead (1968)   1h01m left"
+        ]
+
+    hit(mut state, .Enter)
+    state.update(Msg.TitlePlayed(.Err(no_player())))
+    press(mut state, "/sintel")
+    hit(mut state, .Enter)
+    state.update(Msg.FoundTitles { search: 1, result: .Ok([sintel()]) })
+    assert rows(state, 2) == ["│ titles", "● Sintel                                  2010"]
+}
+
+test "a long series scrolls with the cursor and keeps the season in the margin" {
+    let state = series((100, 12))
+    press(mut state, "jjjjj")
+    assert list_lines(state) == [
+            "   season 1 ↑  3  Third Light                                                   22m left · up next",
+            "            │  4  Fog Bank",
+            "            │",
+            "   season 2 ●  1  Return",
+            "            │  2  Undertow                                                              airs in 5d",
+            "            ↓",
+        ]
+    press(mut state, "G")
+    let lines = list_lines(state)
+    assert lines[0] == "   season 1 ↑  4  Fog Bank"
+    assert lines[5] == "   specials ●  1  Lighthouse Diaries"
+}
+
+test "a synopsis breaks at every kind of whitespace" {
+    assert tui.titles.wrap("one\u{2028}two\u{85}three\u{a0}four", 9, 9) == ["one two", "three", "four"]
+}

@@ -1,0 +1,306 @@
+/// A TV and an engine that stand in for real ones, for the tests of whole casts.
+namespace daemon.cast
+
+const TV: str = "192.168.1.40"
+const HOME: str = "192.168.1.23"
+const PORT: u16 = 47919
+const SINK: str = "http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_HP_HD_AAC,http-get:*:video/x-mkv:*,http-get:*:audio/mpeg:*"
+
+/// What the fake TV has been told, and what it is doing.
+struct Screen {
+    sink: str = SINK
+    /// Each action's name and body, oldest first.
+    actions: Vec<(str, str)> = []
+    uri: str = ""
+    transport: str = "NO_MEDIA_PRESENT"
+    /// Seconds.
+    position: u64 = 0
+    volume: str = "0"
+    /// Actions it answers with a UPnP fault, by its code.
+    faults: Vec<(str, u32)> = []
+    /// Actions it hangs up on.
+    hang_up: Vec<str> = []
+    /// The end of the name of a file it refuses, and of one it takes and does not play.
+    refuses: str = "nothing"
+    cannot_play: str = "nothing"
+    /// The next action of this name takes a second and a half.
+    slow: str = ""
+    /// Whether a seek is answered before the TV gets there, and where it is going.
+    lags: bool = false
+    going: Option<u64> = .None
+    /// The word that answers at the engine's port.
+    hello: str = ""
+}
+
+/// A torrent the fake engine knows.
+struct Tape {
+    id: u8
+    files: Vec<(str, u64)>
+    /// The release a title play finds it as, when it is one of Night of the Living Dead.
+    release: str = ""
+    /// Whether anyone shares it, so it starts.
+    shared: bool = true
+}
+
+/// What the fake engine was asked, and what it holds.
+struct Desk {
+    tapes: Vec<Tape> = []
+    /// How much plays, and whether an update is being installed.
+    open: u64 = 0
+    updating: bool = false
+    /// Each open stream: its number and its download.
+    streams: Vec<(u64, u8)> = []
+    last: u64 = 0
+    /// What it was asked, in words.
+    log: Vec<str> = []
+    /// Who keeps the place in the film: nobody, a browser tab, or a cast.
+    keeper: u64 = 0
+    watched: Option<core.Watched> = .None
+    /// How far the clock is ahead, in nanoseconds.
+    ahead: u64 = 0
+}
+
+const TAB: u64 = 1_000
+
+shareable service Stage {
+    fn screen() -> Screen;
+    fn desk() -> Desk;
+    /// Carries out an action, unless the TV hangs up. The status and what the answer holds.
+    fn act(name: str, body: str) -> Option<(u16, str)>;
+    fn slow(name: str) -> bool;
+    fn at(position: u64);
+    fn transport(state: str);
+    /// Changes one of the TV's ways, by the name of its field.
+    fn way(name: str, value: str);
+    fn tape(tape: Tape);
+    fn share(id: u8);
+    fn updating(now: bool);
+    /// Moves the clock ahead.
+    fn pass(seconds: u64);
+    fn open() -> bool;
+    fn done();
+    fn stream(id: u8) -> u64;
+    fn release(stream: u64);
+    fn log(line: str);
+    fn keep(who: u64);
+    fn leave(who: u64);
+    fn save(who: u64, watched: core.Watched) -> bool;
+}
+
+layer Stage.Mem: Stage {
+    let tv: std.sync.Shared<std.sync.Mutex<Screen>> = std.sync.Shared.new_mutex<Screen>(Screen {})
+    let engine: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(Desk {})
+    fn screen() -> Screen { tv.with_mutex { mut s => s.clone() } }
+    fn desk() -> Desk { engine.with_mutex { mut d => d.clone() } }
+    fn act(name: str, body: str) -> Option<(u16, str)> { tv.with_mutex { mut s => acted(mut s, name, body) } }
+    fn slow(name: str) -> bool {
+        tv.with_mutex { mut s =>
+            let slow = s.slow == name
+            if slow { s.slow = "" }
+            slow
+        }
+    }
+    fn at(position: u64) { tv.with_mutex { mut s => s.position = position } }
+    fn transport(state: str) { tv.with_mutex { mut s => s.transport = state.clone() } }
+    fn way(name: str, value: str) { tv.with_mutex { mut s => changed(mut s, name, value) } }
+    fn tape(tape: Tape) { engine.with_mutex { mut d => d.tapes.push(tape.clone()) } }
+    fn share(id: u8) { engine.with_mutex { mut d => for i in 0..d.tapes.len() { if d.tapes[i].id == id { d.tapes[i].shared = true } } } }
+    fn updating(now: bool) { engine.with_mutex { mut d => d.updating = now } }
+    fn pass(seconds: u64) { engine.with_mutex { mut d => d.ahead += seconds * SECOND } }
+    fn open() -> bool {
+        engine.with_mutex { mut d =>
+            if !d.updating { d.open += 1 }
+            !d.updating
+        }
+    }
+    fn done() { engine.with_mutex { mut d => d.open -= 1 } }
+    fn stream(id: u8) -> u64 {
+        engine.with_mutex { mut d =>
+            d.last += 1
+            d.streams.push((d.last, id))
+            d.last
+        }
+    }
+    fn release(stream: u64) {
+        engine.with_mutex { mut d =>
+            released(mut d, stream)
+        }
+    }
+    fn log(line: str) { engine.with_mutex { mut d => d.log.push(line.clone()) } }
+    fn keep(who: u64) { engine.with_mutex { mut d => d.keeper = who } }
+    fn leave(who: u64) { engine.with_mutex { mut d => if d.keeper == who { d.keeper = 0 } } }
+    fn save(who: u64, watched: core.Watched) -> bool {
+        engine.with_mutex { mut d =>
+            if d.keeper == 0 { d.keeper = who }
+            if d.keeper == who && watched.position > core.WORTH_SAVING { d.watched = .Some(watched.clone()) }
+            d.keeper == who
+        }
+    }
+}
+
+fn changed(mut s: Screen, name: str, value: str) {
+    match name {
+        "sink" => s.sink = value.clone()
+        "hello" => s.hello = value.clone()
+        "refuses" => s.refuses = value.clone()
+        "cannot_play" => s.cannot_play = value.clone()
+        "hang_up" => s.hang_up.push(value.clone())
+        "fault" => s.faults.push((value.clone(), 501))
+        "no_rel_time" => s.faults.push(("REL_TIME", 710))
+        "slow" => s.slow = value.clone()
+        "lags" => s.lags = true
+        _ => {}
+    }
+}
+
+fn argument(body: str, name: str) -> str { daemon.cast.xml.text(body, name) ?? "" }
+
+/// Does what an action asks, as the fake TV of 0.8.1's tests does.
+fn acted(mut s: Screen, name: str, body: str) -> Option<(u16, str)> {
+    s.actions.push((name.clone(), body.clone()))
+    if s.hang_up.contains(name) { return .None }
+    let uri = argument(body, "CurrentURI")
+    let code: u32 = if name == "SetAVTransportURI" && uri.ends_with(s.refuses) { 501 } else { 0 }
+    for f in s.faults { if f.0 == name || name == "Seek" && f.0 == argument(body, "Unit") { code = f.1 } }
+    if code != 0 { return .Some((500, "<UPnPError><errorCode>$code</errorCode><errorDescription>Action Failed</errorDescription></UPnPError>")) }
+    let out = ""
+    match name {
+        "GetProtocolInfo" => out = "<Source></Source><Sink>${s.sink}</Sink>"
+        "SetAVTransportURI" => {
+            if !s.uri.is_empty() { s.position = 0 }
+            s.uri = uri
+            s.transport = "STOPPED"
+        }
+        "Play" => s.transport = if s.uri.ends_with(s.cannot_play) { "STOPPED" } else { "PLAYING" }
+        "Pause" => s.transport = "PAUSED_PLAYBACK"
+        "Stop" => s.transport = "STOPPED"
+        "Seek" => {
+            let to = (daemon.cast.upnp.seconds(argument(body, "Target")) ?? 0.0).to_u64()
+            if s.lags { s.going = .Some(to) } else { s.position = to }
+        }
+        "SetVolume" => s.volume = argument(body, "DesiredVolume")
+        "GetVolume" => out = "<CurrentVolume>${s.volume}</CurrentVolume>"
+        "GetTransportInfo" => out = "<CurrentTransportState>${s.transport}</CurrentTransportState><CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>"
+        "GetPositionInfo" => out = "<Track>1</Track><TrackDuration>1:36:00</TrackDuration><TrackURI>${daemon.cast.xml.escape(s.uri)}</TrackURI><RelTime>${daemon.cast.upnp.clock(s.position.to_f64())}</RelTime><AbsTime>NOT_IMPLEMENTED</AbsTime>"
+        _ => {}
+    }
+    .Some((200, "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:${name}Response xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">$out</u:${name}Response></s:Body></s:Envelope>"))
+}
+
+/// A device description, with services that take actions at `controls`.
+fn description(name: str, udn: str, controls: str) -> str {
+    let services = ""
+    for kind in ["AVTransport", "RenderingControl", "ConnectionManager"] {
+        services.push("<service><serviceType>urn:schemas-upnp-org:service:$kind:1</serviceType><controlURL>$controls/$kind/control</controlURL></service>")
+    }
+    "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><friendlyName>$name</friendlyName><UDN>$udn</UDN><serviceList>$services</serviceList></device></root>"
+}
+
+/// The home network with the fake TV on it.
+layer Room: Lan needs { Stage } {
+    fn ask(ask: Ask) -> Answer fails { fetch.Error } {
+        if ask.url == "http://$HOME:$PORT$HELLO" {
+            let hello = Stage.screen().hello
+            return Answer { status: 200, body: std.bytes.of_str(hello), length: .Some(hello.len()) }
+        }
+        if !ask.url.starts_with("http://$TV:1876/") { fail .Timeout }
+        let body = ask.body.clone() ?? return Answer { status: 200, body: std.bytes.of_str(description("Fake TV", "uuid:fake-tv", "")) }
+        let name = (core.text.rsplit_once(ask.headers[1].value, "#") ?? ("", "")).1.replace("\"", "")
+        if Stage.slow(name) { nap(1_500) }
+        let (status, out) = Stage.act(name, body) ?? fail .Timeout
+        Answer { status, body: std.bytes.of_str(out) }
+    }
+    fn search(_find: daemon.cast.ssdp.Find) -> Vec<daemon.cast.ssdp.Heard> {
+        let location: Option<std.url.Url> = try std.url.parse("http://$TV:1876/description.xml")
+        match location { .Some(location) => [daemon.cast.ssdp.Heard { location, from: std.sys.Ipv4Addr.parse(TV) ?? std.sys.Ipv4Addr.UNSPECIFIED }], .None => [] }
+    }
+    fn facing(_ip: std.sys.Ipv4Addr) -> std.sys.Ipv4Addr fails { std.sys.IoError } { std.sys.Ipv4Addr.parse(HOME) ?? fail std.sys.io(.Invalid, "") }
+}
+
+/// Waits this many milliseconds. False when the task is cancelled first.
+fn nap(ms: u64) -> bool {
+    let bell = daemon.Bell.new()
+    defer bell.close()
+    let _ = bell.wait(0, .Some(ms * 1_000_000))
+    !std.tasks.scope_cancelled()
+}
+
+fn torrent_id(id: u8) -> core.TorrentId { core.TorrentId { bytes: [id; 20] } }
+
+fn hex(id: u8) -> Option<str> { .Some(torrent_id(id).hex()) }
+
+fn tape_of(id: core.TorrentId) -> Tape needs { Stage } fails { core.Error } {
+    for t in Stage.desk().tapes { if torrent_id(t.id) == id { return t.clone() } }
+    fail core.Error.new(.NotFound, "no such torrent")
+}
+
+/// The engine, with the torrents a test gives it. A title play takes the first shared release the TV plays.
+layer Backstage: Engine needs { Stage } {
+    fn open() fails { core.Error } { if !Stage.open() { fail core.Error.new(.DaemonUnavailable, "torrential is updating, try again in a few seconds") } }
+    fn done() { Stage.done() }
+    fn stream(id: core.TorrentId, file: u32) -> u64 fails { core.Error } {
+        let tape = tape_of(id)?
+        if file.to_u64() >= tape.files.len() { fail core.Error.internal("no such file") }
+        Stage.stream(tape.id)
+    }
+    fn release(stream: u64) { Stage.release(stream) }
+    fn let_go(id: core.TorrentId) { Stage.log("let go ${id.hex()[0..2]}") }
+    fn keep(cast: u64, _video: core.VideoRef) { Stage.keep(cast) }
+    fn leave(cast: u64, _video: core.VideoRef) { Stage.leave(cast) }
+    fn save(cast: u64, watched: core.Watched) fails { core.Error } { let _ = Stage.save(cast, watched) }
+    fn resume_at(_video: core.VideoRef) -> Option<f64> fails { core.Error } { match Stage.desk().watched { .Some(w) => w.resume_at(), .None => .None } }
+    fn card(title: core.TitleId) -> core.TitleCard fails { core.Error } { night(title) }
+    fn pinned(_video: core.VideoRef, prefix: str) -> core.Release fails { core.Error } {
+        for t in Stage.desk().tapes { if torrent_id(t.id).hex().starts_with(prefix) { return core.Release { id: .Torrent(torrent_id(t.id)), name: t.release.clone() } } }
+        fail core.Error.new(.NotFound, "no source has an ID that starts with $prefix")
+    }
+    fn play(ask: PlayTitle, report: |core.AttemptEvent| -> ()) -> Played fails { core.Error } {
+        Stage.log("play ${match ask.pin { .Some(id) => id.text()[0..2].clone(), .None => "any" }}")
+        report(.Resolved { video: ask.video.clone(), title: night(ask.video.title), episode: .None })
+        loop {
+            let known = false
+            for t in Stage.desk().tapes {
+                if t.release.is_empty() || ask.pin is .Some(pin) && pin != core.ReleaseId.Torrent(torrent_id(t.id)) { continue }
+                if !ask.plays.takes_quality(core.Quality.parse(t.release)) || !ask.plays.opens_file(t.files[0].0, false) { continue }
+                known = true
+                if t.shared {
+                    let resume_at = kept_at()
+                    return Played { name: "Night of the Living Dead (1968)", video: ask.video.clone(), release: .Torrent(torrent_id(t.id)), job: torrent_id(t.id), file: 0, resume_at }
+                }
+            }
+            if !known { fail core.Error.new(.NoSource, "no source of Night of the Living Dead (1968) plays now") }
+            if !nap(10) { fail core.Error.new(.Interrupted, "the play was cancelled") }
+        }
+    }
+    fn begin(target: core.Target, file: Option<u32>, _until: u64, refuse: |str| -> Option<core.Error>) -> Begun fails { core.Error } {
+        let id: u8 = match target { .Prefix(hex) => (core.text.parse_u32(hex) ?? 0).to_u8(), _ => 0 }
+        let tape = tape_of(torrent_id(id))?
+        let index = file ?? 0
+        let path = tape.files[index.to_u64()].0.clone()
+        if refuse(path) is .Some(error) { fail error }
+        Stage.log("begin $path")
+        Begun { id: torrent_id(id), file: index, path, title: .None }
+    }
+    fn metainfo(id: core.TorrentId, _until: u64) -> daemon.Metainfo fails { core.Error } {
+        let files = [daemon.MetaFile { path: f.0.clone(), size: f.1 } for f in tape_of(id)?.files]
+        daemon.Metainfo.new(core.InfoHash.V1(id.bytes), "Night", files, false, [])?
+    }
+    fn duration(_id: core.TorrentId, _file: u32) -> Option<f64> { .None }
+}
+
+fn kept_at() -> Option<f64> needs { Stage } { match Stage.desk().watched { .Some(w) => w.resume_at(), .None => .None } }
+
+fn night(id: core.TitleId) -> core.TitleCard { core.TitleCard { id: id.clone(), kind: .Film, name: "Night of the Living Dead", year: .Some(1968), rating: .None } }
+
+/// The real clock, as far ahead as the test moved it.
+layer Moved: std.sys.Clock needs { std.sys.Clock, Stage } {
+    fn now() -> u64 { std.sys.Clock.now() + Stage.desk().ahead }
+    ..
+}
+
+fn released(mut d: Desk, stream: u64) {
+    let open = d.streams.len()
+    d.streams.retain { s => s.0 != stream }
+    // Each is released once.
+    if d.streams.len() + 1 != open { d.streams.push((0, 0)) }
+}

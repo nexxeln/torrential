@@ -1,0 +1,366 @@
+/// Cinemeta's answers, read into the core catalog types. Nothing else sees its JSON.
+namespace search.cinemeta
+
+/// The path segment Cinemeta names a kind by.
+pub fn segment(kind: core.TitleKind) -> str { match kind { .Film => "movie", .Series => "series" } }
+
+fn kind_of(segment: str) -> Option<core.TitleKind> { match segment { "movie" => .Some(.Film), "series" => .Some(.Series), _ => .None } }
+
+/// A title's details, with the address of each picture Cinemeta named for it.
+@derive(Eq, Show)
+pub struct Described { pub details: core.TitleDetails, pub pictures: Pictures }
+
+@derive(Eq, Show)
+pub struct Pictures {
+    poster: Option<std.url.Url> = .None
+    background: Option<std.url.Url> = .None
+    logo: Option<std.url.Url> = .None
+    thumbnails: Vec<Thumbnail> = []
+}
+
+@derive(Eq, Show)
+struct Thumbnail { episode: core.Episode, address: std.url.Url }
+
+pub fn Pictures.address(p: Pictures, kind: core.ArtKind) -> Option<std.url.Url> {
+    match kind {
+        .Poster => p.poster.clone(),
+        .Background => p.background.clone(),
+        .Logo => p.logo.clone(),
+        .Thumbnail(episode) => {
+            // Of two pictures for one episode the last counts.
+            for i in 0..p.thumbnails.len() {
+                let at = p.thumbnails.len() - 1 - i
+                if p.thumbnails[at].episode == episode { return .Some(p.thumbnails[at].address.clone()) }
+            }
+            .None
+        }
+    }
+}
+
+// ---- a title as Cinemeta writes it ----
+
+const META: [str; 15] = [
+    "id", "type", "name", "releaseInfo", "year", "imdbRating", "description", "genres", "runtime", "cast", "country", "poster",
+    "background", "logo", "videos",
+]
+const VIDEO: [str; 10] = [
+    "season", "episode", "number", "name", "title", "released", "firstAired", "overview", "description", "thumbnail",
+]
+
+/// The values of `names` in an object, or a list of all of them in order. A null counts as left out.
+fn fields(v: search.json.Value, names: [str]) -> Option<Vec<search.json.Value>> {
+    match v {
+        .Map(_) => .Some([v.member(n) ?? search.json.Value.Null for n in names]),
+        .List(items) => if items.len() == names.len { .Some(items.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// A field of another type than it should have, which leaves out all of what it is in.
+struct Odd {}
+
+fn text(v: search.json.Value) -> Option<str> fails { Odd } {
+    match v { .Null => .None, .Text(s) => .Some(s.clone()), _ => fail Odd {} }
+}
+
+/// A string or a number, as Cinemeta writes years and ratings either way.
+fn loose(v: search.json.Value) -> Option<str> fails { Odd } {
+    match v { .Null => .None, .Text(s) => .Some(s.clone()), .Number(n) => .Some(n.text()), _ => fail Odd {} }
+}
+
+fn whole(v: search.json.Value) -> Option<u32> fails { Odd } {
+    match v {
+        .Null => .None,
+        .Number(n) => match n { .Whole(n) => if n <= 4294967295 { .Some(n.to_u32()) } else { fail Odd {} }, _ => fail Odd {} },
+        _ => fail Odd {},
+    }
+}
+
+fn texts(v: search.json.Value) -> Vec<str> fails { Odd } {
+    match v {
+        .Null => [],
+        .List(items) => {
+            let out: Vec<str> = []
+            for item in items { match item { .Text(s) => out.push(s.clone()), _ => fail Odd {} } }
+            out
+        }
+        _ => fail Odd {},
+    }
+}
+
+struct Meta {
+    id: str
+    kind: Option<str>
+    name: Option<str>
+    release_info: Option<str>
+    year: Option<str>
+    rating: Option<str>
+    description: Option<str>
+    genres: Vec<str>
+    runtime: Option<str>
+    cast: Vec<str>
+    country: Option<str>
+    poster: Option<str>
+    background: Option<str>
+    logo: Option<str>
+    videos: Vec<search.json.Value>
+}
+
+fn Meta.read(v: search.json.Value) -> Meta fails { Odd } {
+    let f: Vec<search.json.Value> = fields(v, META) ?? fail Odd {}
+    Meta {
+        id: text(f[0])? ?? fail Odd {},
+        kind: text(f[1])?,
+        name: text(f[2])?,
+        release_info: loose(f[3])?,
+        year: loose(f[4])?,
+        rating: loose(f[5])?,
+        description: text(f[6])?,
+        genres: texts(f[7])?,
+        runtime: loose(f[8])?,
+        cast: texts(f[9])?,
+        country: text(f[10])?,
+        poster: text(f[11])?,
+        background: text(f[12])?,
+        logo: text(f[13])?,
+        videos: match f[14] { .Null => [], .List(items) => items.clone(), _ => fail Odd {} },
+    }
+}
+
+fn Meta.of(v: search.json.Value) -> Option<Meta> {
+    let m: Option<Meta> = try Meta.read(v)
+    m
+}
+
+/// The card for this title, when its ID is a title ID and it has a name.
+fn Meta.card(m: Meta, kind: core.TitleKind) -> Option<core.TitleCard> {
+    let name = unescaped(m.name ?? "")
+    if name.is_empty() { return .None }
+    let id = core.TitleId.of_text(m.id) ?? return .None
+    let year: Option<str> = if m.release_info.is_some() { m.release_info.clone() } else { m.year.clone() }
+    .Some(core.TitleCard {
+        id, kind, name,
+        year: match year { .Some(y) => first_year(y), .None => .None },
+        rating: match m.rating { .Some(r) => rating_of(r), .None => .None },
+    })
+}
+
+// ---- answers ----
+
+const LISTING: [str; 1] = ["metas?"]
+const ANSWER: [str; 1] = ["meta?"]
+
+/// The titles of a search answer in Cinemeta's order. A title without a title ID or a name is left out.
+pub fn listing(body: [u8], kind: core.TitleKind) -> Vec<search.Listed> fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let metas: Vec<search.json.Value> = []
+    r.object("Listing")?
+    while r.field("Listing", LISTING)?.is_some() {
+        if r.null()? { continue }
+        r.list()?
+        while r.more()? { metas.push(r.value()?) }
+    }
+    r.end()?
+    let out: Vec<search.Listed> = []
+    for v in metas {
+        if Meta.of(v) is .Some(m) { if m.card(kind) is .Some(card) { out.push(search.Listed { card, poster: address(m.poster) }) } }
+    }
+    out
+}
+
+/// The title `id` as a details answer describes it. None when the answer names no such title, as Cinemeta's
+/// `{}` for a film asked for as a series, or a meta with no ID or no name for an unknown ID.
+pub fn described(body: [u8], id: core.TitleId) -> Option<Described> fails { search.Unread } {
+    let r = search.json.Reader.new(body)
+    let meta: Option<search.json.Value> = .None
+    r.object("Answer")?
+    while r.field("Answer", ANSWER)?.is_some() { if !r.null()? { meta = .Some(r.value()?) } }
+    r.end()?
+    match meta { .Some(v) => described_by(v, id), .None => .None }
+}
+
+fn described_by(v: search.json.Value, id: core.TitleId) -> Option<Described> {
+    let m = Meta.of(v) ?? return .None
+    let kind = kind_of(m.kind ?? "") ?? return .None
+    let card = m.card(kind) ?? return .None
+    if card.id != id { return .None }
+    let episodes: Vec<core.EpisodeInfo> = []
+    let pictures = Pictures { poster: address(m.poster), background: address(m.background), logo: address(m.logo) }
+    if kind == core.TitleKind.Series {
+        for v in m.videos {
+            let read: Option<Option<Video>> = try Video.read(v)
+            if read is .Some(.Some(video)) {
+                if video.picture is .Some(address) { pictures.thumbnails.push(Thumbnail { episode: video.info.episode, address: address.clone() }) }
+                episodes.push(video.info.clone())
+            }
+        }
+    }
+    let synopsis = unescaped(m.description ?? "")
+    let details = core.TitleDetails {
+        card,
+        synopsis: if synopsis.is_empty() { .None } else { .Some(synopsis) },
+        genres: [unescaped(g) for g in m.genres],
+        runtime_min: match m.runtime { .Some(r) => minutes(r), .None => .None },
+        cast: [unescaped(c) for c in m.cast],
+        countries: listed_in(m.country ?? ""),
+        art: core.Art { poster: pictures.poster.is_some(), background: pictures.background.is_some(), logo: pictures.logo.is_some() },
+        seasons: seasons(move episodes),
+    }
+    .Some(Described { details, pictures })
+}
+
+struct Video { info: core.EpisodeInfo, picture: Option<std.url.Url> }
+
+/// One episode, or None for a video without a number.
+fn Video.read(v: search.json.Value) -> Option<Video> fails { Odd } {
+    let f: Vec<search.json.Value> = fields(v, VIDEO) ?? fail Odd {}
+    let season = whole(f[0])?
+    let episode = whole(f[1])?
+    let number = whole(f[2])?
+    let name = either(text(f[3])?, text(f[4])?)
+    let released = either(text(f[5])?, text(f[6])?)
+    let overview = either(text(f[7])?, text(f[8])?)
+    let picture = address(text(f[9])?)
+    if episode.is_none() { episode = number }
+    let season: u32 = season ?? return .None
+    let episode: u32 = episode ?? return .None
+    let info = core.EpisodeInfo {
+        episode: core.Episode { season, episode },
+        name: shown(name),
+        aired: match released { .Some(at) => search.dates.rfc3339(at), .None => .None },
+        overview: shown(overview),
+        thumbnail: picture.is_some(),
+    }
+    .Some(Video { info, picture })
+}
+
+fn either(a: Option<str>, b: Option<str>) -> Option<str> { if a.is_some() { a.clone() } else { b.clone() } }
+
+fn shown(text: Option<str>) -> Option<str> {
+    let plain = unescaped(text ?? "")
+    if plain.is_empty() { .None } else { .Some(plain) }
+}
+
+/// Seasons by number with specials last, and each season's episodes by number. The first of two videos with
+/// the same season and number stays.
+fn seasons(move episodes: Vec<core.EpisodeInfo>) -> Vec<core.Season> {
+    episodes.sort_by(|a, b| order(a.episode, b.episode))
+    let out: Vec<core.Season> = []
+    for info in episodes {
+        let last = out.len()
+        if last == 0 || out[last - 1].number != info.episode.season {
+            out.push(core.Season { number: info.episode.season, episodes: [info.clone()] })
+            continue
+        }
+        let kept = out[last - 1].episodes.len()
+        if out[last - 1].episodes[kept - 1].episode.episode != info.episode.episode { out[last - 1].episodes.push(info.clone()) }
+    }
+    out
+}
+
+/// By season, specials after every other, and then by episode.
+fn order(a: core.Episode, b: core.Episode) -> Ordering {
+    if a.season == b.season { return a.episode.cmp(b.episode) }
+    if a.season == 0 { .Greater } else if b.season == 0 { .Less } else { a.season.cmp(b.season) }
+}
+
+/// The countries Cinemeta lists as `United States, United Kingdom`. A country without a code in `Country` is
+/// left out.
+pub fn listed_in(text: str) -> core.Countries {
+    let out: Vec<core.Country> = []
+    for name in core.text.split(text, ",") {
+        match core.text.ascii_lower(search.trim(name)) {
+            "united states" | "united states of america" | "usa" => out.push(.Us),
+            "united kingdom" | "uk" => out.push(.Uk),
+            "australia" => out.push(.Au),
+            "canada" => out.push(.Ca),
+            "new zealand" => out.push(.Nz),
+            "ireland" => out.push(.Ie),
+            _ => {}
+        }
+    }
+    core.Countries.of(out)
+}
+
+fn address(text: Option<str>) -> Option<std.url.Url> { match text { .Some(t) => search.parse_url(search.trim(t)), .None => .None } }
+
+/// How many of the digits 0 to 9 `text` starts with.
+fn digits(text: str) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && std.text.is_ascii_digit(std.text.byte(text, n)) { n += 1 }
+    n
+}
+
+/// The year a `releaseInfo` such as `1968` or `2008–2013` starts with.
+pub fn first_year(text: str) -> Option<u16> {
+    let text = search.trim(text)
+    if digits(text) != 4 { return .None }
+    match core.text.parse_u32(text[0..4]) { .Some(y) => .Some(y.to_u16()), .None => .None }
+}
+
+/// The minutes of a `runtime` such as `96 min`.
+pub fn minutes(text: str) -> Option<u32> {
+    let text = search.trim(text)
+    let n = digits(text)
+    let unit = search.trim(text[n..text.len()])
+    if !unit.is_empty() && !unit.starts_with("min") { return .None }
+    match core.text.parse_u32(text[0..n]) { .Some(m) => if m > 0 { .Some(m) } else { .None }, .None => .None }
+}
+
+pub fn rating_of(text: str) -> Option<f64> {
+    let text = search.trim(text)
+    let read: Option<f32> = try std.num.parse_f32(text)
+    match read {
+        .Some(r) => {
+            let r: f64 = r.to_f64()
+            if r >= 0.0 && r <= 10.0 { .Some(core.one_decimal(r)) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// `text` with its HTML character references decoded, as Cinemeta leaves them in names such as `O&apos;Dea`.
+pub fn unescaped(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.find_from(text, "&", at) ?? text.len()
+        out.push(text[at..next])
+        if next == text.len() { break }
+        let end = std.text.find_from(text, ";", next) ?? text.len()
+        at = next + 1
+        if end < text.len() && end - next - 1 <= 8 {
+            if referenced(text[next + 1..end]) is .Some(c) {
+                out.push_char(c)
+                at = end + 1
+                continue
+            }
+        }
+        out.push("&")
+    }
+    search.trim(out)
+}
+
+fn referenced(name: str) -> Option<std.text.Char> {
+    let code: u32 = match name {
+        "amp" => 38,
+        "lt" => 60,
+        "gt" => 62,
+        "quot" => 34,
+        "apos" => 39,
+        "nbsp" => 32,
+        _ => {
+            let number = core.text.after(name, "#") ?? return .None
+            if number.starts_with("x") || number.starts_with("X") { hex(number[1..number.len()]) ?? return .None } else { core.text.parse_u32(number) ?? return .None }
+        }
+    }
+    std.text.Char.check(code)
+}
+
+fn hex(s: str) -> Option<u32> {
+    let digits = core.text.after(s, "+") ?? s.clone()
+    if digits.is_empty() || digits.len() > 8 { return .None }
+    let n: u64 = 0
+    for i in 0..digits.len() { n = n * 16 + (std.enc.hex_nibble(std.text.byte(digits, i)) ?? return .None).to_u64() }
+    .Some(n.to_u32())
+}

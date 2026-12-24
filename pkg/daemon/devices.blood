@@ -1,0 +1,700 @@
+/// Phones and TVs on the home network. This machine lets a device in with a short code it shows, and the device
+/// holds a token in a cookie from then on. A TV that plays a cast keeps no cookie, so it fetches its one file
+/// through a grant in the URL instead. This user's torrential sends the token the engine writes for it when it
+/// starts. The HTTP guard asks this who sent each request.
+namespace daemon.devices
+
+/// How long a pairing code works, in seconds.
+pub const OFFER: u64 = 600
+const SECOND: u64 = 1_000_000_000
+/// Wrong codes after which an offer stops working, so guessing six digits has a 5 in a million chance.
+const WRONG_CODES: u32 = 5
+/// Pairing tries one address may make in a minute.
+const TRIES_PER_MINUTE: u32 = 10
+/// Tokens that open nothing one address may offer in a minute, in cookies or to the command line's route, before
+/// the engine checks none from it until the minute ends. A removed phone's open page offers its old cookie a few
+/// times before it shows the pairing page.
+const MISSES_PER_MINUTE: u32 = 30
+/// Addresses whose tries are counted at once. Past this, older minutes are forgotten.
+const TRIES_KEPT: u64 = 1024
+/// How often a device's last request is written to the database, in seconds.
+const SEEN_EVERY: i64 = 60
+/// The cookie that holds a device's token.
+pub const COOKIE: str = "torrential_device"
+/// Where a cast grant's file is served.
+pub const CAST: str = "/cast/"
+
+/// Who sent a request, which decides what it may reach.
+@derive(Eq)
+pub enum Asker {
+    /// This machine: the web app over loopback, or this user's torrential with its token. Everything.
+    Local
+    /// A paired phone or TV, by device ID: everything but adding and removing devices.
+    Device { id: str }
+    /// A TV playing a cast: the one file its grant names.
+    Cast { granted: Granted }
+    /// Anyone else on the network: the pairing page and nothing more. `removed` when it holds the cookie of a
+    /// device that is no longer paired.
+    Stranger { removed: bool }
+}
+
+/// The file a cast grant serves.
+@derive(Copy, Eq)
+pub struct Granted { pub id: core.TorrentId, pub index: u32, key: Key }
+
+/// Where the engine listens.
+@derive(Copy, Eq, Show)
+pub enum Reach {
+    /// 127.0.0.1 only, while nothing is paired.
+    Loopback
+    /// Every address, while a device is paired, a code is open, or a TV plays a cast, and always on a server.
+    Network
+}
+
+/// 32 random bytes, which a cookie or a URL carries as 64 hex digits.
+struct Token { bytes: [u8; 32] }
+
+fn Token.new() -> Token needs { std.sys.Random } fails { core.Error } {
+    let bytes: [u8; 32] = [0; 32]
+    let drawn = random(32)?
+    for i in 0..32u64 { bytes[i] = drawn[i] }
+    Token { bytes }
+}
+
+fn Token.parse(hex: str) -> Option<Token> {
+    if hex.len() != 64 { return .None }
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        // Rust reads a pair as a number, which a plus may lead.
+        let high: u8 = if std.text.byte(hex, 2 * i) == '+' { 0 } else { std.enc.hex_nibble(std.text.byte(hex, 2 * i)) ?? return .None }
+        bytes[i] = high << 4 | (std.enc.hex_nibble(std.text.byte(hex, 2 * i + 1)) ?? return .None)
+    }
+    .Some(Token { bytes })
+}
+
+fn Token.hex(t: Token) -> str { std.enc.hex_str(t.bytes) }
+
+fn Token.key(t: Token) -> Key { Key { hash: std.crypto.sha256(t.bytes) } }
+
+/// The SHA-256 of a token: all the engine keeps of it. Looking a token up by its hash means the time a lookup
+/// takes says nothing about the tokens the engine holds.
+@derive(Copy, Eq, Hash)
+struct Key { hash: [u8; 32] }
+
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { core.Error } {
+    match (try std.sys.Random.bytes(n)) { .Ok(bytes) => bytes.clone(), .Err(e) => fail unreadable(std.sys.io_of(e.code, "")) }
+}
+
+/// Why a pairing try did not let the device in.
+@derive(Eq, Show)
+pub enum Refused {
+    TooManyTries
+    NoOffer
+    WrongCode
+    /// The code stopped working after too many wrong ones.
+    Burned
+    Failed { error: core.Error }
+}
+
+pub fn Refused.status(r: Refused) -> str {
+    match r {
+        .TooManyTries => "429 Too Many Requests",
+        .NoOffer | .Burned => "410 Gone",
+        .WrongCode => "400 Bad Request",
+        .Failed { .. } => "500 Internal Server Error",
+    }
+}
+
+pub fn Refused.error(r: Refused) -> core.Error {
+    core.Error.new(.NotPaired, match r {
+        .TooManyTries => "too many tries from this device, so wait a minute and enter the code again",
+        .NoOffer => "no code is open, so choose Add a device on the computer running torrential and enter the code it shows",
+        .WrongCode => "that is not the code torrential shows, so check it and enter it again",
+        .Burned => "that code stopped working after too many wrong tries, so make a new one with Add a device on the computer running torrential",
+        .Failed { error } => return error.clone(),
+    })
+}
+
+struct Paired {
+    key: Key
+    device: core.Device
+    /// The `seen_at` the database has.
+    written: i64
+}
+
+struct Offer {
+    code: str
+    /// Unix seconds, which the machine shows.
+    expires_at: i64
+    /// When the code stops working, on a clock that setting the machine's time does not move.
+    deadline: u64
+    wrong: u32 = 0
+}
+
+struct Grant { id: core.TorrentId, index: u32, path: str }
+
+struct State {
+    paired: Vec<Paired>
+    offer: Option<Offer> = .None
+    grants: Map<Key, Grant>
+    tries: Tries
+    /// Tokens that opened nothing, by address.
+    misses: Tries
+    names: daemon.names.Names = daemon.names.Names {}
+    tailnet: Option<daemon.names.Tailnet> = .None
+    /// Whether `names` and `tailnet` have been read.
+    named: bool = false
+    /// Why the engine's last try to listen on the home network failed, or None after one that worked.
+    refused: Option<str> = .None
+    exposure: daemon.Exposure
+    /// Where the engine was last told to listen, and how often that has changed.
+    told: Reach = .Loopback
+    changes: u64 = 0
+}
+
+/// The names devices reach this machine by, and how it faces the network, which the HTTP guard reads once for each
+/// request.
+pub struct Addressing {
+    /// The .local name.
+    pub local: Option<str>
+    /// The MagicDNS name on the tailnet.
+    pub tailnet: Option<str>
+    pub exposure: daemon.Exposure
+}
+
+/// The offer at `now`, if it still works.
+fn State.open(s: State, now: u64) -> Option<Offer> {
+    match s.offer { .Some(o) => if now < o.deadline { .Some(o.clone()) } else { .None }, .None => .None }
+}
+
+fn State.reach(s: State, now: u64) -> Reach {
+    if s.open(now) is .Some(_) || !s.paired.is_empty() || !s.grants.is_empty() || s.exposure.server { .Network } else { .Loopback }
+}
+
+fn State.device(s: State, id: str) -> Option<core.Device> {
+    for p in s.paired { if p.device.id == id { return .Some(p.device.clone()) } }
+    .None
+}
+
+fn State.offered(s: State, port: u16, now: u64) -> Option<core.PairingOffer> {
+    let offer = s.open(now)?
+    let lan: Option<std.sys.Ipv4Addr> = .None
+    for ip in s.names.lan {
+        if s.tailnet is .Some(t) { if t.ip == std.sys.IpAddr.V4(ip) { continue } }
+        lan = .Some(ip)
+        break
+    }
+    let lan_address: Option<str> = match lan { .Some(ip) => Option.Some("http://${ip.text()}:$port"), .None => .None }
+    let tailnet_address: Option<str> = match s.tailnet { .Some(t) => Option.Some("http://${t.host()}:$port"), .None => .None }
+    // A .local name answers only on a home network, so a server whose best address is a public one offers that
+    // address.
+    let home = match lan { .Some(ip) => daemon.names.is_private(ip) || daemon.names.is_link_local(ip), .None => true }
+    let local: Option<str> = match s.names.local { .Some(name) => if home { Option.Some("http://$name:$port") } else { .None }, .None => .None }
+    let public: Option<str> = match s.exposure.public_address { .Some(p) => Option.Some(p.origin.clone()), .None => .None }
+    // A server is reached through its tailnet, at home and away; a computer at home by its .local name.
+    let tailnet: Option<str> = if s.exposure.server { tailnet_address.clone() } else { .None }
+    let address: Option<str> = .None
+    for one in [public, tailnet, local, lan_address.clone(), tailnet_address.clone()] {
+        if one is .Some(at) {
+            address = .Some(at.clone())
+            break
+        }
+    }
+    let address = address?
+    .Some(core.PairingOffer { code: offer.code.clone(), url: "$address/pair#${offer.code}", address, lan_address, tailnet_address, expires_at: offer.expires_at })
+}
+
+fn State.list(s: State, port: u16, now: u64) -> core.DeviceList {
+    let devices = [p.device.clone() for p in s.paired]
+    devices.sort_by { a, b => if a.added_at == b.added_at { std.text.cmp(a.id, b.id) } else { a.added_at.cmp(b.added_at) } }
+    let unreachable: Option<str> = match s.refused {
+        .Some(why) => if s.reach(now) == Reach.Network {
+            .Some("no phone or TV can reach this computer yet, because torrential cannot listen on the home network on port $port ($why) and keeps trying")
+        } else { .None },
+        .None => .None,
+    }
+    core.DeviceList { devices, offer: s.offered(port, now), unreachable }
+}
+
+/// Tries of one kind by address: the minute, and the tries in it.
+struct Tries { by: std.SecureMap<str, Count> }
+
+@derive(Copy)
+struct Count { minute: i64, tries: u32 }
+
+/// Counts a try from `from`. False once it has made more than `most` this minute.
+fn Tries.count(mut t: Tries, from: std.sys.IpAddr, now: i64, most: u32) -> bool {
+    let minute = now.div_floor(60)
+    if t.by.len() >= TRIES_KEPT { t.by.retain { _, c => c.minute == minute } }
+    let at = from.text()
+    let before = match t.by.get_cloned(at) { .Some(c) => if c.minute == minute { c.tries } else { 0 }, .None => 0 }
+    let _ = t.by.put(at, Count { minute, tries: before.saturating_add(1) })
+    before < most
+}
+
+/// Whether `from` has made more than `most` tries this minute.
+fn Tries.spent(t: Tries, from: std.sys.IpAddr, now: i64, most: u32) -> bool {
+    match t.by.get_cloned(from.text()) { .Some(c) => c.minute == now.div_floor(60) && c.tries > most, .None => false }
+}
+
+/// The paired devices, the open pairing offer, and the live cast grants. Paired devices are kept in the `devices`
+/// table, on a connection of their own to the engine's database. Many tasks may use one at once: its state and its
+/// connection each have a lock, taken in that order.
+pub struct Devices {
+    conn: std.sync.Mutex<daemon.Conn>
+    db: daemon.Db
+    state: std.sync.Mutex<State>
+    /// Held by who reads this machine's names.
+    naming: std.sync.Mutex<()>
+    /// Rings when the engine should listen elsewhere, when a device or a grant is gone, and when a code opens.
+    bell: daemon.Bell
+    /// The token this user's torrential sends, new each time the engine starts.
+    local: Token
+}
+
+/// The same, on a connection of their own.
+pub fn Devices.open(db: daemon.Db, exposure: daemon.Exposure) -> Devices
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, host.NetworkCalls } fails { core.Error } {
+    let d = Devices.on(daemon.Conn.own(db)?, db, exposure)?
+    d.learn_names()
+    d
+}
+
+/// The devices paired before, on the connection `conn` to `db`, reached as `exposure` says. It has yet to learn this machine's names.
+pub fn Devices.on(move conn: daemon.Conn, db: daemon.Db, exposure: daemon.Exposure) -> Devices
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, host.NetworkCalls } fails { core.Error } {
+    errdefer conn.close()
+    let local = Token.new()?
+    let state = State {
+        paired: [], grants: std.Map.new<Key, Grant>(), tries: Tries { by: counts()? }, misses: Tries { by: counts()? },
+        exposure: exposure.clone(),
+    }
+    state.paired = load(db, conn)?
+    state.told = state.reach(std.sys.Clock.now())
+    Devices { conn: std.sync.Mutex.new<daemon.Conn>(move conn), db: db.clone(), state: std.sync.Mutex.new<State>(state), naming: std.sync.Mutex.new<()>(()), bell: daemon.Bell.new(), local }
+}
+
+/// Reads this machine's names, unless that is done. The engine starts without them, since `tailscale` can take its time, and who
+/// needs them before they are there waits here.
+pub fn Devices.learn_names(d: Devices) needs { std.sys.Process, host.NetworkCalls } {
+    if d.named() { return }
+    d.naming.with { mut _one =>
+        if !d.named() {
+            let names = daemon.names.Names.read()
+            let tailnet = daemon.names.Tailnet.read()
+            d.state.with { mut s => if !s.named { s.name(names, tailnet) } }
+        }
+    }
+}
+
+fn Devices.named(d: Devices) -> bool { d.state.with { mut s => s.named } }
+
+fn State.name(mut s: State, names: daemon.names.Names, tailnet: Option<daemon.names.Tailnet>) {
+    s.names = names.clone()
+    s.tailnet = tailnet.clone()
+    s.named = true
+}
+
+pub fn Devices.close(move d: Devices) needs { std.sys.Fs } {
+    let Devices { conn, state, naming, bell, .. } = d
+    std.sync.Mutex.into_inner(move naming)
+    daemon.Conn.close(std.sync.Mutex.into_inner(move conn))
+    let _ = std.sync.Mutex.into_inner(move state)
+    bell.close()
+}
+
+fn counts() -> std.SecureMap<str, Count> needs { std.sys.Random } fails { core.Error } {
+    match (try std.SecureMap.new<str, Count>()) { .Ok(map) => map, .Err(e) => fail unreadable(e) }
+}
+
+fn unreadable(e: std.sys.IoError) -> core.Error { core.Error.internal("cannot read random bytes: ${daemon.files.why(e)}") }
+
+fn load(db: daemon.Db, conn: daemon.Conn) -> Vec<Paired> needs { std.sys.Fs } fails { core.Error } {
+    let rows = match (try conn.query("SELECT id, token_hash, name, added_at, seen_at, seen_from FROM devices", [])) { .Ok(rows) => rows, .Err(e) => fail db.fault(e) }
+    let paired: Vec<Paired> = []
+    for row in rows.rows {
+        let hash: [u8; 32] = [0; 32]
+        let kept: [u8] = row.vals[1].as_blob() ?? []
+        if kept.len != 32 { fail core.Error.new(.StateCorrupt, "${db.path} has an unreadable device token") }
+        for i in 0..32u64 { hash[i] = kept[i] }
+        let device = core.Device {
+            id: row.vals[0].as_str() ?? "", name: row.vals[2].as_str() ?? "", added_at: row.vals[3].as_i64() ?? 0, seen_at: row.vals[4].as_i64() ?? 0, seen_from: row.vals[5].as_str(),
+        }
+        paired.push(Paired { key: Key { hash }, written: device.seen_at, device })
+    }
+    paired
+}
+
+/// The token this user's torrential sends, as 64 hex digits, for the engine to write where only this user can read
+/// it.
+pub fn Devices.local_token(d: Devices) -> str { d.local.hex() }
+
+/// Whether `token` is the one this user's torrential sends. It compares hashes, as `holder` does, so the time it
+/// takes says nothing about the token.
+pub fn Devices.is_local(d: Devices, token: str) -> bool {
+    match Token.parse(token) { .Some(t) => t.key() == d.local.key(), .None => false }
+}
+
+/// Notes where the engine should listen now. True when that has changed, and then the bell must ring.
+fn State.publish(mut s: State, now: u64) -> bool {
+    let reach = s.reach(now)
+    if reach == s.told { return false }
+    s.told = reach
+    s.changes += 1
+    true
+}
+
+/// Where the engine should listen, and a count that goes up each time that changes.
+pub fn Devices.reach(d: Devices) -> (Reach, u64) { d.state.with { mut s => (s.told, s.changes) } }
+
+/// Waits until where the engine should listen has changed since the count was `seen`, and returns as `reach` does.
+/// A cancelled task gets the same as before.
+pub fn Devices.reach_after(d: Devices, seen: u64) -> (Reach, u64) {
+    loop {
+        let rung = d.bell.count()
+        let (reach, changes) = d.reach()
+        if changes != seen || !d.bell.wait(rung, .None) { return (reach, changes) }
+    }
+}
+
+/// Returns once the engine stops listening on the home network, or the task is cancelled.
+pub fn Devices.closed(d: Devices) {
+    loop {
+        let rung = d.bell.count()
+        let (reach, _) = d.reach()
+        if reach == Reach.Loopback || !d.bell.wait(rung, .None) { return }
+    }
+}
+
+/// Records why the engine could not listen on the home network, in the words of `cannot`, or None once
+/// it could. True when that differs from what was recorded.
+pub fn Devices.refused(d: Devices, why: Option<str>) -> bool {
+    d.state.with { mut s => std.mem.replace<Option<str>>(mut s.refused, why.clone()) != why }
+}
+
+/// This machine's .local name, as phones and TVs on the home network open it.
+pub fn Devices.local_name(d: Devices) -> Option<str> { d.state.with { mut s => s.names.local.clone() } }
+
+pub fn Devices.addressing(d: Devices) -> Addressing {
+    d.state.with { mut s =>
+        let tailnet: Option<str> = match s.tailnet { .Some(t) => t.name.clone(), .None => .None }
+        Addressing { local: s.names.local.clone(), tailnet, exposure: s.exposure.clone() }
+    }
+}
+
+/// The paired devices and the open offer.
+pub fn Devices.list(d: Devices, port: u16) -> core.DeviceList needs { std.sys.Clock } { d.state.with { mut s => s.list(port, std.sys.Clock.now()) } }
+
+/// The device with this ID, if it is paired.
+pub fn Devices.device(d: Devices, id: str) -> Option<core.Device> { d.state.with { mut s => s.device(id) } }
+
+/// Opens a pairing offer in place of any open one, which `keep_time` closes once it expires. This machine's names
+/// are read again for it, since a new Wi-Fi network, a renamed computer or Tailscale starting changes them.
+pub fn Devices.add(d: Devices, port: u16, now: i64) -> core.DeviceList
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, host.NetworkCalls } fails { core.Error } {
+    let names = daemon.names.Names.read()
+    let tailnet = daemon.names.Tailnet.read()
+    let public = d.state.with { mut s => s.exposure.public_address is .Some(_) }
+    if names.local is .None && names.lan.is_empty() && tailnet is .None && !public {
+        fail core.Error.new(.NetworkUnavailable, "this computer is on no network, so no phone or TV can reach it")
+            .hinted("join the home Wi-Fi or network, then add the device again")
+    }
+    let code = draw_code()?
+    let list = d.state.with { mut s =>
+        let at = std.sys.Clock.now()
+        s.name(names, tailnet)
+        s.offer = .Some(Offer { code: code.clone(), expires_at: now + OFFER.to_i64(), deadline: at + OFFER * SECOND })
+        let _ = s.publish(at)
+        s.list(port, at)
+    }
+    d.bell.ring()
+    list
+}
+
+/// Six random digits, every code equally likely.
+fn draw_code() -> str needs { std.sys.Random } fails { core.Error } {
+    loop {
+        let b = random(4)?
+        let n = b[0].to_u32() << 24 | b[1].to_u32() << 16 | b[2].to_u32() << 8 | b[3].to_u32()
+        // Drawing again above the last whole million keeps every code equally likely.
+        if n < 4_294_000_000 {
+            let digits = "${n % 1_000_000}"
+            return "${"0".repeat(6 - digits.len())}$digits"
+        }
+    }
+}
+
+/// Closes each code once it expires, until the task is cancelled. The engine runs this in a task of its own.
+pub fn Devices.keep_time(d: Devices) needs { std.sys.Clock } {
+    loop {
+        let rung = d.bell.count()
+        d.time_offer()
+        if !d.bell.wait(rung, .None) { return }
+    }
+}
+
+/// When the open offer closes, or None when none is open.
+fn Devices.deadline(d: Devices) -> Option<u64> { d.state.with { mut s => match s.offer { .Some(o) => .Some(o.deadline), .None => .None } } }
+
+/// Whether there is an offer for `time_offer` to close.
+pub fn Devices.offers(d: Devices) -> bool { d.deadline().is_some() }
+
+/// Closes the open offer at its deadline, unless a device takes it first. Returns once none is open.
+pub fn Devices.time_offer(d: Devices) needs { std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let rung = d.bell.count()
+        let now = std.sys.Clock.now()
+        let at = d.deadline() ?? return
+        if at <= now { d.expire() } else { let _ = d.bell.wait(rung, .Some(at - now)) }
+    }
+}
+
+/// Closes the offer once its deadline has passed.
+fn Devices.expire(d: Devices) needs { std.sys.Clock } {
+    let changed = d.state.with { mut s =>
+        let now = std.sys.Clock.now()
+        if s.open(now) is .None { s.offer = .None }
+        s.publish(now)
+    }
+    if changed { d.bell.ring() }
+}
+
+fn Devices.execute(d: Devices, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { core.Error } {
+    let done: Result<i64, bsqlite.Error> = d.conn.with { mut conn => try conn.execute(sql, params) }
+    match done { .Ok(_) => {}, .Err(e) => fail d.db.fault(e) }
+}
+
+/// Locks a device out, ending the requests it has open.
+pub fn Devices.remove(d: Devices, id: str, port: u16) -> core.DeviceList needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let list = d.state.with_try { mut s =>
+        let at: Option<u64> = s.paired.find_index { p => p.device.id == id }
+        let i: u64 = match at {
+            .Some(i) => i,
+            .None => fail core.Error.new(.NotFound, "no device has the ID $id").hinted("run torrential devices to list them"),
+        }
+        d.execute("DELETE FROM devices WHERE id = ?1", [bsqlite.OwnedVal.text(id)])?
+        let _: Option<Paired> = try s.paired.remove(i)
+        let now = std.sys.Clock.now()
+        let _ = s.publish(now)
+        s.list(port, now)
+    }
+    d.bell.ring()
+    list
+}
+
+/// Lets a device in when `code` is the open offer's, and returns the token for its cookie.
+pub fn Devices.pair(d: Devices, code: str, agent: Option<str>, from: std.sys.IpAddr, now: i64) -> (core.Device, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let changed = false
+    let got: Result<(core.Device, str), Refused> = d.state.with { mut s =>
+        try {
+            let at = std.sys.Clock.now()
+            if !s.tries.count(from, now, TRIES_PER_MINUTE) { fail Refused.TooManyTries }
+            let offer = s.open(at) ?? fail Refused.NoOffer
+            if !same(digits_of(code), offer.code) {
+                let wrong = offer.wrong + 1
+                if wrong < WRONG_CODES {
+                    s.offer = .Some(Offer { wrong, ..offer })
+                    fail Refused.WrongCode
+                }
+                s.offer = .None
+                changed = s.publish(at)
+                fail Refused.Burned
+            }
+            let (device, token) = d.let_in(mut s, agent, from, now)?
+            s.offer = .None
+            changed = s.publish(at)
+            (device, token)
+        }
+    }
+    if changed { d.bell.ring() }
+    got?
+}
+
+/// Adds a device to the database and to those paired.
+fn Devices.let_in(d: Devices, mut s: State, agent: Option<str>, from: std.sys.IpAddr, now: i64) -> (core.Device, str)
+    needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    let done: Result<(core.Device, str), core.Error> = try {
+        let token = Token.new()?
+        let id = loop {
+            let id = std.enc.hex_str(random(4)?)
+            if s.device(id) is .None { break id }
+        }
+        let device = core.Device { id, name: unique_name(s.paired, device_name(agent)), added_at: now, seen_at: now, seen_from: .Some(from.text()) }
+        d.execute("INSERT INTO devices (id, token_hash, name, added_at, seen_at, seen_from) VALUES (?1, ?2, ?3, ?4, ?4, ?5)", [
+            bsqlite.OwnedVal.text(device.id), bsqlite.OwnedVal.blob(token.key().hash), bsqlite.OwnedVal.text(device.name), .Int(now), bsqlite.OwnedVal.text(from.text()),
+        ])?
+        s.paired.push(Paired { key: token.key(), device: device.clone(), written: now })
+        (device, token.hex())
+    }
+    match done { .Ok(d) => d.clone(), .Err(error) => fail Refused.Failed { error } }
+}
+
+/// The paired device whose token a cookie holds, which counts as seen at `from` `now`.
+pub fn Devices.holder(d: Devices, token: str, from: std.sys.IpAddr, now: i64) -> Option<core.Device> needs { std.sys.Fs } {
+    let key = Token.parse(token)?.key()
+    let seen_from = Option.Some(from.text())
+    let found: Option<(core.Device, bool)> = d.state.with { mut s =>
+        let at: Option<u64> = s.paired.find_index { p => p.key == key }
+        match at {
+            .Some(i) => {
+                let write = now - s.paired[i].written >= SEEN_EVERY || s.paired[i].device.seen_from != seen_from
+                s.paired[i].device.seen_at = now
+                s.paired[i].device.seen_from = seen_from.clone()
+                if write { s.paired[i].written = now }
+                .Some((s.paired[i].device.clone(), write))
+            }
+            .None => .None
+        }
+    }
+    let (device, write) = found?
+    if write {
+        let _: Option<()> = try d.execute("UPDATE devices SET seen_at = ?1, seen_from = ?2 WHERE id = ?3", [.Int(now), bsqlite.OwnedVal.text(from.text()), bsqlite.OwnedVal.text(device.id)])
+    }
+    .Some(device)
+}
+
+/// Counts a token from `from` that opened nothing.
+pub fn Devices.missed(d: Devices, from: std.sys.IpAddr, now: i64) { d.state.with { mut s => let _ = s.misses.count(from, now, MISSES_PER_MINUTE) } }
+
+/// Whether `from` offered so many tokens that opened nothing this minute that the engine checks none from it until
+/// the minute ends.
+pub fn Devices.spent(d: Devices, from: std.sys.IpAddr, now: i64) -> bool { d.state.with { mut s => s.misses.spent(from, now, MISSES_PER_MINUTE) } }
+
+/// Lets whoever has its URL fetch one file, until `Devices.release` takes it back. A TV plays a cast from one.
+pub linear struct CastGrant { key: Key, token: str, path: str }
+
+/// The path the file is served at, such as `/cast/5f0c…/Sintel.mkv`, to put after the address the TV reaches this
+/// machine by.
+pub fn CastGrant.path(g: CastGrant) -> str { g.path.clone() }
+
+/// The random part of the path, which no other grant's has.
+pub fn CastGrant.token(g: CastGrant) -> str { g.token.clone() }
+
+/// A grant that serves file `index` of download `id` to whoever has its URL, until it is released. `name` gives the
+/// URL a file name a TV can show.
+pub fn Devices.grant(d: Devices, id: core.TorrentId, index: u32, name: str) -> CastGrant needs { std.sys.Random, std.sys.Clock } fails { core.Error } {
+    let token = Token.new()?
+    let path = "$CAST${token.hex()}/${url_name(name)}"
+    let key = token.key()
+    let changed = d.state.with { mut s =>
+        let _ = s.grants.put(key, Grant { id, index, path: path.clone() })
+        s.publish(std.sys.Clock.now())
+    }
+    if changed { d.bell.ring() }
+    CastGrant { key, token: token.hex(), path }
+}
+
+/// The file a live grant serves at exactly `path`.
+pub fn Devices.granted(d: Devices, path: str) -> Option<Granted> {
+    let token = core.text.split(core.text.after(path, CAST)?, "/")[0].clone()
+    let key = Token.parse(token)?.key()
+    d.state.with { mut s =>
+        match s.grants.get_cloned(key) { .Some(g) => if g.path == path { .Some(Granted { id: g.id, index: g.index, key }) } else { .None }, .None => .None }
+    }
+}
+
+pub fn Devices.release(d: Devices, move g: CastGrant) needs { std.sys.Clock } {
+    let CastGrant { key, .. } = g
+    d.state.with { mut s =>
+        let _ = s.grants.remove(key)
+        let _ = s.publish(std.sys.Clock.now())
+    }
+    d.bell.ring()
+}
+
+/// Returns once `asker` loses its access: its device removed, or its grant released. Never for this machine or a
+/// stranger, until the task is cancelled.
+pub fn Devices.revoked(d: Devices, asker: Asker) {
+    loop {
+        let rung = d.bell.count()
+        if !d.holds(asker) || !d.bell.wait(rung, .None) { return }
+    }
+}
+
+/// Whether `asker` still has its access.
+pub fn Devices.holds(d: Devices, asker: Asker) -> bool {
+    d.state.with { mut s =>
+        match asker { .Device { id } => s.device(id) is .Some(_), .Cast { granted } => s.grants.contains(granted.key), _ => true }
+    }
+}
+
+/// Why a socket cannot listen, in the words of Rust's `std::io::ErrorKind`, which `refused` keeps.
+pub fn cannot(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "entity not found",
+        .Denied => "permission denied",
+        .Exists => "entity already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid input parameter",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .WouldBlock => "operation would block",
+        .UnexpectedEof => "unexpected end of file",
+        .Other { code } => {
+            if code == std.os.EADDRINUSE { return "address in use" }
+            if code == std.os.EADDRNOTAVAIL { return "address not available" }
+            if code == std.os.EPERM { return "permission denied" }
+            if code == std.os.ENETUNREACH { return "network unreachable" }
+            if code == std.os.EHOSTUNREACH { return "host unreachable" }
+            if code == std.os.ECONNABORTED { return "connection aborted" }
+            if code == std.os.ENOMEM { return "out of memory" }
+            if code == std.os.EINTR { return "operation interrupted" }
+            if code == std.os.EBUSY { return "resource busy" }
+            if code == std.os.EMFILE || code == std.os.ENFILE { return "too many open files" }
+            if code == std.os.ENOSYS || code == std.os.ENOTSUP { return "unsupported" }
+            "uncategorized error"
+        }
+    }
+}
+
+fn digits_of(code: str) -> str {
+    let out = ""
+    for i in 0..code.len() { if std.text.byte(code, i) >= '0' && std.text.byte(code, i) <= '9' { out.push(code[i..i + 1]) } }
+    out
+}
+
+/// Compares in the same time wherever the first difference is.
+fn same(a: str, b: str) -> bool { a.len() == b.len() && std.crypto.ct_eq(a, b) }
+
+/// The last part of `path` as a URL writes it.
+pub fn url_name(path: str) -> str {
+    let parts = core.text.split(path, "/")
+    let name: [u8] = parts[parts.len() - 1]
+    let out = ""
+    for b in name {
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '.' || b == '_' || b == '~' {
+            std.text.push_scalar(mut out, b.to_u32())
+        } else {
+            out.push("%")
+            for nibble in [b >> 4, b & 15] { std.text.push_scalar(mut out, (if nibble < 10 { '0' + nibble } else { 'A' + nibble - 10 }).to_u32()) }
+        }
+    }
+    out
+}
+
+/// What a browser's User-Agent says it runs on, the first match winning. TVs come first, since their browsers also
+/// name Linux or Android.
+fn device_name(agent: Option<str>) -> str {
+    let marks = [
+        ("web0s", "LG TV"), ("webos", "LG TV"), ("tizen", "Samsung TV"), ("bravia", "Sony TV"), ("crkey", "Chromecast"), ("; aft", "Fire TV"),
+        ("android tv", "Android TV"), ("smart-tv", "TV"), ("iphone", "iPhone"), ("ipad", "iPad"), ("android", "Android"), ("macintosh", "Mac"),
+        ("windows", "Windows PC"), ("linux", "Linux computer"),
+    ]
+    let agent = core.text.ascii_lower(agent ?? "")
+    for m in marks { if agent.contains(m.0) { return m.1.clone() } }
+    "Browser"
+}
+
+/// `name`, or `name 2` and on when a paired device has it.
+fn unique_name(paired: Vec<Paired>, name: str) -> str {
+    let tried = name.clone()
+    let n: u64 = 1
+    while (paired.any { p => p.device.name == tried }) {
+        n += 1
+        tried = "$name $n"
+    }
+    tried
+}

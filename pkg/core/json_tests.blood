@@ -1,0 +1,135 @@
+/// `core.Wire` reads, writes and refuses what `std.Json` does, on types with each of the attributes it takes.
+namespace core.json.tests
+
+@derive(Eq, Show, std.Json, core.Wire) @std.Json(rename_all: "snake_case") @core.Wire(rename_all: "snake_case")
+enum Word { AlphaBeta, HTTPServer, X264Name, Last }
+
+@derive(Eq, Show, std.Json, core.Wire)
+struct Small { a: u32, b: str, c: bool = true, d: Option<i64> }
+
+@derive(Eq, Show, std.Json, core.Wire)
+struct Wide {
+    id: str
+    n: u64
+    f: f64
+    w: Word
+    list: Vec<Small>
+    @std.Json(omit_empty: true) @core.Wire(omit_empty: true) o: Option<Small>
+    @std.Json(omit_empty: true) @core.Wire(omit_empty: true) names: Vec<str>
+    @std.Json(rename: "type") @core.Wire(rename: "type") kind: str = "none"
+    @std.Json(alias: "TITLE") @core.Wire(alias: "TITLE") title: Option<str>
+    longer_name_here: u16
+}
+
+@derive(Eq, Show, std.Json, core.Wire)
+struct Whole { x: u32, s: Vec<str> = [], m: Option<u32> = .None, y: Small, z: u8 = 7 }
+
+@derive(Eq, Show, std.Json, core.Wire)
+struct Omits { @std.Json(omit_empty: true) @core.Wire(omit_empty: true) a: Option<u32> = .None, @std.Json(omit_empty: true) @core.Wire(omit_empty: true) b: str = "", @std.Json(omit_empty: true) @core.Wire(omit_empty: true) c: Vec<u8> = [] }
+
+@derive(Eq, Show, std.Json, core.Wire)
+struct Flat { @std.Json(flatten: true) @core.Wire(flatten: true) in_a: Small, tail: u32, @std.Json(flatten: true) @core.Wire(flatten: true) in_b: Omits2 }
+@derive(Eq, Show, std.Json, core.Wire)
+struct Omits2 { p: str, @std.Json(raw) @core.Wire(raw) q: str }
+
+@derive(Eq, Show, std.Json, core.Wire) @std.Json(transparent) @core.Wire(transparent)
+struct Clear { inner: Vec<Small> }
+
+@derive(Eq, Show, std.Json, core.Wire) @std.Json(tag: "op", rename_all: "snake_case") @core.Wire(tag: "op", rename_all: "snake_case")
+enum Tagged {
+    Nothing,
+    One { a: u32, @std.Json(default: true) @core.Wire(default: true) b: bool },
+    Many { @std.Json(flatten: true) @core.Wire(flatten: true) f: Flat, w: Word, more: Clear },
+    Nested { t: Vec<Whole>, @std.Json(rename: "in") @core.Wire(rename: "in") o: Omits },
+}
+
+fn show<T: std.Show + std.Json + core.Wire>(r: Result<T, std.json.Bad>) -> str { match r { .Ok(v) => "ok $v", .Err(e) => "err $e" } }
+
+fn same<T: std.Show + std.Json + core.Wire>(text: [u8]) -> bool {
+    let old: Result<T, std.json.Bad> = try std.json.decode_bytes<T>(text)
+    let new: Result<T, std.json.Bad> = try core.json.decode_bytes<T>(text)
+    let (a, b) = (show(old), show(new))
+    assert "${std.text.from_utf8_lossy(text)} $b" == "${std.text.from_utf8_lossy(text)} $a"
+    if old is .Ok(v) { assert core.json.encode(v) == std.json.encode(v) }
+    old.is_ok()
+}
+
+/// A damaged copy of one of `docs`.
+fn damaged(mut rng: std.rand.Rng, docs: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str(docs[rng.below(docs.len())])
+    let bits: Vec<str> = ["{", "}", "[", "]", ",", ":", "\"", "null", "true", "0", "-", "1.5", "\\", "\\u0061", " ", "\n", "{}", "[]", "{\"a\":1}", "\"x\"", "e9", "\"type\":", "\"a\":3,", "99999999999999999999"]
+    for _ in 0..rng.below(4) {
+        if out.len() == 0 { break }
+        let i = rng.below(out.len())
+        match rng.below(8) {
+            0 => out[i] = rng.below(256).to_u8(),
+            1 => out.truncate(i),
+            2 | 3 => {
+                let bit: [u8] = bits[rng.below(bits.len())]
+                let tail = out.view_of()[i..out.len()].to_vec()
+                out.truncate(i)
+                out.push_bytes(bit)
+                out.push_bytes(tail)
+            }
+            4 => {
+                // a member written twice, or somewhere else
+                let from = i
+                let to = from + rng.below(std.num.min<u64>(out.len() - from, 40) + 1)
+                let part = out.view_of()[from..to].to_vec()
+                let j = rng.below(out.len())
+                let tail = out.view_of()[j..out.len()].to_vec()
+                out.truncate(j)
+                out.push_bytes(part)
+                out.push_bytes(tail)
+            }
+            5 | 6 => {
+                let to = std.num.min<u64>(out.len(), i + rng.below(20))
+                let tail = out.view_of()[to..out.len()].to_vec()
+                out.truncate(i)
+                out.push_bytes(tail)
+            }
+            _ => {
+                // two members swapped, cut at commas
+                let parts = std.text.split(std.text.from_utf8_lossy(out), ",")
+                let (a, b) = (rng.below(parts.len()), rng.below(parts.len()))
+                let x = parts[a].clone()
+                parts[a] = parts[b].clone()
+                parts[b] = x
+                out = std.bytes.of_str(std.text.join(parts, ","))
+            }
+        }
+    }
+    out
+}
+
+const TRIES: u64 = 3000
+
+fn compare<T: std.Show + std.Json + core.Wire>(seed: u64, docs: Vec<str>) {
+    let rng = std.rand.seeded(seed)
+    let read: u64 = 0
+    for d in docs { if same<T>(d) { read += 1 } }
+    assert read > 0
+    for _ in 0..TRIES { let _ = same<T>(damaged(mut rng, docs)) }
+}
+
+const S: str = "{\"a\":1,\"b\":\"x\",\"c\":false,\"d\":null}"
+
+test "a record with a default" { compare<Small>(1, [S, "{\"a\":1,\"b\":\"x\"}", " {\"d\" : 5 , \"b\":\"\\n\\u00e9\",\"zz\":[1,{}],\"a\":4294967295 } "]) }
+test "a record with each kind of member" { compare<Wide>(2, [
+    "{\"id\":\"q\",\"n\":5,\"f\":1.5,\"w\":\"alpha_beta\",\"list\":[$S,$S],\"o\":$S,\"names\":[\"a\",\"b\"],\"type\":\"k\",\"TITLE\":\"t\",\"longer_name_here\":9}",
+    "{\"id\":\"q\",\"n\":5,\"f\":15,\"w\":{\"http_server\":{\"q\":1}},\"list\":[],\"title\":\"t\",\"longer_name_here\":9}"]) }
+test "a record with defaults that are worked out" { compare<Whole>(3, ["{\"x\":1,\"s\":[\"a\"],\"m\":3,\"y\":$S,\"z\":9}", "{\"y\":$S,\"x\":1}"]) }
+test "a record that leaves out what is empty" { compare<Omits>(4, ["{}", "{\"a\":1,\"b\":\"s\",\"c\":[1,2]}", "{\"b\":\"s\"}", "{\"c\":[7]}"]) }
+test "a record with the members of others among its own" { compare<Flat>(5, ["{\"a\":1,\"b\":\"x\",\"tail\":2,\"p\":\"pp\",\"q\":{\"any\": [1, 2]}}", "{\"q\":1,\"p\":\"\",\"tail\":2,\"b\":\"x\",\"a\":1}"]) }
+test "a record written as its one member" { compare<Clear>(6, ["[$S,$S]", "[]"]) }
+test "an enum written as a word" { compare<Word>(7, ["\"last\"", "\"x264_name\"", "{\"http_server\":{}}", " {\"alpha_beta\" : {\"a\":{},\"b\":2} }"]) }
+test "an enum with a tag" { compare<Tagged>(8, [
+    "{\"op\":\"nothing\"}", "{\"op\":\"one\",\"a\":4,\"b\":true}", "{\"a\":4,\"op\":\"one\"}",
+    "{\"op\":\"many\",\"a\":1,\"b\":\"x\",\"tail\":2,\"p\":\"pp\",\"q\":[],\"w\":\"last\",\"more\":[$S]}",
+    "{\"op\":\"nested\",\"t\":[{\"x\":1,\"s\":[\"a\"],\"m\":3,\"y\":$S}],\"in\":{\"a\":3}}"]) }
+test "lists nested up to the limit and past it" {
+    for n in 120..135u64 {
+        let _ = same<Clear>("${std.text.repeat("[", n)}1")
+        let _ = same<Small>("{\"q\":${std.text.repeat("[", n)}${std.text.repeat("]", n)},\"a\":1,\"b\":\"\"}")
+    }
+}

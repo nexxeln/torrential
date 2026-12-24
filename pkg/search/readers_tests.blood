@@ -1,0 +1,313 @@
+/// The original tests of the readers no source is needed for, and fuzz tests of what strangers write.
+namespace search
+
+test "counts words and joined words" {
+    let terms = Terms.parse("Arch Linux ISO")
+    let r = terms.relevance("archlinux-2026.10.01-x86_64.iso")
+    assert r == Relevance { matched: 3, year: YearMatch.Absent }
+    assert terms.covers("archlinux-2026.10.01-x86_64.iso")
+    assert !terms.covers("ubuntu-24.04.5.1-desktop-amd64.iso")
+}
+
+test "ranks the query year above a missing one above another" {
+    let terms = Terms.parse("night of the living dead 1968")
+    let same = terms.relevance("Night of the Living Dead (1968) 1080p")
+    let absent = terms.relevance("Night of the Living Dead 1080p")
+    let other = terms.relevance("Night of the Living Dead (1990) 1080p")
+    assert same == Relevance { matched: 6, year: YearMatch.Same }
+    assert absent == Relevance { matched: 5, year: YearMatch.Absent }
+    assert other == Relevance { matched: 5, year: YearMatch.Other }
+    assert same > absent && absent > other
+}
+
+test "counts the words a name adds to the query" {
+    let terms = Terms.parse("debian 13.7 netinst")
+    assert terms.extra_words("debian-13.7.0-amd64-netinst.iso") == 3
+    assert terms.extra_words("debian-edu-13.7.0-amd64-netinst.iso") == 4
+    assert Terms.parse("night of the living dead 1968").extra_words("Night of the Living Dead (1968)") == 0
+}
+
+test "newer versions and dates sort first" {
+    let names: Vec<str> = [
+        "Stack Exchange Data Dump (2026-06-30)",
+        "debian-13.7.0-arm64-netinst.iso",
+        "Stack Exchange Data Dump (2026-09-30)",
+        "debian-13.10.0-amd64-netinst.iso",
+        "DEBIAN-13.7.0-AMD64-netinst.iso",
+    ]
+    names.sort_by(|a, b| newer_first(a, b))
+    let sorted: Vec<str> = [
+        "debian-13.10.0-amd64-netinst.iso",
+        "DEBIAN-13.7.0-AMD64-netinst.iso",
+        "debian-13.7.0-arm64-netinst.iso",
+        "Stack Exchange Data Dump (2026-09-30)",
+        "Stack Exchange Data Dump (2026-06-30)",
+    ]
+    assert names == sorted
+}
+
+test "joined name words match one query word" {
+    let terms = Terms.parse("spiderman")
+    assert terms.covers("Spider-Man No Way Home 2021")
+    assert Terms.parse("wifi driver").relevance("Wi-Fi Driver Pack").matched == 2
+    assert !terms.covers("Spider Monkey Documentary")
+    assert Terms.parse("h264").covers("Movie 2024 1080p H.264")
+}
+
+test "numbers side by side stay apart" {
+    let area51 = Terms.parse("area 51")
+    assert !area51.is_relevant("Some Movie 2024 1080p BluRay DTS-HD MA 5.1 x264")
+    assert area51.relevance("Area 52 2024 DD 5.1").matched == 1
+    assert area51.relevance("Area 51 2015").matched == 2
+    assert !Terms.parse("cifar 10").covers("CIFAR-100 python version 1.0")
+}
+
+test "stopwords alone do not make a row relevant" {
+    let terms = Terms.parse("the office")
+    assert terms.is_relevant("The Office S01 720p")
+    assert !terms.is_relevant("The Matrix 1999")
+    assert Terms.parse("the").is_relevant("The Matrix 1999")
+}
+
+test "non latin words match inside longer runs" {
+    let terms = Terms.parse("進撃の巨人")
+    assert terms.covers("[Group] 進撃の巨人 The Final Season 01")
+    assert Terms.parse("  Ubuntu\t24.04 ").text == "ubuntu 24.04"
+}
+
+test "spots camera releases" {
+    assert is_cam("Oppenheimer 2023 HDCAM x264", .None)
+    assert is_cam("Oppenheimer.2023.HDTS.720p", .Some(.Video))
+    assert is_cam("Some Movie 2024 TS 1080p", .None)
+    assert is_cam("Some Movie (2024) CAM", .None)
+    assert is_cam("Movie 2023 TELESYNC", .None)
+    assert is_cam("Movie (2022) 1080p PreDVDRip Hindi Dubbed", .None)
+    assert is_cam("Movie (2016) x264 DesiPDvD AAC 2.0", .None)
+    assert is_cam("Movie ( 2022) Multi Auds[ Tel Tam Hin] 720 P Pre Dvd Rip AVC", .None)
+}
+
+test "leaves lookalikes alone" {
+    assert !is_cam("Cam Newton Highlights 2019", .None)
+    assert !is_cam("Movie 2003 DVDRip x264", .None)
+    assert !is_cam("Dash CAM Compilation 2019", .None)
+    assert !is_cam("Concert 2021 MPEG-TS 1080p", .None)
+    assert !is_cam("Learn TS 2024 Edition", .Some(.Book))
+    assert !is_cam("Webcam Recorder 2024 ts", .None)
+    assert !is_cam("ubuntu-24.04.5.1-desktop-amd64.iso", .Some(.Software))
+}
+
+test "spots trailers the query does not ask for" {
+    let film = Terms.parse("night of the living dead 1968")
+    assert is_extra("Night Of The Living Dead (1968) Trailer HD 1080p", film)
+    assert is_extra("Night Of The Living Dead ( 1968) ORIGINAL TRAILER [ HD 1080p]", film)
+    assert is_extra("Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP.sample", film)
+    assert is_extra("Night of the Living Dead 1968 Behind the Scenes 720p", film)
+    assert is_extra("Night.of.the.Living.Dead.1968.Making.Of.DVDRip", film)
+    assert is_extra("Big Buck Bunny [10-second snippet]", Terms.parse("big buck bunny 2008"))
+    assert is_extra("Sintel OST 2010 FLAC", Terms.parse("sintel 2010"))
+    assert !is_extra("Night Of The Living Dead 720p 1968", film)
+    assert !is_extra("Night Of The Living Dead (1968) Colorized", film)
+    assert !is_extra("His Girl Friday (1940) Criterion + Extras (1080p", Terms.parse("his girl friday 1940"))
+    assert !is_extra("Trailer Park Boys S01 1080p", Terms.parse("trailer park boys"))
+    assert !is_extra("The Making of a Lady 2012 720p", Terms.parse("the making of a lady 2012"))
+}
+
+test "spots adult names without eating real titles" {
+    assert is_adult("Model OnlyFans Leak 2024")
+    assert is_adult("Brazzers.2024.1080p")
+    assert is_adult("Amateur Porn 2024")
+    assert !is_adult("xXx (2002) 1080p BluRay")
+    assert !is_adult("Sex Education S04 1080p")
+    assert !is_adult("Sussex Documentary 2021")
+    assert !is_adult("Portlandia S01 1080p")
+    assert !is_adult("Ubuntu 24.04 LTS")
+    assert !is_adult("[SubsPlease] Hentai Ouji to Warawanai Neko - 01 (1080p)")
+    assert !is_adult("HK Hentai Kamen 2013")
+}
+
+const ARCH: str = "9b521219bc48550140a666f74a29048ed78e933b"
+
+test "rejects placeholder and malformed hashes" {
+    assert infohash("0000000000000000000000000000000000000000") == .None
+    assert infohash("9b52") == .None
+    assert infohash(std.text.upper(ARCH)).get()?.id().hex() == ARCH
+}
+
+test "unknown counts stay unknown" {
+    assert count(" 37 ") == Option.Some(37)
+    assert count("0") == Option.Some(0)
+    assert count("-1") == .None
+    assert count("") == .None
+}
+
+test "magnets round trip hybrid hashes and trackers" {
+    let v2 = std.text.repeat("ab", 32)
+    let raw = "magnet:?xt=urn:btih:${std.text.upper(ARCH)}&xt=urn:btmh:1220$v2&dn=x&tr=UDP%3A%2F%2FTracker.Example.org%3A1337%2FAnnounce&tr=ftp%3A%2F%2Fno"
+    let magnet = parse_magnet(raw).get()?
+    assert magnet.hash is .Hybrid { .. }
+    assert magnet.trackers == ["udp://tracker.example.org:1337/Announce"]
+    let built = build_magnet(magnet.hash, "Night of the Living Dead (1968)", magnet.trackers)
+    assert built == "magnet:?xt=urn:btih:$ARCH&xt=urn:btmh:1220$v2&dn=Night%20of%20the%20Living%20Dead%20%281968%29&tr=udp%3A%2F%2Ftracker.example.org%3A1337%2FAnnounce"
+}
+
+test "fuzz: a magnet link reads as a browser reads it, whatever is in it" (seed: u64) {
+    let t = Dice.of(seed)
+    let known = Trackers.new()
+    let base = "magnet:?xt=urn:btih:9b521219bc48550140a666f74a29048ed78e933b&dn=a+b%20c&tr=udp%3A%2F%2FT.example%3A80&tr=http://a/b"
+    for _ in 0..TRIALS {
+        let text = std.text.from_utf8_lossy(bent(mut t, std.bytes.of_str(base), [" ", "\t", "\n", "#", "?", "&", "=", "+", "%", "%2", "%00", "\"", "'", "<", "\\", "\u{7f}", "é", "M"]))
+        let as_browsers: Option<Vec<(str, str)>> = match parse_url(trim(text)) {
+            .Some(url) => if url.scheme == "magnet" { .Some(query_pairs(url.query ?? "")) } else { .None },
+            .None => .None,
+        }
+        let ours: Option<Vec<(str, str)>> = match magnet_query(text) { .Some(q) => .Some(query_pairs(q)), .None => .None }
+        assert ours == as_browsers
+        if known.magnet(text) is .Some(m) {
+            let alone = parse_magnet(text).get()?
+            assert m.hash == alone.hash && m.trackers == alone.trackers
+        } else { assert parse_magnet(text).is_none() }
+    }
+}
+
+test "parses each source format" {
+    assert dates.rfc3339("2026-06-03T21:09:06+00:00") == Option.Some(1_780_520_946)
+    assert dates.rfc3339("2021-02-03T16:09:29Z") == Option.Some(1_612_368_569)
+    assert dates.rfc2822("Thu, 15 Oct 2026 14:00:32 -0000") == Option.Some(1_792_072_832)
+    assert dates.civil("2026-10-01") == Option.Some(1_790_812_800)
+    assert dates.civil("2026-09-12 13:32") == Option.Some(1_789_219_920)
+    assert dates.civil("yesterday") == .None
+}
+
+fn metainfo(bytes: [u8]) -> Result<Metainfo, Unread> { try { Metainfo.parse(bytes)? } }
+
+test "hashes the info dictionary bytes exactly" {
+    let info = "d6:lengthi1024e4:name5:a.iso12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae"
+    let torrent = "d8:announce39:udp://tracker.example.org:1337/announce4:info${info}e"
+    let .Ok(meta) = metainfo(std.bytes.of_str(torrent)) else { assert false; return }
+    assert meta.hash == core.InfoHash.V1(sha1(std.bytes.of_str(info)))
+    assert meta.size == Option.Some(1024)
+    assert meta.trackers == ["udp://tracker.example.org:1337/announce"]
+}
+
+fn refusal(torrent: str) -> str {
+    match metainfo(std.bytes.of_str(torrent)) { .Ok(_) => "read", .Err(e) => e.why.clone() }
+}
+
+test "rejects truncated and hostile input" {
+    assert refusal("d4:infod6:lengthi1") == "unterminated number"
+    assert refusal("d4:info99999999999:x") == "string runs past the end"
+    assert refusal("${std.text.repeat("l", 100)}${std.text.repeat("e", 100)}") == "nested too deeply"
+    assert refusal("d4:infoi3ee") == "info is not a dictionary"
+}
+
+fn feed(xml: str) -> Result<Vec<rss.Item>, Unread> { try { rss.items(std.bytes.of_str(xml))? } }
+
+fn feed_refusal(xml: str) -> str { match feed(xml) { .Ok(_) => "read", .Err(e) => e.why.clone() } }
+
+test "reads fields, attributes and entities" {
+    let xml = "<?xml version=\"1.0\"?><rss xmlns:t=\"x\"><channel><title>feed</title>\n<item><title>Night &amp; Day&#33;</title><t:attr name=\"seeders\" value=\"4\"/>\n<enclosure url=\"https://example.org/a.torrent\" length=\"1\"/><description><![CDATA[<b>hi</b>]]></description></item>\n</channel></rss>"
+    let .Ok(items) = feed(xml) else { assert false; return }
+    assert items.len() == 1
+    assert items[0].get("title") == Option.Some("Night & Day!")
+    assert items[0].attr("seeders") == Option.Some("4")
+    assert items[0].enclosure == Option.Some("https://example.org/a.torrent")
+    assert items[0].get("description") == Option.Some("<b>hi</b>")
+}
+
+test "rejects error documents and HTML" {
+    let error = "<?xml version=\"1.0\"?><error code=\"100\" description=\"Invalid API Key\"/>"
+    assert feed_refusal(error) == "indexer error 100: Invalid API Key"
+    assert feed_refusal("<html><body>Just a moment</body></html>") == "expected an RSS feed, got <html>"
+    assert feed_refusal("") == "empty document"
+}
+
+test "a month or a day too large for a byte is no date" {
+    assert dates.civil("2026-1026-1") == .None
+    assert dates.civil("2026-0260-30") == .None
+    assert dates.civil("2026-01-257") == .None
+}
+
+test "a broken tag may be cut inside a character" {
+    assert feed_refusal("<rss><!éé語語語") == "malformed XML: syntax error: unknown or missed symbol in markup"
+    assert feed_refusal("<rss><!--é語語語-->é</rss>") == "read"
+    assert feed_refusal("<rss><?xm語>") == "malformed XML: syntax error: processing instruction not closed: `?>` not found before end of input"
+    assert feed_refusal("<rss><!DOCTYP語>") == "malformed XML: syntax error: DOCTYPE not closed: `>` not found before end of input"
+}
+
+/// Numbers from a seed. A `std.Tape` runs only in the interpreter, and hashes and addresses only natively.
+struct Dice { state: u64 }
+
+fn Dice.of(seed: u64) -> Dice { Dice { state: (seed + 1) ^ 0x9E37_79B9_7F4A_7C15 } }
+
+fn Dice.next(mut d: Dice) -> u64 {
+    d.state ^= d.state << 13
+    d.state ^= d.state >> 7
+    d.state ^= d.state << 17
+    d.state
+}
+
+fn Dice.pick(mut d: Dice, n: u64) -> u64 { (d.next() >> 11) % n }
+
+/// How many damaged documents each seed tries.
+const TRIALS: u64 = 400
+
+/// `whole` bent in one to four places: a byte changed, a run cut out or doubled, or a piece of `parts` put in.
+fn bent(mut t: Dice, whole: [u8], parts: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = whole.to_vec()
+    for _ in 0..1 + t.pick(4) {
+        let at = t.pick(out.len() + 1)
+        let to = std.num.min<u64>(at + t.pick(12), out.len())
+        let head: Vec<u8> = out[0..at].to_vec()
+        let tail: Vec<u8> = out[at..out.len()].to_vec()
+        match t.pick(4) {
+            0 => if at < out.len() { out[at] = t.pick(256).to_u8() },
+            1 => {
+                let rest: Vec<u8> = out[to..out.len()].to_vec()
+                out = head
+                out.push_bytes(rest)
+            }
+            2 => out.truncate(at),
+            _ => {
+                out = head
+                out.push_bytes(std.bytes.of_str(parts[t.pick(parts.len())]))
+                out.push_bytes(tail)
+            }
+        }
+    }
+    out
+}
+
+test "fuzz: any feed is read or refused" (seed: u64) {
+    let t = Dice.of(seed)
+    for _ in 0..TRIALS {
+        let base = "<?xml version=\"1.0\"?><!DOCTYPE rss [<!ENTITY a \"x>y\"><!-- c -->]><rss><item><title>A &amp; é &#x41;</title><!-- hi --><d><![CDATA[<b>]]></d><t:attr name=\"k\" value='v'/><enclosure url=\"u\"/></item></rss>"
+        let xml = bent(mut t, std.bytes.of_str(base), ["<", ">", "&", ";", "\"", "'", "=", "/", "<!--", "-->", "<![CDATA[", "]]>", "<?", "?>", "<!DOCTYPE", "[", "]", "&#x", "語", "<!"])
+        let got: Result<Vec<rss.Item>, Unread> = try { rss.items(xml)? }
+        if got is .Ok(items) { assert items.len() <= xml.len() }
+    }
+}
+
+test "fuzz: any torrent is read or refused" (seed: u64) {
+    let t = Dice.of(seed)
+    for _ in 0..TRIALS {
+        let base = "d8:announce39:udp://tracker.example.org:1337/announce13:announce-listll3:x:yee4:infod5:filesld6:lengthi1024e4:pathl1:aeee12:meta versioni2e6:pieces2:aaee"
+        let bytes = bent(mut t, std.bytes.of_str(base), ["i1e", "i-1e", "l", "d", "e", "0:", "1:a", "6:length", "i", ":", "99999999999999999999", "语", "4:info"])
+        if metainfo(bytes) is .Ok(m) { assert m.trackers.len() <= 2 + bytes.len() }
+    }
+}
+
+test "fuzz: any text is a date, a link and a hash, or none" (seed: u64) {
+    let t = Dice.of(seed)
+    for _ in 0..TRIALS {
+        for base in ["2016-12-31T23:59:60.25+00:00", "Tue,(a (b) \\) c) 02 Feb 2049\r\n 10 : 11 : 12 (x) ut", "2026-09-12 13:32", "magnet:?xt=urn:btih:9b521219bc48550140a666f74a29048ed78e933b&tr=udp%3A%2F%2FT.example%3A80", "udp://user@T.example:1337/A"] {
+            let text = std.text.from_utf8_lossy(bent(mut t, std.bytes.of_str(base), [" ", "\r\n ", "(", ")", "\\", ":", "-", "+", "9", "Z", "@", "/", "[", "%", "é"]))
+            if dates.rfc3339(text) is .Some(at) { assert at < 253_402_387_200 }
+            if dates.rfc2822(text) is .Some(at) { assert at < 253_402_387_200 }
+            if dates.civil(text) is .Some(at) { assert at < 253_402_387_200 }
+            if tracker(text) is .Some(url) { assert !url.is_empty() }
+            if parse_magnet(text) is .Some(m) { assert m.hash.id().hex().len() == 40 }
+            let terms = Terms.parse(text)
+            assert terms.relevance(text).matched.to_u64() <= terms.words.len()
+        }
+    }
+}

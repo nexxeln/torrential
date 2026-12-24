@@ -1,0 +1,300 @@
+/// The folders the engine downloads into, and whether each answers now. Any look in a folder can wait a long
+/// time: macOS has a program it has not seen before wait to open ~/Downloads, ~/Desktop or ~/Documents until the
+/// person answers a prompt, a network share that dropped leaves every call waiting, and a sleeping disk takes
+/// seconds to wake. So the owner looks in a folder only through `Reach`, on a task of its own, and a folder that is
+/// slow to answer holds up only the downloads and commands that need it, while the engine keeps answering everyone
+/// else.
+namespace daemon
+
+/// How long a folder takes to answer before torrential says it is waiting for it.
+pub const SAY_AFTER: u64 = 3 * SECOND
+
+/// How long the owner waits for a folder that answered before. One that takes longer is waited for as on a first
+/// look, until what was asked of it comes back.
+const ANSWER_WITHIN: u64 = SECOND
+
+fn waits_on() -> str { if std.os.macos() { ", check for a macOS permission prompt and that its disk is connected" } else { "" } }
+
+fn reach_hint() -> str {
+    if std.os.macos() {
+        "allow access if macOS asks, and make sure the disk it is on is connected and answers, then run the command again"
+    } else {
+        "make sure the disk it is on is connected and answers, then run the command again"
+    }
+}
+
+/// The answer to a request that waited for `dir`.
+pub fn waiting_for(dir: str) -> core.Error { core.Error.new(.StorageError, "torrential is waiting for access to $dir").hinted(reach_hint()) }
+
+/// What a download has in its folder: its files, and which of them it wants.
+@derive(Eq, Show)
+pub struct Chosen { pub metainfo: Metainfo, pub wanted: Vec<bool> }
+
+/// What the disk says of a download: the room there, what its chosen files take up already, and the links on the way
+/// to them, which the engine would write through.
+@derive(Eq, Show)
+pub struct Measured { pub space: Option<Space>, pub allocated: u64, pub links: Vec<str> }
+
+/// What to look for in a folder.
+pub enum Look {
+    /// Whether it answers at all.
+    Any,
+    Lineage,
+    Measure(Option<Chosen>),
+    Plan { metainfo: Metainfo, selection: core.Selection },
+    /// Whether a chosen file is gone, or shorter than the torrent says.
+    Lost(Chosen),
+    /// Which chosen files are where 0.8.1 put them.
+    Old(Chosen),
+    /// The places of a download with such files, for the engine.
+    Places(Metainfo),
+    /// Whether a new download of `id` can write at `paths`.
+    Free { paths: Vec<str>, id: core.TorrentId },
+    /// Whether anything is at `paths`.
+    Taken(Vec<str>),
+    /// What the downloads in the folder, which write `targets`, have in use.
+    InUse { targets: Vec<str> },
+    /// The files as they are now.
+    Pin(Vec<str>),
+    /// Moves the files to the Trash.
+    Discard { trash: Trash, files: Vec<Pinned>, in_use: Result<InUse, str> },
+}
+
+pub enum Found {
+    Any,
+    Lineage(Option<Vec<host.Identity>>),
+    Measure(Measured),
+    Plan(Result<daemon.admission.Plan, core.Error>),
+    Free(Option<core.Error>),
+    Yes(bool),
+    Old(Vec<bool>),
+    Places(Option<daemon.old_places.Places>),
+    InUse(Result<InUse, str>),
+    Pin(Vec<Pinned>),
+    Discard(Outcome),
+}
+
+/// A look the owner asks for, in the folder `dir`, which answers with `folder`.
+pub struct Asked { folder: str, look: u64, dir: str, what: Look }
+
+/// A look that came back.
+pub struct Answer { folder: str, look: u64, found: Found }
+
+@derive(Copy, Eq, Show)
+enum Answers {
+    Yes,
+    /// A look in it has not come back: the first, or one that took longer than `ANSWER_WITHIN`.
+    Waiting { look: u64, since: u64, said: bool },
+}
+
+pub linear struct Reach {
+    asks: std.sync.Sink<Asked>
+    answers: std.sync.Receiver<Answer>
+    /// The folders looked in. What is inside one answers with the nearest of them above it.
+    looked: std.BTreeMap<str, Answers>
+    looks: u64
+    /// Whether a folder answered while the engine asked about another, which [[Reach.catch_up]] says.
+    news: bool
+}
+
+/// `reached` are folders the engine has looked in already. `looking` takes the looks from `asks`.
+pub fn Reach.new(asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, reached: Vec<str>) -> Reach {
+    let looked: std.BTreeMap<str, Answers> = std.BTreeMap.new()
+    for dir in reached { looked.insert(dir.clone(), .Yes) }
+    Reach { asks: asks.sink(), answers: answers.with_receiver({ r => r.share() }), looked, looks: 0, news: false }
+}
+
+/// Lets the tasks that look end, once every look has come back.
+pub fn Reach.close(move r: Reach) {
+    let Reach { asks, answers, .. } = move r
+    std.sync.Sink.close(asks)
+    std.sync.Sink.release(move asks)
+    std.sync.Receiver.release(move answers)
+}
+
+/// Whether `dir` is `folder` or in it.
+fn is_within(dir: str, folder: str) -> bool {
+    if std.os.target() is .Windows { return dir == folder || std.path.is_under_in(.Windows, dir, folder) }
+    dir == folder || dir.starts_with(if folder.ends_with("/") { folder.clone() } else { "$folder/" })
+}
+
+/// The folder `dir` answers with, the nearest one looked in at or above it, and whether it answers now.
+fn Reach.holding(r: Reach, dir: str) -> Option<(str, bool)> {
+    let best: Option<(str, bool)> = .None
+    let most: u64 = 0
+    for kv in r.looked.entries_cloned() {
+        if is_within(dir, kv.0) && (best.is_none() || kv.0.len() > most) {
+            most = kv.0.len()
+            best = .Some((kv.0.clone(), kv.1 is .Yes))
+        }
+    }
+    best
+}
+
+/// Whether `dir` answers now.
+pub fn Reach.reached(r: Reach, dir: str) -> bool { match r.holding(dir) { .Some(h) => h.1, .None => false } }
+
+/// Whether `dir` answers now. A folder never looked in gets its first look.
+pub fn Reach.reach(mut r: Reach, dir: str) -> bool needs { std.sys.Clock } { r.answering(dir).is_some() }
+
+/// Notes that `dir` answered in a look at another folder.
+pub fn Reach.answered(mut r: Reach, dir: str) { if r.holding(dir).is_none() { r.looked.insert(dir.clone(), .Yes) } }
+
+/// The folder `dir` answers with, if it answers now. A folder never looked in gets its first look, and answers once
+/// that comes back.
+fn Reach.answering(mut r: Reach, dir: str) -> Option<str> needs { std.sys.Clock } {
+    match r.holding(dir) { .Some(h) => return if h.1 { .Some(h.0.clone()) } else { .None }, .None => {} }
+    let look = r.send(dir, dir, .Any)
+    r.looked.insert(dir.clone(), .Waiting { look, since: std.sys.Clock.now(), said: false })
+    .None
+}
+
+fn Reach.send(mut r: Reach, folder: str, dir: str, move what: Look) -> u64 {
+    r.looks += 1
+    let _ = r.asks.try_send(Asked { folder: folder.clone(), look: r.looks, dir: dir.clone(), what })
+    r.looks
+}
+
+/// The next look that came back, waiting at most `within` for it.
+fn Reach.next(r: Reach, within: u64) -> Option<Answer> {
+    if within == 0 { return match r.answers.try_recv() { .Ok(a) => .Some(move a), .Err(_) => .None } }
+    match r.answers.recv_timeout(within) { .Ok(a) => .Some(move a), .Err(_) => .None }
+}
+
+/// Looks for `what` in `dir`, and answers what it found when `dir` answers within `ANSWER_WITHIN`. Otherwise this,
+/// and every look in `dir` until this one comes back, answers that torrential is waiting for the folder.
+pub fn Reach.ask(mut r: Reach, dir: str, move what: Look) -> Found needs { std.sys.Clock } fails { core.Error } {
+    let folder = match r.answering(dir) { .Some(f) => f, .None => fail waiting_for(dir) }
+    let since = std.sys.Clock.now()
+    let look = r.send(folder, dir, move what)
+    loop {
+        let spent = std.sys.Clock.now() - since
+        let came = r.next(if spent >= ANSWER_WITHIN { 0 } else { ANSWER_WITHIN - spent })
+        match move came {
+            .Some(a) => if a.look == look { return move a.found } else { r.news = r.arrived(a) || r.news },
+            .None => {
+                r.looked.insert(folder, .Waiting { look, since, said: false })
+                fail waiting_for(dir)
+            },
+        }
+    }
+}
+
+/// Notes the folders that answered since the last call, and says in the log once which of those still waited for have
+/// taken longer than `SAY_AFTER`. Answers whether any answered.
+pub fn Reach.catch_up(mut r: Reach, now: u64) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let any = r.news
+    r.news = false
+    loop {
+        let came = r.next(0)
+        match move came { .Some(a) => any = r.arrived(a) || any, .None => break }
+    }
+    let late: Vec<(str, u64, u64)> = []
+    for kv in r.looked.entries_cloned() {
+        if kv.1 is .Waiting { look, since, said } && !said && now >= since + SAY_AFTER { late.push((kv.0.clone(), look, since)) }
+    }
+    for l in late {
+        daemon.log.say("waiting for access to ${l.0}${waits_on()}")
+        r.looked.insert(l.0.clone(), .Waiting { look: l.1, since: l.2, said: true })
+    }
+    any
+}
+
+/// Whether a folder has yet to answer, or answered since the last `Reach.catch_up`.
+fn Reach.waits(r: Reach) -> bool {
+    if r.news { return true }
+    for kv in r.looked.entries_cloned() { if kv.1 is .Waiting { .. } { return true } }
+    false
+}
+
+/// Waits at most `within` for each of `dirs` to answer, as the engine starts.
+pub fn Reach.wait(mut r: Reach, dirs: Vec<str>, within: u64) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + within
+    let waiting: Vec<str> = []
+    for dir in dirs { if !r.reach(dir) { waiting.push(dir.clone()) } }
+    while !waiting.is_empty() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return }
+        let came = r.next(deadline - now)
+        match move came { .Some(a) => { let _ = r.arrived(a) }, .None => return }
+        waiting.retain({ dir => !r.reached(dir) })
+    }
+}
+
+/// Notes that a look came back. Answers whether its folder was waiting for it.
+fn Reach.arrived(mut r: Reach, a: Answer) -> bool {
+    let waited = match r.looked.get_view(a.folder) { .Some(w) => w is .Waiting { look, .. } && look == a.look, .None => false }
+    if waited { r.looked.insert(a.folder.clone(), .Yes) }
+    waited
+}
+
+/// Looks in folders until `Reach.close`. Every look has a task to itself while it runs: a task that is done with one
+/// takes the next, and there is a new task when all the others wait for a folder. It returns once every look has come
+/// back, so an engine that stops while a folder does not answer ends its process instead of waiting for this.
+pub fn looking(asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>) needs { host.Bins, host.FolderCalls, std.tasks.Tasks, Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } {
+    let work: std.sync.Channel<Asked> = std.sync.Channel.new(0)
+    let free: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        loop {
+            let asked: Option<Asked> = try asks.recv()
+            match move asked {
+                .Some(asked) => {
+                    if free.load(.Acquire) > 0 { let _ = free.fetch_add(-1, .AcqRel) } else { tasks.push_linear(fork { look(work, answers, free) }) }
+                    let _ = work.try_send(move asked)
+                },
+                .None => break,
+            }
+        }
+        work.close()
+        for t in move tasks { t.join_ok() }
+    }
+    std.sync.Channel.release(move work)
+    let _ = std.sync.Atomic.into_inner(move free)
+}
+
+fn look(work: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, free: std.sync.Atomic<i64>) needs { host.Bins, host.FolderCalls, Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } {
+    loop {
+        let asked: Option<Asked> = try work.recv()
+        match move asked {
+            .Some(asked) => {
+                let Asked { folder, look, dir, what } = move asked
+                let found = seek(dir, move what)
+                let _ = free.fetch_add(1, .AcqRel)
+                let _ = answers.try_send(Answer { folder, look, found })
+            },
+            .None => return,
+        }
+    }
+}
+
+fn seek(dir: str, move what: Look) -> Found needs { host.Bins, host.FolderCalls, Disk, std.os.Libc, std.sys.Clock, std.sys.Fs, host.Calls } {
+    match move what {
+        .Any => { let _: Option<Vec<host.Identity>> = try Disk.lineage(dir); .Any },
+        .Lineage => { let all: Option<Vec<host.Identity>> = try Disk.lineage(dir); .Lineage(all) },
+        .Measure(chosen) => {
+            let space: Option<Space> = try Disk.space(dir)
+            match chosen {
+                .Some(c) => .Measure(Measured { space, allocated: daemon.admission.allocated_bytes(c.metainfo, dir, c.wanted), links: daemon.admission.links(c.metainfo, dir, c.wanted) }),
+                .None => .Measure(Measured { space, allocated: 0, links: [] }),
+            }
+        },
+        .Plan { metainfo, selection } => .Plan(try daemon.admission.plan(metainfo, selection, dir)),
+        .Lost(c) => .Yes(lost(c, dir)),
+        .Old(c) => .Old(daemon.old_places.find(c.metainfo, dir, c.wanted)),
+        .Places(m) => .Places(daemon.old_places.places(m, dir)),
+        .Free { paths, id } => match (try daemon.admission.check_free(paths, id)) { .Ok(_) => .Free(.None), .Err(e) => .Free(.Some(e)) },
+        .Taken(paths) => .Yes(daemon.admission.taken(paths).is_some()),
+        .InUse { targets } => .InUse(in_use(dir, targets)),
+        .Pin(files) => .Pin(pinned(dir, files)),
+        .Discard { trash, files, in_use } => .Discard(discard(trash, dir, files, in_use)),
+    }
+}
+
+fn lost(c: Chosen, dir: str) -> bool needs { Disk } {
+    for i in 0..c.metainfo.files.len() {
+        let file = c.metainfo.files[i]
+        if c.wanted[i] && allocated_file_bytes(daemon.layout.path(c.metainfo, file, dir)) != Option.Some(file.size) { return true }
+    }
+    false
+}

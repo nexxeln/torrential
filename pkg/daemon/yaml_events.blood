@@ -1,0 +1,320 @@
+// Ported from serde-saphyr 2.0.0, src/live_events.rs, src/budget.rs and src/de/events.rs (MIT OR Apache-2.0,
+// used here under MIT). Its notice is in LICENSE-yaml.md.
+
+/// Events of config.yaml's reader with aliases followed, and the limits that keep them small.
+namespace daemon.yaml
+
+/// What stopped the reader. Once `at` is where an alias stands, `defined` is where what it names stands.
+struct Fault { at: Loc, defined: Option<Loc> = .None, message: str }
+
+fn fault(at: Loc, message: str) -> Fault { Fault { at, message: message.clone() } }
+
+/// `f` as it is told from around a value: where the alias `from` to it stands, or else where the value is.
+fn attached(move f: Fault, from: Option<Loc>, defined: Loc) -> Fault {
+    let reference = from ?? defined
+    if reference.line != 0 && defined.line != 0 && reference != defined { return Fault { at: reference, defined: .Some(defined), message: f.message } }
+    if f.at.line == 0 { f.at = if reference.line == 0 { defined } else { reference } }
+    f
+}
+
+const MAX_DEPTH: u64 = 64
+const MAX_EVENTS: u64 = 1_000_000
+const MAX_NODES: u64 = 250_000
+const MAX_ANCHORS: u64 = 50_000
+const MAX_ALIASES: u64 = 50_000
+const MAX_DOCUMENTS: u64 = 1024
+const MAX_BYTES: u64 = 67_108_864
+const MAX_MERGES: u64 = 10_000
+const RATIO_FROM: u64 = 100
+const RATIO: u64 = 10
+
+fn breached(what: str) -> str { "YAML document too large or too complex: limits breached: $what" }
+
+/// Whether a list or mapping is a mapping's value, and whether a mapping's next node is a key.
+@derive(Copy)
+struct Held { map: bool, key: bool, value: bool }
+
+/// How much of the text was read, what aliases repeat included.
+struct Budget {
+    events: u64 = 0
+    nodes: u64 = 0
+    depth: u64 = 0
+    bytes: u64 = 0
+    aliases: u64 = 0
+    anchors: u64 = 0
+    documents: u64 = 0
+    merges: u64 = 0
+    copies: u64 = 0
+    copied: u64 = 0
+    held: Vec<Held> = []
+    breach: Option<str> = .None
+}
+
+/// Counts one more, and names the limit `what` when that is past `max`.
+fn over(mut n: u64, more: u64, max: u64, what: str, field: str) -> Option<str> {
+    n += more
+    if n > max { .Some(breached("$what { $field: $n }")) } else { .None }
+}
+
+/// Counts an event with `text`, `tagged` by a tag of `raw` bytes.
+fn Budget.observe(mut b: Budget, e: Event, text: str, tagged: bool, raw: u64) -> Option<str> {
+    if b.breach.is_none() { b.breach = b.count(e, text, tagged, raw) }
+    b.breach.clone()
+}
+
+fn Budget.count(mut b: Budget, e: Event, text: str, tagged: bool, raw: u64) -> Option<str> {
+    if over(mut b.events, 1, MAX_EVENTS, "Events", "events") is .Some(m) { return .Some(m) }
+    match e.what {
+        .Document => return over(mut b.documents, 1, MAX_DOCUMENTS, "Documents", "documents"),
+        .Scalar | .Recursive => {
+            if over(mut b.nodes, 1, MAX_NODES, "Nodes", "nodes") is .Some(m) { return .Some(m) }
+            if over(mut b.bytes, text.len() + raw, MAX_BYTES, "ScalarBytes", "total_scalar_bytes") is .Some(m) { return .Some(m) }
+            if b.anchor(e) is .Some(m) { return .Some(m) }
+            if b.expects_key() && text == "<<" && (if tagged { e.tag == Tag.Merge } else { e.plain }) {
+                if over(mut b.merges, 1, MAX_MERGES, "MergeKeys", "merge_keys") is .Some(m) { return .Some(m) }
+            }
+            b.passed()
+        }
+        .List | .Map => {
+            if over(mut b.nodes, 1, MAX_NODES, "Nodes", "nodes") is .Some(m) { return .Some(m) }
+            if over(mut b.depth, 1, MAX_DEPTH, "Depth", "depth") is .Some(m) { return .Some(m) }
+            if over(mut b.bytes, raw, MAX_BYTES, "ScalarBytes", "total_scalar_bytes") is .Some(m) { return .Some(m) }
+            let value = !b.held.is_empty() && b.held[b.held.len() - 1].map && !b.expects_key()
+            if !value { b.passed() }
+            b.held.push(Held { map: e.what == What.Map, key: e.what == What.Map, value })
+            return b.anchor(e)
+        }
+        .ListEnd | .MapEnd => {
+            b.depth -= 1
+            let last = b.held.len() - 1
+            let value = b.held[last].value
+            b.held.truncate(last)
+            if value { b.passed() }
+        }
+        _ => {}
+    }
+    .None
+}
+
+fn Budget.expects_key(b: Budget) -> bool { !b.held.is_empty() && b.held[b.held.len() - 1].key }
+
+/// Turns a mapping from its key to its value, or on to its next key.
+fn Budget.passed(mut b: Budget) {
+    if b.held.is_empty() { return }
+    let last = b.held.len() - 1
+    if b.held[last].map { b.held[last].key = !b.held[last].key }
+}
+
+fn Budget.anchor(mut b: Budget, e: Event) -> Option<str> {
+    if e.anchor == 0 { .None } else { over(mut b.anchors, 1, MAX_ANCHORS, "Anchors", "anchors") }
+}
+
+fn Budget.alias(mut b: Budget) -> Option<str> {
+    if b.breach.is_none() {
+        b.breach = over(mut b.events, 1, MAX_EVENTS, "Events", "events")
+        if b.breach.is_none() { b.breach = over(mut b.aliases, 1, MAX_ALIASES, "Aliases", "aliases") }
+    }
+    b.breach.clone()
+}
+
+/// Counts an event kept for the aliases to come, with `bytes` of its own.
+fn Budget.duplicate(mut b: Budget, bytes: u64) -> Option<str> {
+    if b.breach.is_none() {
+        b.breach = over(mut b.copies, 1, MAX_EVENTS, "RecordedAnchorEvents", "recorded_anchor_events")
+        if b.breach.is_none() { b.breach = over(mut b.copied, bytes, MAX_BYTES, "RecordedAnchorBytes", "recorded_anchor_bytes") }
+    }
+    b.breach.clone()
+}
+
+/// What is left to say once the whole text is read.
+fn Budget.verdict(b: Budget) -> Option<str> {
+    if b.breach.is_some() { return b.breach.clone() }
+    if b.aliases >= RATIO_FROM && (b.anchors == 0 || b.aliases > RATIO * b.anchors) {
+        return .Some(breached("AliasAnchorRatio { aliases: ${b.aliases}, anchors: ${b.anchors} }"))
+    }
+    .None
+}
+
+/// The alias being followed: how far into what it names, and where it stands.
+@derive(Copy)
+struct Following { id: u64, next: u64, at: Loc }
+
+/// A list or mapping with an anchor, while it is read.
+struct Open { id: u64, depth: u64, events: Vec<Event> }
+
+struct Live {
+    parser: Parser
+    look: Option<Event> = .None
+    produced: bool = false
+    /// The text held no value, so a null stands for it.
+    made_null: bool = false
+    following: Option<Following> = .None
+    /// What each anchor names, the first of them number `first`.
+    anchors: Vec<Vec<Event>> = []
+    first: u64 = 1
+    open: Vec<Open> = []
+    budget: Budget = Budget {}
+    last: Loc = Loc {}
+    /// The document ended with `...`.
+    marked_end: bool = false
+}
+
+const RECURSIVE: str = "Recursive reference not allowed here"
+
+fn Live.text(l: Live, i: u64) -> view str { l.parser.scanner.texts[i] }
+
+fn Live.give(mut l: Live, e: Event) -> Event {
+    l.last = e.at
+    l.produced = true
+    e
+}
+
+/// The next event, or `None` at the end.
+fn Live.pump(mut l: Live) -> Event fails { Fault } {
+    if l.following is .Some(f) {
+        let i = f.id - l.first
+        if f.next < l.anchors[i].len() {
+            let e = l.anchors[i][f.next]
+            l.following = .Some(Following { id: f.id, next: f.next + 1, at: f.at })
+            let merge = e.tag == Tag.Merge
+            let text = if e.what == What.Scalar { l.text(e.text).to_owned() } else { "" }
+            let again = Event { anchor: 0, ..e }
+            if l.budget.observe(again, text, merge, if merge { NAMESPACE.len() + 5 } else { 0 }) is .Some(m) { fail attached(fault(e.at, m), .Some(f.at), e.at) }
+            l.record(e, l.open.len())?
+            return l.give(e)
+        }
+        l.following = .None
+    }
+    loop {
+        let e = l.parser.next() catch { Problem { line, message } => fail Fault { at: Loc { line: line ?? 0 }, message: message.clone() } }
+        if e.what == What.None { break }
+        if e.what != What.Alias {
+            let text = if e.what == What.Scalar { l.text(e.text).to_owned() } else { "" }
+            let raw = l.text(e.raw).len()
+            if l.budget.observe(e, text, e.tag != Tag.None, raw) is .Some(m) { fail fault(e.at, m) }
+        }
+        match e.what {
+            .Scalar => {
+                l.supported(e)?
+                l.record(e, l.open.len())?
+                if e.anchor != 0 {
+                    l.duplicate(e)?
+                    l.name(e.anchor, [e])
+                }
+                return l.give(e)
+            }
+            .List | .Map => {
+                l.supported(e)?
+                for o in mut l.open { o.depth += 1 }
+                let around = l.open.len()
+                if e.anchor != 0 {
+                    l.duplicate(e)?
+                    l.open.push(Open { id: e.anchor, depth: 1, events: [e] })
+                }
+                l.record(e, around)?
+                return l.give(e)
+            }
+            .ListEnd | .MapEnd => {
+                l.record(e, l.open.len())?
+                for o in mut l.open { o.depth -= 1 }
+                while l.open.len() > 0 && l.open[l.open.len() - 1].depth == 0 {
+                    if (try l.open.pop()).ok() is .Some(done) {
+                        let Open { id, events, .. } = move done
+                        l.name(id, move events)
+                    }
+                }
+                return l.give(e)
+            }
+            .Alias => {
+                if l.budget.alias() is .Some(m) { fail fault(e.at, m) }
+                if l.open.any({ o => o.id == e.anchor }) {
+                    let circle = Event { what: .Recursive, at: e.at, anchor: e.anchor, tag: .Null, plain: true }
+                    l.record(circle, l.open.len())?
+                    return l.give(circle)
+                }
+                l.following = .Some(Following { id: e.anchor, next: 0, at: e.at })
+                return l.pump()?
+            }
+            _ => {
+                if e.what == What.Document || e.what == What.DocumentEnd {
+                    l.following = .None
+                    l.open.clear()
+                    l.anchors.clear()
+                    l.first = l.parser.next_anchor
+                    l.marked_end = e.what == What.DocumentEnd && e.at.len > 0
+                }
+                l.last = e.at
+            }
+        }
+    }
+    if l.produced { return Event { what: .None, at: l.last } }
+    l.made_null = true
+    l.give(Event { what: .Scalar, at: l.last, tag: .Null, plain: true })
+}
+
+/// Keeps what the anchor `id` names. Anchors around it have lower numbers, and get theirs later.
+fn Live.name(mut l: Live, id: u64, move events: Vec<Event>) {
+    while l.anchors.len() <= id - l.first { l.anchors.push([]) }
+    l.anchors[id - l.first] = move events
+}
+
+fn Live.supported(l: Live, e: Event) fails { Fault } {
+    if e.tag.fits(e.what) { return }
+    if e.tag == Tag.Include { fail fault(e.at, "!include currently only supports the scalar form: !include <path>") }
+    fail fault(e.at, "unsupported tag `${l.text(e.spelled)}`")
+}
+
+/// Keeps an event for the first `n` of the open anchors.
+fn Live.record(mut l: Live, e: Event, n: u64) fails { Fault } {
+    for i in 0..n {
+        l.duplicate(e)?
+        l.open[i].events.push(e)
+    }
+}
+
+fn Live.duplicate(mut l: Live, e: Event) fails { Fault } {
+    let bytes = l.text(e.raw).len() + (if e.owned { l.text(e.text).len() } else { 0 })
+    if l.budget.duplicate(bytes) is .Some(m) {
+        let from: Option<Loc> = match l.following { .Some(f) => .Some(f.at), .None => .None }
+        fail attached(fault(e.at, m), from, e.at)
+    }
+}
+
+fn Live.peek(mut l: Live) -> Event fails { Fault } {
+    let e = match l.look { .Some(e) => e, .None => l.pump()? }
+    if e.what == What.None { return e }
+    l.look = .Some(e)
+    l.last = e.at
+    e
+}
+
+fn Live.next(mut l: Live) -> Event fails { Fault } {
+    if l.look is .Some(e) {
+        l.look = .None
+        l.last = e.at
+        return e
+    }
+    l.pump()?
+}
+
+/// Where a node came from: the text itself, an alias, or a mapping merged into this one.
+@derive(Copy)
+enum Origin { Direct, Alias(Loc), Merge(Loc) }
+
+/// An event read before its turn.
+@derive(Copy)
+struct Kept { event: Event, origin: Origin }
+
+/// Kept events that are read again. `merge` is where the merge that brought them stands.
+struct Replay { events: Vec<Kept>, next: u64 = 0, merge: Option<Loc> = .None }
+
+fn Replay.origin(p: Replay) -> Origin {
+    let own = if p.next < p.events.len() { p.events[p.next].origin } else { Origin.Direct }
+    if own is .Alias(_) { return own }
+    match p.merge { .Some(at) => .Merge(at), .None => own }
+}
+
+fn Replay.last(p: Replay) -> Loc {
+    let i = if p.next == 0 { 0 } else { p.next - 1 }
+    if i < p.events.len() { p.events[i].event.at } else { Loc {} }
+}

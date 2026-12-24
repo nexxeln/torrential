@@ -1,0 +1,176 @@
+/// The downloads, as the engine's event stream says. One stream for the whole app, open while a page shows
+/// downloads.
+namespace web
+
+@derive(Copy, Eq)
+pub enum Link {
+    Connecting,
+    Live,
+    /// The engine cannot be reached. The browser keeps trying, and a snapshot follows when it answers.
+    Lost,
+}
+
+@derive(Copy)
+pub enum JobsMsg { Said, Erred }
+
+pub struct Jobs {
+    link: Link = .Connecting
+    /// Newest first.
+    all: Vec<core.Job> = []
+    /// Counts changes to the downloads.
+    turn: u64 = 0
+    /// The turn each download last changed in.
+    turns: Vec<u64> = []
+    source: Option<web.js.Val> = .None
+    slots: Vec<u32> = []
+}
+
+pub fn App.jobs_follow(mut a: App) needs { Page } {
+    let source = web.js.GLOBAL.get("EventSource").make([web.js.text("/api/events")]).keep()
+    let (said, heard) = a.slots.always(.Jobs(.Said))
+    let (erred, lost) = a.slots.always(.Jobs(.Erred))
+    source.set("onmessage", said)
+    source.set("onerror", erred)
+    a.jobs.source = .Some(source)
+    a.jobs.slots = [heard, lost]
+}
+
+/// The downloads stay, for the page that follows them next.
+pub fn App.jobs_stop(mut a: App) needs { Page } {
+    if a.jobs.source is .Some(source) {
+        let _ = source.call("close", [])
+        source.release()
+        for slot in a.jobs.slots { a.slots.drop(slot) }
+        a.jobs.source = .None
+        a.notice_rest()
+        a.jobs.link = .Connecting
+    }
+}
+
+fn App.link_is(mut a: App, now: Link) needs { Page } {
+    let was = a.jobs.link
+    if was == now { return }
+    a.jobs.link = now
+    if a.route.is_player() { return }
+    if was == Link.Live { a.notice_rest() }
+    if was == Link.Lost { a.notice_mounted() }
+    if now == Link.Live { a.notice_ask() }
+    // What there is to watch is asked for again when the engine comes back.
+    if (was == Link.Live || now == Link.Live) && a.home.shelf_shown && a.route is .Home { .. } { a.shelf_ask() }
+}
+
+fn newest_first(mut jobs: Vec<core.Job>) {
+    web.sort(mut jobs, { a, b => if a.added_at != b.added_at { a.added_at > b.added_at } else { lower(a.id.bytes, b.id.bytes) } })
+}
+
+/// Whether `a` sorts before `b`.
+fn lower(a: [u8], b: [u8]) -> bool {
+    for i in 0..a.len { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
+/// Puts the downloads in order, all as if they had changed.
+fn Jobs.sort(mut s: Jobs) {
+    newest_first(mut s.all)
+    s.turn += 1
+    s.turns = [s.turn for _ in s.all]
+}
+
+/// Takes in what the engine said about one download. One that stays where it was costs the others nothing.
+fn Jobs.put(mut s: Jobs, move job: core.Job) {
+    match s.all.find_index({ j => j.id == job.id }) {
+        .Some(at) => {
+            let stays = s.all[at].added_at == job.added_at
+            s.all[at] = job
+            if stays {
+                s.turn += 1
+                s.turns[at] = s.turn
+            } else {
+                s.sort()
+            }
+        }
+        .None => {
+            s.all.push(job)
+            s.sort()
+        }
+    }
+}
+
+pub fn App.jobs_heard(mut a: App, m: JobsMsg, ev: web.js.Val) needs { Page } {
+    a.quiet = true
+    match m {
+        .Said => match web.wire.read<web.wire.Event>(ev.get("data").to_text()) {
+            .Some(.Snapshot { jobs }) => {
+                a.jobs.all = jobs
+                a.jobs.sort()
+                a.quiet = false
+                a.link_is(.Live)
+            }
+            .Some(.Job { job }) => {
+                a.jobs.put(job)
+                a.quiet = false
+                a.link_is(.Live)
+            }
+            .Some(.Removed { id }) => {
+                a.jobs.all.retain { j => j.id.hex() != id }
+                a.jobs.sort()
+                a.quiet = false
+                a.link_is(.Live)
+            }
+            .Some(.Heartbeat { .. }) => if a.jobs.link != Link.Live {
+                a.quiet = false
+                a.link_is(.Live)
+            },
+            _ => {}
+        },
+        .Erred => {
+            if a.jobs.link != Link.Lost {
+                a.quiet = false
+                a.link_is(.Lost)
+            }
+            // The browser gives up on a stream the engine refused, which it does once a device is removed.
+            // The answer to this then sends it to the page that pairs it again.
+            if a.jobs.source is .Some(source) { if source.get_number("readyState") == 2.0 { let _ = a.ask_on("/api/me", "", .Idle) } }
+        }
+    }
+}
+
+/// The download with this ID, or whose ID starts with it.
+pub fn App.job(a: App, id: str) -> Option<core.Job> {
+    if id.is_empty() { return .None }
+    for j in a.jobs.all { if j.id.hex() == id { return .Some(j.clone()) } }
+    for j in a.jobs.all { if j.id.hex().starts_with(id) { return .Some(j.clone()) } }
+    .None
+}
+
+/// What each state of a download is called on a page.
+pub fn state_word(s: core.JobStatus) -> str {
+    match s {
+        .Queued => "Queued",
+        .Metadata => "Finding peers",
+        .Checking => "Checking files",
+        .Downloading => "Downloading",
+        .Paused => "Paused",
+        .Done { .. } => "Done",
+        .Error { .. } => "Failed",
+    }
+}
+
+/// Why a download that needs peers gets none: the network interface torrents are bound to is down.
+pub fn waiting(job: core.Job) -> Option<str> {
+    match job.waiting_for { .Some(link) => if link.is_empty() { .None } else { .Some(web.text.glue(["Waiting for ", link])) }, .None => .None }
+}
+
+pub fn is_active(job: core.Job) -> bool { job.status is .Downloading | .Metadata | .Checking | .Queued }
+
+pub fn job_name(job: core.Job) -> web.release.Readable {
+    match job.name { .Some(n) => web.release.readable(n), .None => web.release.readable(job.id.hex()[0..SHORT_ID]) }
+}
+
+/// Characters of an ID that people see.
+pub const SHORT_ID: u64 = core.SHORT_ID
+
+/// The share of a download's bytes that arrived, once its size is known.
+pub fn share(p: core.Progress) -> Option<f64> {
+    match p.size { .Some(size) => if size == 0 { .None } else { .Some(p.verified.to_f64() / size.to_f64()) }, .None => .None }
+}

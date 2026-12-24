@@ -1,0 +1,67 @@
+/// When the player saves where it is.
+namespace web.saving
+
+/// What the player saves at a chance.
+@derive(Copy, Eq, Show)
+pub struct Save {
+    /// The video started or resumed here since the last chance, so this screen keeps its place from now on.
+    pub starts: bool
+}
+
+/// Whether the player has a place to save. It has one when the video played on since the last chance, on a
+/// page a person could see, or when the video started or resumed here. A start or resume takes the place
+/// from any other screen, and the engine keeps a save only from the screen that started or resumed the
+/// video last. So a paused or hidden tab never writes over a place that a TV or another screen kept since.
+pub struct Unsaved { played: bool = false, resumed: bool = false }
+
+/// The video reached a new time. A seek while paused is not playing.
+pub fn Unsaved.moved(mut u: Unsaved, playing: bool) { if playing { u.played = true } }
+
+/// The video started or resumed here.
+pub fn Unsaved.resume(mut u: Unsaved) { u.resumed = true }
+
+/// What to save at a chance: the timer, a play, a pause, the end, the page hiding, or leaving the player.
+/// `seen` says a person could see the page up to now. Each chance uses up what happened before it.
+pub fn Unsaved.take(mut u: Unsaved, seen: bool) -> Option<Save> {
+    let save: Option<Save> = if u.played && seen || u.resumed { .Some(Save { starts: u.resumed }) } else { .None }
+    u.played = false
+    u.resumed = false
+    save
+}
+
+enum Step { Moved(bool), Resumed, Chance(bool) }
+
+/// What each chance in `steps` saves: None for nothing, or whether it starts.
+fn run(steps: [Step]) -> Vec<Option<bool>> {
+    let unsaved = Unsaved {}
+    let saved: Vec<Option<bool>> = []
+    for s in steps {
+        match s {
+            .Resumed => unsaved.resume(),
+            .Moved(playing) => unsaved.moved(playing),
+            .Chance(seen) => saved.push(match unsaved.take(seen) { .Some(save) => .Some(save.starts), .None => .None }),
+        }
+    }
+    saved
+}
+
+test "a playing tab saves at every chance" {
+    assert run([.Moved(true), .Chance(true), .Moved(true), .Chance(true)]) == [.Some(false), .Some(false)]
+}
+
+test "a paused tab saves where it paused, then nothing until it plays again" {
+    assert run([.Moved(true), .Chance(true), .Chance(true), .Chance(true)]) == [.Some(false), .None, .None]
+}
+
+test "a start or a resume takes the place at once, even on a hidden page" {
+    assert run([.Resumed, .Chance(false), .Moved(true), .Chance(true)]) == [.Some(true), .Some(false)]
+    assert run([.Moved(true), .Chance(true), .Resumed, .Moved(true), .Chance(true), .Chance(true)]) == [.Some(false), .Some(true), .None]
+}
+
+test "a seek while paused is not playing, so it saves nothing" {
+    assert run([.Moved(false), .Chance(true)]) == [.None]
+}
+
+test "a hidden tab saves nothing, even once it shows again paused" {
+    assert run([.Moved(true), .Chance(false), .Moved(true), .Chance(false), .Chance(true)]) == [.None, .None, .None]
+}

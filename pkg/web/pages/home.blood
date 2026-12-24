@@ -1,0 +1,372 @@
+/// The first page: a search for films and shows, and under it what to watch next.
+namespace web
+
+/// What the catalog said about one query.
+pub enum Answer {
+    Found(Vec<core.TitleCard>),
+    /// Title lookups are turned off in config.yaml.
+    Offline,
+    Failed(web.api.Error),
+}
+
+enum Titles {
+    Idle,
+    /// The catalog is answering. `before` is the previous query's answer, shown until then.
+    Searching { before: Option<Answer> },
+    Got(Answer),
+}
+
+enum Shelf { Loading, Ready(core.Home), Failed(web.api.Error) }
+
+pub enum HomeMsg {
+    /// The catalog answered about these words.
+    Titles { words: str },
+    /// The engine said what there is to pick up again.
+    Shelf,
+    /// A key was pressed on a poster of the results, or of what is saved.
+    Grid { results: bool },
+}
+
+pub struct HomePage {
+    words: str = ""
+    titles: Titles = .Idle
+    /// Answers in this visit, so going back to a search shows it at once.
+    answered: Table<Vec<core.TitleCard>> = Table {}
+    request: u32 = 0
+    /// The shelf is on the page, which it is while there is no search.
+    shelf_shown: bool = false
+    shelf: Shelf = .Loading
+    shelf_request: u32 = 0
+    /// What a grid with no answer shows.
+    nothing: Vec<core.TitleCard> = []
+    /// Counts what the page heard, for the parts that show it.
+    turn: u64 = 0
+    /// The hashes of the posters' addresses, of what is saved and of the results, and the turn they are from. Each picture
+    /// that loads asks about them all.
+    saved_art: Vec<u64> = []
+    results_art: Vec<u64> = []
+    art_turn: u64 = 0
+    /// The shelf as it last was in this visit, shown at once on the way back while the engine is asked again.
+    last: Option<core.Home> = .None
+}
+
+fn App.home_mounted(mut a: App) needs { Page } {
+    let query = match a.route { .Home { query } => query.clone(), _ => "" }
+    a.home.words = ""
+    a.home.titles = .Idle
+    a.home.shelf_shown = false
+    a.field_mounted(query)
+    a.home_look(query)
+}
+
+/// The search in the address changed.
+fn App.home_asked(mut a: App) needs { Page } {
+    let query = match a.route { .Home { query } => query.clone(), _ => "" }
+    a.field_asked(query)
+    a.home_look(query)
+}
+
+fn App.home_look(mut a: App, query: str) needs { Page } {
+    a.home.turn += 1
+    name_tab(if query.is_empty() { "torrential" } else { web.text.glue([query, " · torrential"]) })
+    let words = web.text.trim(query)
+    if words != a.home.words {
+        a.stop(a.home.request)
+        a.home.words = words.clone()
+        if words.is_empty() {
+            a.home.titles = .Idle
+        } else if a.home.answered.get(words) is .Some(found) {
+            a.home.titles = .Got(.Found(found.to_owned()))
+        } else {
+            let before: Option<Answer> = match a.home.titles { .Got(answer) => .Some(answer.clone()), .Searching { before } => before.clone(), .Idle => .None }
+            a.home.titles = .Searching { before }
+            a.home.request = a.ask(web.text.glue(["/api/titles?q=", web.text.form(words)]), .Home(.Titles { words: words.clone() }))
+        }
+    }
+    let shelf = words.is_empty()
+    if shelf && !a.home.shelf_shown {
+        a.home.shelf = match a.home.last { .Some(home) => .Ready(home.clone()), .None => .Loading }
+        a.shelf_ask()
+    } else if !shelf {
+        a.stop(a.home.shelf_request)
+    }
+    a.home.shelf_shown = shelf
+}
+
+pub fn App.shelf_ask(mut a: App) needs { Page } {
+    a.stop(a.home.shelf_request)
+    a.home.shelf_request = a.ask("/api/home", .Home(.Shelf))
+}
+
+fn App.home_heard(mut a: App, move m: HomeMsg, ev: web.js.Val, reply: web.api.Reply) needs { Page } {
+    if !(m is .Grid { .. }) { a.home.turn += 1 }
+    match move m {
+        .Titles { words } => {
+            a.home.titles = match (try reply.read<web.api.TitleSearch>()) {
+                .Ok(answer) => if answer.offline { .Got(.Offline) } else {
+                    a.home.answered.put(words, answer.titles.clone())
+                    .Got(.Found(answer.titles))
+                },
+                .Err(error) => .Got(.Failed(error)),
+            }
+            a.field_waits()
+        }
+        .Shelf => match (try reply.read<core.Home>()) {
+            .Ok(home) => {
+                a.home.last = .Some(home.clone())
+                a.home.shelf = .Ready(home)
+            }
+            .Err(error) => a.home.shelf = .Failed(error),
+        },
+        .Grid { results } => {
+            a.quiet = true
+            grid_move(ev, results)
+        }
+    }
+}
+
+const RESULTS: str = "ol[aria-label='Films and shows'] a"
+
+/// A key the search field does not use itself.
+fn App.home_key(mut a: App, key: str, ev: web.js.Val) needs { Page } {
+    if key == "ArrowDown" {
+        let first = web.js.find(RESULTS)
+        if first.exists() {
+            let _ = ev.call("preventDefault", [])
+            let _ = first.call("focus", [])
+        }
+    } else if key == "Enter" {
+        if a.home.titles is .Got(.Found(titles)) && !titles.is_empty() { navigate(mut a, web.route.title(titles[0].id.text(), .None, .None), false) }
+    }
+}
+
+/// Moves focus through the grid with the arrow keys, a row at a time up and down. Up from the first row of the
+/// results goes to the search field.
+fn grid_move(ev: web.js.Val, results: bool) needs { Page } {
+    for held in ["metaKey", "ctrlKey", "altKey", "shiftKey"] { if ev.get(held).truthy() { return } }
+    let all = ev.get("currentTarget").call("querySelectorAll", [web.js.text(":scope > li > a")])
+    let n = all.get_number("length").to_i64()
+    let target = ev.get("target")
+    let at: i64 = -1
+    for i in 0..n { if all.at(i.to_u64()).same(target) { at = i } }
+    if at < 0 { return }
+    let top = rect(all.at(0)).top
+    let columns: i64 = 0
+    for i in 0..n { if rect(all.at(i.to_u64())).top == top { columns += 1 } }
+    let key = ev.get("key").to_text()
+    let step: i64 = match key { "ArrowLeft" => -1, "ArrowRight" => 1, "ArrowUp" => -columns, "ArrowDown" => columns, _ => return }
+    let _ = ev.call("preventDefault", [])
+    let to = at + step
+    if to < 0 {
+        if key == "ArrowUp" && results { let _ = web.js.find("search input").call("focus", []) }
+        return
+    }
+    if to >= n && at / columns == (n - 1) / columns { return }
+    let _ = all.at((if to >= n { n - 1 } else { to }).to_u64()).call("focus", [])
+}
+
+fn titles_status(t: Titles) -> str {
+    match t {
+        .Searching { .. } => "Searching",
+        .Got(.Found(titles)) => {
+            let films = titles.count { c => c.kind == core.TitleKind.Film }
+            let shows = titles.len() - films
+            web.text.joined([
+                if films > 0 { .Some(web.format.count(films, "film")) } else { .None },
+                if shows > 0 { .Some(web.format.count(shows, "show")) } else { .None },
+            ], " and ")
+        }
+        _ => "",
+    }
+}
+
+/// The way to today's torrent search, for what the catalog does not list.
+fn torrents_link(query: str) -> web.dom.Node needs { Page } {
+    link(web.route.torrents(query, false), "self-start rounded-sm text-sm text-pencil hover:text-ink pointer-coarse:py-3", [], [txt(web.text.glue(["Search torrents for “", query, "”"]))])
+}
+
+/// A sentence in place of results, dimmed while the next answer is on its way.
+fn note(query: str, stale: bool, said: web.dom.Node) -> web.dom.Node needs { Page } {
+    el("div", "flex max-w-[60ch] flex-col gap-3 aria-busy:opacity-50", [set("aria-busy", word(stale))], [said, torrents_link(query)])
+}
+
+fn titles_view(a: App, query: str) -> web.dom.Node needs { Page } {
+    // The previous answer stays, dimmed, until this one arrives, so the page does not jump.
+    let stale = a.home.titles is .Searching { .. }
+    let said = match a.home.answer() { .Some(s) => s, .None => return none() }
+    match said {
+        .Failed(error) => note(query, stale, el("div", "flex flex-col gap-1", [set("role", "alert")], [
+            say("p", "text-base font-medium text-ink sm:text-sm", "The search failed"),
+            say("p", "text-base text-pretty text-soft sm:text-sm", web.format.sentence(error.message)),
+            hint_of(error, "text-base text-pretty text-pencil sm:text-sm"),
+        ])).keyed("failed"),
+        .Offline => note(query, stale, say("p", "text-base text-pretty text-soft sm:text-sm", "Title lookups are turned off in config.yaml.")).keyed("offline"),
+        .Found(titles) => {
+            if titles.is_empty() {
+                return note(query, stale, say("p", "text-base text-pretty text-soft sm:text-sm", web.text.glue(["The catalog lists no film or show called “", query, "”."]))).keyed("nothing")
+            }
+            div("flex flex-col gap-8 pt-2", [
+                title_grid(a, true),
+                div("flex flex-col gap-4", [
+                    torrents_link(query),
+                    box("p", "text-sm text-pencil max-sm:hidden tv:hidden", [
+                        say("kbd", "font-sans font-medium text-soft", "↑ ↓ ← →"), txt(" to choose · "),
+                        say("kbd", "font-sans font-medium text-soft", "Enter"), txt(" to open · "),
+                        say("kbd", "font-sans font-medium text-soft", "/"), txt(" to search"),
+                    ]),
+                ]),
+            ]).keyed("found")
+        }
+    }
+}
+
+/// On a TV a card grows with its ring when it has focus, and the link keeps the place arrow keys measure.
+const GROWS: str = "rounded-lg tv:transition-transform tv:group-focus/card:scale-105 tv:group-focus/card:outline-[0.1875rem] tv:group-focus/card:outline-offset-[0.1875rem] tv:group-focus/card:outline-ink motion-reduce:tv:transition-none"
+
+/// What the page shows of the catalog's answers: the last one, until the next arrives.
+fn HomePage.answer(h: HomePage) -> Option<view Answer> {
+    match h.titles {
+        .Searching { before } => match before { .Some(b) => .Some(b), .None => .None },
+        .Got(answer) => .Some(answer),
+        .Idle => .None,
+    }
+}
+
+/// The titles of a grid: the results, or what is saved.
+fn HomePage.cards(h: HomePage, results: bool) -> view Vec<core.TitleCard> {
+    if results { return match h.answer() { .Some(answer) => match answer { .Found(titles) => titles, _ => h.nothing }, .None => h.nothing } }
+    match h.shelf { .Ready(home) => home.saved, _ => h.nothing }
+}
+
+/// Keeps the hashes in step with the titles.
+pub fn App.home_settle(mut a: App) {
+    if a.home.art_turn == a.home.turn { return }
+    a.home.art_turn = a.home.turn
+    a.home.saved_art = a.home.art(false)
+    a.home.results_art = a.home.art(true)
+}
+
+fn HomePage.art(h: HomePage, results: bool) -> Vec<u64> {
+    let cards = h.cards(results)
+    [web.text.hash(web.api.art_url(cards[i].id.text(), .Poster)) for i in 0..cards.len()]
+}
+
+/// Titles as posters. Each opens its title page.
+fn title_grid(a: App, results: bool) -> web.dom.Node needs { Page } { part("ol", "", .Posters { results }, a.home.turn, a.pictures.turn) }
+
+pub fn posters(a: App, results: bool) -> web.dom.Node needs { Page } {
+    let cards = a.home.cards(results)
+    let items: Vec<web.dom.Node> = []
+    for i in 0..cards.len() {
+        let id = cards[i].id.text()
+        let looks = a.pictures.look_of(if results { a.home.results_art[i] } else { a.home.saved_art[i] })
+        items.push(part("li", id, .Poster { results, i }, a.home.turn, looks))
+    }
+    let stale = results && a.home.titles is .Searching { .. }
+    el("ol", "grid grid-cols-2 gap-x-4 gap-y-6 aria-busy:opacity-50 min-[30rem]:grid-cols-3 sm:grid-cols-4 md:grid-cols-5", [
+        set("role", "list"), set("aria-label", if results { "Films and shows" } else { "Saved" }), set("aria-busy", word(stale)), on("keydown", .Home(.Grid { results })),
+    ], items)
+}
+
+pub fn poster(a: App, results: bool, i: u64) -> web.dom.Node needs { Page } {
+    let c = a.home.cards(results)[i]
+    let id = c.id.text()
+    let facts = web.words.card_facts(c)
+    box("li", "", [link(web.route.title(id, .None, .None), "group/card block rounded-lg tv:focus:outline-none", [
+            set("aria-label", web.text.joined([.Some(c.name.clone()), .Some(facts.clone())], ", ")),
+        ], [div("flex flex-col gap-2 $GROWS", [
+            // A plain tile when the catalog has no poster. The name is under it either way.
+            div("relative aspect-2/3 overflow-hidden rounded-lg bg-raised outline-1 -outline-offset-1 outline-white/10 group-hover/card:outline-white/30", [
+                picture(a, web.api.art_url(id, .Poster), "absolute inset-0 size-full object-cover", blank(c.kind)),
+            ]),
+            div("flex min-w-0 flex-col px-0.5", [
+                el("p", "line-clamp-2 text-base font-medium text-pretty text-ink sm:text-sm", [set("title", c.name)], [txt(c.name)]),
+                say("p", "min-h-lh text-sm text-pencil tabular-nums", facts),
+            ]),
+        ])])])
+}
+
+fn continue_card(a: App, item: core.Continue) -> web.dom.Node needs { Page } {
+    let id = item.title.id.text()
+    let background = picture(a, web.api.art_url(id, .Background), "absolute inset-0 size-full object-cover", blank(item.title.kind))
+    let duration = item.duration ?? 0.0
+    let started = item.resume_at.is_some() && duration > 0.0
+    let at = item.resume_at ?? 0.0
+    let left = if started { web.format.minutes_left(at, duration) } else if item.episode.is_some() { "Next episode" } else { "Not started" }
+    let what = match item.episode {
+        .Some(e) => web.text.glue([web.words.episode_code(e.episode), " · ", web.words.episode_name(e)]),
+        .None => match item.title.year { .Some(y) => "$y", .None => "" },
+    }
+    let shown = background
+    if item.episode is .Some(e) && e.thumbnail {
+        shown = picture(a, web.api.art_url(id, .Thumbnail(e.episode)), "absolute inset-0 size-full object-cover", shown)
+    }
+    box("li", "snap-start", [link(web.route.play(item.video.text(), .None), "group/card block rounded-lg tv:focus:outline-none", [
+        set("aria-label", web.text.joined([.Some(item.title.name.clone()), .Some(what.clone()), .Some(left.clone())], ", ")),
+    ], [div("flex flex-col gap-2.5 $GROWS", [
+        div("relative aspect-video overflow-hidden rounded-lg bg-raised outline-1 -outline-offset-1 outline-white/10 group-hover/card:outline-white/30", [
+            shown,
+            if started {
+                div("absolute inset-x-0 bottom-0 bg-linear-to-t from-black/70 to-transparent px-3 pt-6 pb-3", [meter(at / duration, "Watched", false)])
+            } else {
+                none()
+            },
+        ]),
+        div("grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-3 px-0.5", [
+            say("p", "truncate text-base font-medium text-ink sm:text-sm", item.title.name),
+            say("p", "text-sm text-pencil tabular-nums", left),
+            say("p", "col-span-full truncate text-sm text-pencil tabular-nums", what),
+        ]),
+    ])])])
+}
+
+/// The films and shows in progress.
+pub fn going_on(a: App) -> web.dom.Node needs { Page } {
+    let items: Vec<web.dom.Node> = match a.home.shelf {
+        .Ready(home) => [continue_card(a, item).keyed(item.video.text()) for item in home.going_on],
+        _ => [],
+    }
+    el("ul", "-mx-4 grid snap-x snap-mandatory scroll-px-4 auto-cols-[78%] grid-flow-col gap-x-3 overflow-x-auto px-4 pb-2 sm:mx-0 sm:snap-none sm:auto-cols-auto sm:grid-flow-row sm:grid-cols-2 sm:gap-x-4 sm:gap-y-6 sm:overflow-visible sm:px-0 sm:pb-0 lg:grid-cols-3", [set("role", "list")], items)
+}
+
+/// What there is to pick up again, and the titles saved for later.
+fn shelf_view(a: App) -> web.dom.Node needs { Page } {
+    let home = match a.home.shelf {
+        .Loading => return none(),
+        .Failed(error) => {
+            // The header says when the engine is not running.
+            if error.code == web.api.ENGINE_UNREACHABLE { return none() }
+            let hint = match error.hint { .Some(h) => if h.is_empty() { "" } else { web.format.sentence(h) }, .None => "" }
+            return say("p", "max-w-[60ch] text-base text-pretty text-pencil sm:text-sm", web.text.glue([web.format.sentence(error.message), " ", hint]))
+        }
+        .Ready(home) => home,
+    }
+    if home.going_on.is_empty() && home.saved.is_empty() {
+        return say("p", "max-w-[60ch] text-base text-pretty text-pencil sm:text-sm", "Search for a film or a show to watch. It plays here while it downloads.")
+    }
+    div("flex flex-col gap-10 pt-2", [
+        if home.going_on.is_empty() { none() } else {
+            el("section", "flex flex-col gap-3", [set("aria-labelledby", "continue")], [
+                el("h2", "text-sm font-medium text-pencil", [set("id", "continue")], [txt("Continue watching")]),
+                part("ul", "", .GoingOn, a.home.turn, a.pictures.turn),
+            ])
+        },
+        if home.saved.is_empty() { none() } else {
+            el("section", "flex flex-col gap-3", [set("aria-labelledby", "saved")], [
+                el("h2", "text-sm font-medium text-pencil", [set("id", "saved")], [txt("Saved")]),
+                title_grid(a, false),
+            ])
+        },
+    ])
+}
+
+fn home_view(a: App, query: str) -> web.dom.Node needs { Page } {
+    let words = web.text.trim(query)
+    div("mx-auto flex min-h-dvh max-w-4xl flex-col px-page pb-16", [
+        header(a, .Search),
+        box("main", "flex flex-col gap-3 pt-[min(8vh,--spacing(16))]", [
+            search_field(a, "Search films and shows", "Search for a film or a show", a.home.titles is .Searching { .. }, titles_status(a.home.titles), none()),
+            if words.is_empty() { shelf_view(a).keyed("shelf") } else { titles_view(a, words) },
+        ]),
+    ])
+}

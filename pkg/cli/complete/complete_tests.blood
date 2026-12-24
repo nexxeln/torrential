@@ -1,0 +1,50 @@
+namespace cli.complete
+
+fn offered(line: [str], downloads: [(str, str)]) -> Vec<str> needs { std.sys.Fs } {
+    let words = [w.clone() for w in line]
+    let list = candidates(cli.args.program(), words, words.len() - 1, "/", .None, { => [d.clone() for d in downloads] })
+    [c.value.clone() for c in list ?? []]
+}
+
+test "a shell completes commands, flags, their values and the IDs of downloads" {
+    provide { std.sys.SystemFs } {
+        assert offered(["torrential", "se"], []) == ["search", "setup", "server"]
+        assert offered(["torrential", "e"], []) == ["engine"]
+        assert offered(["torrential", "da"], []) == ["daemon"]
+        assert offered(["torrential", "engine", "ru"], []) == ["run"]
+        assert offered(["torrential", "search", "x", "--sort", ""], []) == ["relevance", "seeds", "size", "age"]
+        assert offered(["torrential", "search", "x", "--sort=s"], []) == ["--sort=seeds", "--sort=size"]
+        assert offered(["torrential", "tv", "volume", "-"], []) == ["--tv", "--json", "-h"]
+        let ids = [("9b5212", "One"), ("4c1e9a", "Two")]
+        assert offered(["torrential", "rm", "9"], ids) == ["9b5212"]
+        assert offered(["torrential", "rm", "9b5212", "4"], ids) == ["4c1e9a"]
+        assert offered(["torrential", "verify", "9b5212", "4"], ids) == []
+        assert offered(["torrential", "rm", "--", ""], ids) == ["9b5212", "4c1e9a"]
+    }
+}
+
+test "a shell is known by its name or its path" {
+    assert Shell.of("/usr/bin/pwsh")? == .Powershell
+    assert Shell.of("powershell_ise.exe")? == .Powershell
+    assert Shell.of("zsh")? == .Zsh
+    match (try Shell.of("/bin/tcsh")) {
+        .Err(e) => assert e.text() == "unknown shell `tcsh`, expected one of `bash`, `elvish`, `fish`, `powershell`, `zsh`",
+        .Ok(_) => assert false,
+    }
+}
+
+test "the scripts quote the path of the program" {
+    assert Shell.script(.Fish, "/p/dyn\\amic/foo") == "complete --keep-order --exclusive --command torrential --arguments \"(COMPLETE=fish '/p/dyn\\\\\\\\amic/foo' -- (commandline --current-process --tokenize --cut-at-cursor) (commandline --current-token))\"\n"
+    assert Shell.script(.Fish, "/p/$$var/c").contains("'/p/\\$$var/c'")
+    assert shell_word("/a b/t") == "'/a b/t'"
+    assert shell_word("it's") == "\"it's\""
+    assert shell_word("^a$$b") == "'^a$$b'"
+    assert shell_word("") == "''"
+}
+
+test "zsh gets each candidate with what it means, and bash the words alone" {
+    let list: Vec<Candidate> = [Candidate { value: "a:b", help: "one\\\ntwo" }, Candidate { value: "c" }]
+    assert Shell.lines(.Zsh, list, "\n") == "a\\:b:one\\\\\nc"
+    assert Shell.lines(.Bash, list, "\u{0b}") == "a:b\u{0b}c"
+    assert Shell.lines(.Fish, list, "") == "a:b\tone\\\nc\n"
+}

@@ -1,0 +1,322 @@
+/// One connection to the engine's HTTP server. While it has nothing to do it waits in the hall with the others, and holds no task.
+/// A worker takes it once it has. While the worker waits, it looks every `LOOK_EVERY` whether the client has left and whether the
+/// connection must close: a newer stranger needs its room, the engine leaves the home network, or whoever is being answered loses
+/// their access. Longer work runs in a second task, which is cancelled then. None of that takes a file descriptor beside the
+/// connection's own, since launchd gives a login service 256.
+namespace daemon.http
+
+/// The connection is over, and nothing more can be sent on it.
+@derive(Copy, Eq, Show)
+pub struct Gone {}
+
+/// A time that never comes.
+pub const NEVER: u64 = std.u64.MAX
+const SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
+/// How often a worker that waits looks after its connection.
+const LOOK_EVERY: u64 = 50_000_000
+/// How long a worker waits before it tries to send again when it has no desk.
+const BREATH: u64 = 2_000_000
+/// How long a worker waits for a client to take more of an answer before the connection goes back to the hall.
+const PATIENCE: u64 = 20_000_000
+/// The longest one wait is asked for.
+const LONGEST_WAIT: u64 = 3600 * daemon.SECOND
+const MAX_HEAD: u64 = 16 * 1024
+const READ_SIZE: u64 = 16 * 1024
+/// The most of a refused body the engine reads, and for how long, before it closes the connection.
+const LINGER_MOST: u64 = 1_048_576
+const LINGER: u64 = daemon.SECOND
+/// On every answer, so a browser never reads a file as another type than the one it is sent as, such as a file name or a
+/// subtitle that holds markup.
+const NOSNIFF: str = "X-Content-Type-Options: nosniff\r\n"
+
+pub struct Connection {
+    fd: std.os.Fd
+    /// Where its worker waits for the client to take more, from the first such wait until the connection goes back to the hall.
+    desk: Option<Desk> = .None
+    /// Where the request being answered comes from.
+    pub peer: Peer
+    /// The other end of the connection.
+    accepted: Peer
+    /// Bytes read past the end of the request being answered.
+    pending: std.bytes.Bytes
+    /// The streamed answer in progress is chunked, not ended by closing the connection.
+    chunked: bool = false
+    /// Counts against the limit on strangers until a request head on this connection shows a paired device's cookie or a cast
+    /// grant.
+    stranger: Option<u64> = .None
+    /// Who is being answered, and loses the answer with their access.
+    asker: Option<daemon.devices.Asker> = .None
+    /// When the whole of the next request must be there.
+    by: u64
+    /// A request whose body is still on its way.
+    asked: Option<Request> = .None
+    /// An answer has begun, and `keep` says whether another request may follow it.
+    answering: bool = false
+    keep: bool = false
+    /// The end of the answer, which the client has yet to take.
+    rest: std.bytes.Bytes
+    /// The file the answer sends.
+    sending: Option<Sending> = .None
+    /// The time it waited in the hall was up.
+    late: bool = false
+    /// The events the answer sends.
+    follows: Option<Follows> = .None
+    /// How much more of a refused body to read, and until when.
+    dropping: Option<(u64, u64)> = .None
+}
+
+/// A poller that tells when the client can take more.
+struct Desk { poll: std.sys.Poller, events: Vec<std.sys.PollEvent> = [] }
+
+/// None when the system has no file descriptor for it.
+fn Desk.open(fd: std.os.Fd) -> Option<Desk> needs { std.sys.Poll } {
+    let opened: Option<std.sys.Poller> = try std.sys.Poll.open()
+    match move opened {
+        .None => .None,
+        .Some(poll) => {
+            let watched: Option<()> = try std.sys.Poll.register_fd(mut poll, fd.borrow(), SOCKET, interest(true))
+            if watched.is_none() { std.sys.Poll.close(mut poll) ?? (); return .None }
+            .Some(Desk { poll })
+        }
+    }
+}
+
+fn Desk.close(move d: Desk) needs { std.sys.Poll } {
+    let Desk { poll, .. } = d
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+fn interest(writing: bool) -> std.sys.Interest { std.sys.Interest.of(if writing { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable }) }
+
+/// Takes a connected socket that does not block, whose first request must be there by `by`. `stranger` is its number among the
+/// strangers.
+fn Connection.new(move fd: std.os.Fd, peer: Peer, stranger: Option<u64>, by: u64) -> Connection {
+    Connection { fd, peer, accepted: peer, pending: std.bytes.Bytes.new(), rest: std.bytes.Bytes.new(), stranger, by }
+}
+
+fn Connection.close(move c: Connection, ctx: daemon.Ctx) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    c.rise()
+    let Connection { fd, desk, stranger, sending, follows, .. } = c
+    match move desk { .Some(desk) => desk.close(), .None => {} }
+    match move sending { .Some(sending) => sending.over(ctx), .None => {} }
+    if follows is .Some(f) { f.events.end(ctx) }
+    if stranger is .Some(id) { let _ = ctx.strangers.leave(id) }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Leaves the desk, if the connection has one.
+fn Connection.rise(mut c: Connection) needs { std.sys.Poll } {
+    match move std.mem.replace<Option<Desk>>(mut c.desk, .None) { .Some(desk) => desk.close(), .None => {} }
+}
+
+/// Whether the connection must close now.
+fn Connection.must_close(c: Connection, ctx: daemon.Ctx) -> bool {
+    if std.tasks.scope_cancelled() || ctx.ended() { return true }
+    // Once the engine stops listening on the network, nothing from it stays open.
+    if c.accepted is .Network { .. } { if ctx.devices.reach().0 == .Loopback { return true } }
+    if c.stranger is .Some(id) { if !ctx.strangers.has(id) { return true } }
+    match c.asker { .Some(asker) => !ctx.devices.holds(asker), .None => false }
+}
+
+/// Waits until the client may take more, or until `until`, and looks after the connection meanwhile.
+fn Connection.wait_to_send(mut c: Connection, ctx: daemon.Ctx, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { Gone } {
+    if c.must_close(ctx) { fail Gone {} }
+    let taken: Option<Desk> = match move std.mem.replace<Option<Desk>>(mut c.desk, .None) { .Some(desk) => .Some(desk), .None => Desk.open(c.fd) }
+    match move taken {
+        .Some(desk) => {
+            let closes = false
+            loop {
+                let now = std.sys.Clock.now()
+                if now >= until { break }
+                let woke: Option<u64> = try std.sys.Poll.wait(mut desk.poll, mut desk.events, .Some(std.num.min<u64>(until - now, LOOK_EVERY)))
+                closes = c.must_close(ctx)
+                if closes || (woke ?? 1) > 0 { break }
+            }
+            match move std.mem.replace<Option<Desk>>(mut c.desk, .Some(desk)) { .Some(old) => old.close(), .None => {} }
+            if closes { fail Gone {} }
+        }
+        .None => pause_for(BREATH),
+    }
+}
+
+/// Waits `within` nanoseconds, or less when the task is cancelled.
+fn pause_for(within: u64) {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_cancel(.Some(within))
+    std.sync.WaitFlag.close(move never)
+}
+
+/// Reads what has arrived, without waiting. False when there was nothing, and Gone when the client has closed.
+fn Connection.take(mut c: Connection) -> bool needs { std.sys.Net } fails { Gone } {
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut c.pending, READ_SIZE)
+    match got {
+        .Ok(n) => if n == 0 { fail Gone {} } else { true },
+        .Err(e) => if not_ready(e) { false } else { fail Gone {} },
+    }
+}
+
+fn code_of(e: std.sys.IoError) -> i32 { match e.kind { .Other { code } => code, .WouldBlock => std.os.EAGAIN, _ => 0 } }
+
+fn interrupted(e: std.sys.IoError) -> bool { code_of(e) == std.os.EINTR }
+
+fn not_ready(e: std.sys.IoError) -> bool { interrupted(e) || code_of(e) == std.os.EAGAIN }
+
+/// Notices, without waiting, that the client has left or the connection must close. A client that sends more than a request's head
+/// while the engine works on an answer counts as gone.
+pub fn Connection.look(mut c: Connection, ctx: daemon.Ctx) needs { std.sys.Net } fails { Gone } {
+    if c.must_close(ctx) { fail Gone {} }
+    while c.take()? { if c.pending.len() > MAX_HEAD { fail Gone {} } }
+}
+
+/// Waits until `bell` has rung since the count was `seen`. Gone when the client leaves first.
+pub fn Connection.attend(mut c: Connection, ctx: daemon.Ctx, bell: daemon.Bell, seen: u64) needs { std.sys.Net } fails { Gone } {
+    while !bell.wait(seen, .Some(LOOK_EVERY)) { c.look(ctx)? }
+}
+
+/// Sends as much of `a` and then `b` as the socket takes at once.
+fn Connection.push(mut c: Connection, a: [u8], b: [u8]) -> u64 needs { std.sys.Net } fails { Gone } {
+    let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(c.fd, a, b)
+    match sent { .Ok(n) => n, .Err(e) => if not_ready(e) { 0 } else { fail Gone {} } }
+}
+
+/// Sends all of `a` and then `b`.
+fn Connection.write(mut c: Connection, ctx: daemon.Ctx, a: [u8], b: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    let all = a.len + b.len
+    let at: u64 = 0
+    while at < all {
+        let first = std.num.min<u64>(at, a.len)
+        let sent = c.push(a[first..a.len], b[at - first..b.len])?
+        at += sent
+        if at < all && sent == 0 { c.wait_to_send(ctx, NEVER)? }
+    }
+}
+
+/// Sends `a` and then `b`, which end the answer. What the client does not take soon is left in `rest`, which the hall sends on.
+fn Connection.finish(mut c: Connection, ctx: daemon.Ctx, a: [u8], b: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    let all = a.len + b.len
+    let (at, until): (u64, u64) = (0, std.sys.Clock.now() + PATIENCE)
+    while at < all {
+        let first = std.num.min<u64>(at, a.len)
+        let sent = c.push(a[first..a.len], b[at - first..b.len])?
+        at += sent
+        if sent > 0 { until = std.sys.Clock.now() + PATIENCE; continue }
+        if std.sys.Clock.now() < until { c.wait_to_send(ctx, until)? } else {
+            c.rest.push_bytes(a[first..a.len])
+            c.rest.push_bytes(b[at - first..b.len])
+            return
+        }
+    }
+}
+
+/// Sends what the socket takes of `rest`. True once there is none left.
+fn Connection.flush(mut c: Connection) -> bool needs { std.sys.Net } fails { Gone } {
+    if c.rest.is_empty() { return true }
+    let rest = std.mem.replace<std.bytes.Bytes>(mut c.rest, std.bytes.Bytes.new())
+    while !rest.is_empty() {
+        let sent = c.push(rest.view_of(), rest.view_range(0, 0))?
+        if sent == 0 { break }
+        rest.consume(sent)
+    }
+    let done = rest.is_empty()
+    c.rest = rest
+    done
+}
+
+/// Answers with a whole body. True when the connection stays open for another request.
+pub fn Connection.send(mut c: Connection, ctx: daemon.Ctx, status: str, content_type: str, headers: str, body: [u8], request: Request) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    let close = if request.keep_alive { "" } else { "Connection: close\r\n" }
+    let head: [u8] = "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ${body.len}\r\n$NOSNIFF$headers$close\r\n"
+    c.finish(ctx, head, if request.method == .Head { body[0..0] } else { body })?
+    request.keep_alive
+}
+
+/// Answers with `body`, which is JSON.
+pub fn Connection.json(mut c: Connection, ctx: daemon.Ctx, status: str, body: str, request: Request) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    let bytes: [u8] = body
+    c.send(ctx, status, JSON, "Cache-Control: no-store\r\n", bytes, request)?
+}
+
+pub fn Connection.empty(mut c: Connection, ctx: daemon.Ctx, status: str, extra: str, keep: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    let close = if keep { "" } else { "Connection: close\r\n" }
+    let head: [u8] = "HTTP/1.1 $status\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\n$NOSNIFF$extra$close\r\n"
+    c.finish(ctx, head, head[0..0])?
+    keep
+}
+
+/// Starts an answer whose length is unknown. `chunk` sends each part and `end` finishes it. The connection closes after it.
+pub fn Connection.begin(mut c: Connection, ctx: daemon.Ctx, content_type: str, request: Request) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    c.chunked = request.chunks
+    let encoding = if c.chunked { "Transfer-Encoding: chunked\r\n" } else { "" }
+    let head: [u8] = "HTTP/1.1 200 OK\r\nContent-Type: $content_type\r\nCache-Control: no-store\r\n$NOSNIFF${encoding}Connection: close\r\n\r\n"
+    c.write(ctx, head, head[0..0])?
+}
+
+pub fn Connection.chunk(mut c: Connection, ctx: daemon.Ctx, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    if bytes.len == 0 { return }
+    if !c.chunked { return c.write(ctx, bytes, bytes[0..0])? }
+    let framed = std.bytes.Bytes.with_capacity(bytes.len + 20)
+    c.frame_into(mut framed, bytes)
+    let whole = framed.view_of()
+    c.write(ctx, whole, whole[0..0])?
+}
+
+/// Puts `bytes` in `out` as a part of a streamed answer goes over the wire.
+fn Connection.frame_into(c: Connection, mut out: std.bytes.Bytes, bytes: [u8]) {
+    if c.chunked { out.push_str("${std.text.fmt_hex_u64(bytes.len, 1)}\r\n") }
+    out.push_bytes(bytes)
+    if c.chunked { out.push_str("\r\n") }
+}
+
+/// Marks a streamed answer as complete. An answer cut short ends without this, so the client can tell.
+pub fn Connection.end(mut c: Connection, ctx: daemon.Ctx) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    let last: [u8] = "0\r\n\r\n"
+    if c.chunked { c.write(ctx, last, last[0..0])? }
+    false
+}
+
+/// What reading the next request's head came to.
+enum Came { Head(Request), Refused(str), Nothing }
+
+/// The next request's head, if all of it has arrived.
+fn Connection.read_head(mut c: Connection) -> Came needs { std.sys.Net } fails { Gone } {
+    loop {
+        match head(c.pending.view_of()) {
+            .Whole(request, length) => {
+                c.pending.consume(length)
+                return .Head(request)
+            }
+            .Refused(status) => return .Refused(status),
+            .Bad => return .Refused("400 Bad Request"),
+            .Partial => if c.pending.len() >= MAX_HEAD { return .Refused("400 Bad Request") },
+        }
+        if !c.take()? { return .Nothing }
+    }
+}
+
+/// The next `length` bytes, if all of them have arrived.
+fn Connection.read_body(mut c: Connection, length: u64) -> Option<Vec<u8>> needs { std.sys.Net } fails { Gone } {
+    while c.pending.len() < length { if !c.take()? { return .None } }
+    let body = c.pending.view_range(0, length).to_vec()
+    c.pending.consume(length)
+    .Some(body)
+}
+
+/// Has the answer end once it is sent, and then the rest of a body of `length` bytes read and dropped, up to `LINGER_MOST` and for at most `LINGER`.
+/// Closing on an unread body resets the connection, and Windows then drops the answer before the client reads it.
+fn Connection.linger(mut c: Connection, length: u64) needs { std.sys.Clock } {
+    c.dropping = .Some((std.num.min<u64>(length, LINGER_MOST).saturating_sub(c.pending.len()), std.sys.Clock.now() + LINGER))
+}
+
+/// Drops what has arrived of a refused body, of which `left` bytes are to come. True once none are.
+fn Connection.drop_body(mut c: Connection, mut left: u64) -> bool needs { std.sys.Net } fails { Gone } {
+    let _: Option<()> = try std.sys.Net.shutdown_write(c.fd)
+    while left > 0 {
+        c.pending.clear()
+        if !c.take()? { return false }
+        left = left.saturating_sub(c.pending.len())
+    }
+    true
+}

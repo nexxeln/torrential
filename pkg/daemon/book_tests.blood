@@ -1,0 +1,126 @@
+namespace daemon
+
+fn job_of(n: u8, added_at: i64, move intent: Intent, observed: Observed) -> JobEntry {
+    let record = JobRecord {
+        id: core.TorrentId { bytes: [n; 20] }, info_hash: .V1([n; 20]), name: .None, dir: "/d", selection: .All,
+        cap: daemon.admission.Cap { bytes: 1, from_setup: false }, magnet: .None, added_at, intent, verified: 0,
+        piece_map: .None, files_verified: .None, title: .None, home: .Folder,
+    }
+    JobEntry.new(move record, .None, observed)
+}
+
+fn a_film(files: [(str, u64)], name: str) -> Option<Metainfo> {
+    let made: Option<Metainfo> = try Metainfo.new(.V1([1; 20]), name.clone(), [MetaFile { path: f.0.clone(), size: f.1 } for f in files], files.len == 1, [])
+    made
+}
+
+const MIB: u64 = 1_048_576
+
+fn plain_disk() -> Space { Space { device: 1, total: 100, free: 100 } }
+
+test "a download waiting for its interface shows why, and no stale rate" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, host.Disk } {
+        provide { Disk.Fake(plain_disk()) } {
+            let job = job_of(1, 0, .Running, .InEngine(.Downloading))
+            job.sample(Stats { down_rate: 6 * MIB, peers: 13 }, 0)
+            let seen = job.view(.Some("wg0"))
+            assert seen.waiting_for == Option.Some("wg0")
+            assert seen.progress.down_rate == 0 && seen.progress.peers == 0
+            assert job.view(.None).progress.down_rate == 6 * MIB
+            job.record.intent = .Done { finished_at: 7 }
+            // A finished download needs no peers.
+            let done = job.view(.Some("wg0"))
+            assert done.waiting_for.is_none() && done.progress.down_rate == 0 && done.progress.peers == 0
+        }
+    }
+}
+
+test "an eta waits until the rate has held for ten seconds" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, host.Disk } {
+        provide { Disk.Fake(plain_disk()) } {
+            let job = job_of(1, 0, .Running, .InEngine(.Downloading))
+            job.metainfo = a_film([("film.mp4", 600 * MIB)], "film.mp4")
+            let steps: Vec<(u64, u64, Option<u64>)> = [(0, 1, .None), (9, 2, .None), (10, 10, .Some(60)), (11, 0, .None), (12, 10, .None), (22, 10, .Some(60))]
+            for s in steps {
+                job.sample(Stats { down_rate: s.1 * MIB }, s.0 * SECOND)
+                assert job.view(.None).progress.eta == s.2
+            }
+            job.sample(Stats { down_rate: 10 * MIB, missing: .Some(Missing { pieces: 2, unavailable: 2 }), peers: 2 }, 23 * SECOND)
+            // Bytes arrive, but no source has the pieces still missing.
+            assert job.view(.None).progress.eta.is_none()
+        }
+    }
+}
+
+test "the path is the file when one file is picked" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, host.Disk } {
+        provide { Disk.Fake(plain_disk()) } {
+            let job = job_of(1, 0, .Running, .Absent)
+            job.metainfo = a_film([("bbb.mp4", 1), ("bbb.mov", 1)], "Big Buck Bunny")
+            job.record.name = .Some("Big Buck Bunny")
+            assert job.view(.None).path == Option.Some("/d/Big Buck Bunny")
+            job.record.selection = .Patterns(["*.mp4"])
+            assert job.view(.None).path == Option.Some("/d/Big Buck Bunny/bbb.mp4")
+        }
+    }
+}
+
+test "only connected time without a source for any missing piece counts" {
+    let job = job_of(1, 0, .Running, .InEngine(.Downloading))
+    // Seconds, peers, pieces no peer has of the two missing, and how long that has lasted.
+    let steps: Vec<(u64, u32, u32, Option<u64>)> = [
+        (0, 0, 2, .None),
+        (1, 2, 1, .None),
+        (2, 2, 2, .Some(0)),
+        (5, 2, 2, .Some(3)),
+        (6, 0, 2, .None),
+        // The outage and the first sample after it earn nothing.
+        (900, 2, 2, .Some(3)),
+        (901, 2, 2, .Some(4)),
+        (902, 2, 1, .None),
+        (903, 2, 2, .Some(0)),
+    ]
+    for s in steps {
+        job.sample(Stats { peers: s.1, missing: .Some(Missing { pieces: 2, unavailable: s.2 }) }, s.0 * SECOND)
+        let lasted: Option<u64> = match job.unsourced_for() { .Some(ns) => .Some(ns / SECOND), .None => .None }
+        assert lasted == s.3
+    }
+    job.observed = .InEngine(.Pausing)
+    job.sample(Stats { peers: 2, missing: .Some(Missing { pieces: 2, unavailable: 2 }) }, 904 * SECOND)
+    assert job.unsourced_for().is_none()
+}
+
+test "starts the oldest waiting downloads into free slots" {
+    let jobs = [
+        job_of(1, 10, .Running, .InEngine(.Downloading)),
+        job_of(2, 30, .Running, .Absent),
+        job_of(3, 20, .Running, .Absent),
+        job_of(4, 5, .Paused, .Absent),
+        job_of(6, 40, .Running, .InEngine(.Paused)),
+    ]
+    let none: std.BTreeSet<core.TorrentId> = std.BTreeSet.new()
+    assert [id.bytes[0] for id in to_start(jobs, none, 3, none)] == [3, 2]
+    assert [id.bytes[0] for id in to_start(jobs, none, 4, none)] == [3, 2, 6]
+    let watched: std.BTreeSet<core.TorrentId> = std.BTreeSet.new()
+    let _ = watched.insert(core.TorrentId { bytes: [6; 20] })
+    assert [id.bytes[0] for id in to_start(jobs, none, 1, watched)] == [6]
+}
+
+test "the piece map is the engine's, then the last save's, and ends when done" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, host.Disk } {
+        provide { Disk.Fake(plain_disk()) } {
+            let two = core.PieceMap.of_text("2".repeat(64))
+            let five = core.PieceMap.of_text("5".repeat(64))
+            let job = job_of(1, 0, .Running, .InEngine(.Downloading))
+            job.record.piece_map = two
+            assert job.view(.None).progress.piece_map == two
+            job.stats.piece_map = five
+            assert job.view(.None).progress.piece_map == five
+            job.record.intent = .Failed { error: core.Error.new(.DiskFull, "disk full") }
+            job.observed = .Absent
+            assert job.view(.None).progress.piece_map == two
+            job.record.intent = .Done { finished_at: 7 }
+            assert job.view(.None).progress.piece_map.is_none()
+        }
+    }
+}

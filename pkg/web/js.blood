@@ -1,0 +1,188 @@
+/// The browser, reached through handles. `boot.js` keeps a table of JavaScript values, and a `Val`
+/// is an index into it. A handle lasts until the callback that made it returns, unless `keep` keeps
+/// it; `release` then lets it go. All the app's logic is on this side of the bridge.
+namespace web.js
+
+/// What the app asks of the browser. `boot.js` answers it on a page, and tests make one up.
+pub service Js {
+    fn text(bytes: [u8]) -> u32;
+    fn bytes(bytes: [u8]) -> u32;
+    fn number(value: f64) -> u32;
+    fn callback(id: u32) -> u32;
+    fn get(of: u32, key: [u8]) -> u32;
+    fn set(of: u32, key: [u8], value: u32);
+    fn get_number(of: u32, key: [u8]) -> f64;
+    fn set_text(of: u32, key: [u8], value: [u8]);
+    fn set_number(of: u32, key: [u8], value: f64, unit: [u8]);
+    fn set_attribute(of: u32, name: [u8], value: [u8]);
+    fn call(of: u32, key: [u8], args: [u32]) -> u32;
+    fn make(of: u32, args: [u32]) -> u32;
+    fn thrown() -> u32;
+    fn to_number(of: u32) -> f64;
+    fn same(a: u32, b: u32) -> u32;
+    fn truthy(of: u32) -> u32;
+    fn measure(of: u32) -> u32;
+    fn read(mut into: [u8]);
+    fn measures(of: u32, each: u32, call: [u8], keys: [u8], mut into: [f64]);
+    fn ranges(of: u32, mut into: [f64]) -> u32;
+    fn keep(of: u32) -> u32;
+    fn release(of: u32);
+}
+
+pub extern service Bridge {
+    fn text(bytes: [u8]) -> u32 = "js_text";
+    fn bytes(bytes: [u8]) -> u32 = "js_bytes";
+    fn number(value: f64) -> u32 = "js_number";
+    fn callback(id: u32) -> u32 = "js_callback";
+    fn get(of: u32, key: [u8]) -> u32 = "js_get";
+    fn set(of: u32, key: [u8], value: u32) = "js_set";
+    fn get_number(of: u32, key: [u8]) -> f64 = "js_get_number";
+    fn set_text(of: u32, key: [u8], value: [u8]) = "js_set_text";
+    fn set_number(of: u32, key: [u8], value: f64, unit: [u8]) = "js_set_number";
+    fn set_attribute(of: u32, name: [u8], value: [u8]) = "js_set_attribute";
+    fn call(of: u32, key: [u8], args: [u32]) -> u32 = "js_call";
+    fn make(of: u32, args: [u32]) -> u32 = "js_make";
+    fn thrown() -> u32 = "js_thrown";
+    fn to_number(of: u32) -> f64 = "js_to_number";
+    fn same(a: u32, b: u32) -> u32 = "js_same";
+    fn truthy(of: u32) -> u32 = "js_truthy";
+    fn measure(of: u32) -> u32 = "js_measure";
+    fn read(mut into: [u8]) = "js_read";
+    fn measures(of: u32, each: u32, call: [u8], keys: [u8], mut into: [f64]) = "js_measures";
+    fn ranges(of: u32, mut into: [f64]) -> u32 = "js_ranges";
+    fn keep(of: u32) -> u32 = "js_keep";
+    fn release(of: u32) = "js_release";
+}
+
+pub layer Js.Live: Js needs { Bridge } {
+    fn text(bytes: [u8]) -> u32 { Bridge.text(bytes) }
+    fn bytes(bytes: [u8]) -> u32 { Bridge.bytes(bytes) }
+    fn number(value: f64) -> u32 { Bridge.number(value) }
+    fn callback(id: u32) -> u32 { Bridge.callback(id) }
+    fn get(of: u32, key: [u8]) -> u32 { Bridge.get(of, key) }
+    fn set(of: u32, key: [u8], value: u32) { Bridge.set(of, key, value) }
+    fn get_number(of: u32, key: [u8]) -> f64 { Bridge.get_number(of, key) }
+    fn set_text(of: u32, key: [u8], value: [u8]) { Bridge.set_text(of, key, value) }
+    fn set_number(of: u32, key: [u8], value: f64, unit: [u8]) { Bridge.set_number(of, key, value, unit) }
+    fn set_attribute(of: u32, name: [u8], value: [u8]) { Bridge.set_attribute(of, name, value) }
+    fn call(of: u32, key: [u8], args: [u32]) -> u32 { Bridge.call(of, key, args) }
+    fn make(of: u32, args: [u32]) -> u32 { Bridge.make(of, args) }
+    fn thrown() -> u32 { Bridge.thrown() }
+    fn to_number(of: u32) -> f64 { Bridge.to_number(of) }
+    fn same(a: u32, b: u32) -> u32 { Bridge.same(a, b) }
+    fn truthy(of: u32) -> u32 { Bridge.truthy(of) }
+    fn measure(of: u32) -> u32 { Bridge.measure(of) }
+    fn read(mut into: [u8]) { Bridge.read(mut into) }
+    fn measures(of: u32, each: u32, call: [u8], keys: [u8], mut into: [f64]) { Bridge.measures(of, each, call, keys, mut into) }
+    fn ranges(of: u32, mut into: [f64]) -> u32 { Bridge.ranges(of, mut into) }
+    fn keep(of: u32) -> u32 { Bridge.keep(of) }
+    fn release(of: u32) { Bridge.release(of) }
+}
+
+/// A JavaScript value.
+@derive(Copy, Eq)
+pub struct Val { pub raw: u32 }
+
+pub const UNDEFINED: Val = Val { raw: 0 }
+pub const NULL: Val = Val { raw: 1 }
+pub const FALSE: Val = Val { raw: 2 }
+pub const TRUE: Val = Val { raw: 3 }
+pub const GLOBAL: Val = Val { raw: 4 }
+
+/// What a read or a call answers in place of a handle when it threw. `Js.thrown` then holds the error.
+const THREW: u32 = 0xFFFF_FFFF
+
+/// A JavaScript exception.
+@derive(Copy)
+pub struct Thrown { pub error: Val }
+
+pub fn text(s: [u8]) -> Val needs { Js } { Val { raw: Js.text(s) } }
+pub fn bytes(b: [u8]) -> Val needs { Js } { Val { raw: Js.bytes(b) } }
+pub fn num(n: f64) -> Val needs { Js } { Val { raw: Js.number(n) } }
+pub fn bool(b: bool) -> Val { if b { TRUE } else { FALSE } }
+/// A JavaScript function that calls `web_call` with `id`.
+pub fn callback(id: u32) -> Val needs { Js } { Val { raw: Js.callback(id) } }
+
+pub fn Val.exists(v: Val) -> bool { v.raw > 1 }
+/// A member, or undefined when reading it throws, as `localStorage` does where the browser blocks site data.
+pub fn Val.get(v: Val, key: [u8]) -> Val needs { Js } {
+    let got = Js.get(v.raw, key)
+    if got == THREW { UNDEFINED } else { Val { raw: got } }
+}
+pub fn Val.at(v: Val, i: u64) -> Val needs { Js } { v.get("$i") }
+pub fn Val.set(v: Val, key: [u8], value: Val) needs { Js } { Js.set(v.raw, key, value.raw) }
+/// `get` and `number` in one call.
+pub fn Val.get_number(v: Val, key: [u8]) -> f64 needs { Js } { Js.get_number(v.raw, key) }
+/// Sets a member to a string, in one call.
+pub fn Val.set_text(v: Val, key: [u8], value: [u8]) needs { Js } { Js.set_text(v.raw, key, value) }
+
+/// Sets a member to a string of a number and its unit, which the browser writes itself.
+pub fn Val.set_number(v: Val, key: [u8], value: f64, unit: [u8]) needs { Js } { Js.set_number(v.raw, key, value, unit) }
+
+/// Sets an element's attribute, in one call.
+pub fn Val.set_attribute(v: Val, name: [u8], value: [u8]) needs { Js } { Js.set_attribute(v.raw, name, value) }
+
+/// With at most eight arguments.
+pub fn Val.try_call(v: Val, name: [u8], args: [Val]) -> Val needs { Js } fails { Thrown } {
+    let raw: [u32; 8] = [0; 8]
+    for i in 0..args.len { raw[i] = args[i].raw }
+    let got = Js.call(v.raw, name, raw[0..args.len])
+    if got == THREW { fail Thrown { error: Val { raw: Js.thrown() } } }
+    Val { raw: got }
+}
+
+/// Calls a method and answers undefined when it throws.
+pub fn Val.call(v: Val, name: [u8], args: [Val]) -> Val needs { Js } {
+    v.try_call(name, args) ?? UNDEFINED
+}
+
+/// `new v(...args)`, or undefined when it throws.
+pub fn Val.make(v: Val, args: [Val]) -> Val needs { Js } {
+    let raw = [a.raw for a in args]
+    let got = Js.make(v.raw, raw)
+    if got == THREW { UNDEFINED } else { Val { raw: got } }
+}
+
+pub fn Val.number(v: Val) -> f64 needs { Js } { Js.to_number(v.raw) }
+pub fn Val.truthy(v: Val) -> bool needs { Js } { Js.truthy(v.raw) != 0 }
+pub fn Val.same(v: Val, other: Val) -> bool needs { Js } { Js.same(v.raw, other.raw) != 0 }
+pub fn Val.keep(v: Val) -> Val needs { Js } { Val { raw: Js.keep(v.raw) } }
+pub fn Val.release(v: Val) needs { Js } { Js.release(v.raw) }
+
+/// Numbers of what the method `name` answers on `v`: the members in `keys`, which spaces part.
+pub fn Val.measure(v: Val, name: [u8], keys: [u8], mut into: [f64]) needs { Js } { Js.measures(v.raw, 0, name, keys, mut into) }
+
+/// The same of each item of a list, one after another, in a single call.
+pub fn Val.measure_each(v: Val, name: [u8], keys: [u8], mut into: [f64]) needs { Js } { Js.measures(v.raw, 1, name, keys, mut into) }
+
+/// Where each of a `TimeRanges` starts and ends, by turns, as far as `into` holds them. Answers how many there are.
+pub fn Val.ranges(v: Val, mut into: [f64]) -> u64 needs { Js } { Js.ranges(v.raw, mut into).to_u64() }
+
+/// The bytes of a string, a buffer, or a view of one.
+pub fn Val.to_bytes(v: Val) -> Vec<u8> needs { Js } {
+    let n = Js.measure(v.raw).to_u64()
+    let out = std.Vec.zeroed_u8(n)
+    if n > 0 { Js.read(mut out) }
+    out
+}
+
+/// A string's text. Anything else reads as JavaScript's `String(v)`.
+pub fn Val.to_text(v: Val) -> str needs { Js } { std.text.from_utf8_lossy(v.to_bytes()) }
+
+pub fn document() -> Val needs { Js } { GLOBAL.get("document") }
+
+/// A plain object with these members.
+pub fn object(members: [(str, Val)]) -> Val needs { Js } {
+    let made = GLOBAL.get("Object").make([])
+    for m in members { made.set(m.0, m.1) }
+    made
+}
+
+/// Whether a media query holds now.
+pub fn media(query: [u8]) -> bool needs { Js } { GLOBAL.call("matchMedia", [text(query)]).get("matches").truthy() }
+
+/// The first element on the page that `selector` names, or null.
+pub fn find(selector: [u8]) -> Val needs { Js } { document().call("querySelector", [text(selector)]) }
+
+/// Whether this element is `selector`, or is inside one.
+pub fn Val.within(v: Val, selector: [u8]) -> bool needs { Js } { v.call("closest", [text(selector)]).exists() }

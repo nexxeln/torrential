@@ -1,0 +1,421 @@
+/// The downloads, plays and search results the engine keeps in its database.
+namespace daemon
+
+@derive(Eq, Show)
+pub struct Tombstone { pub id: core.TorrentId, pub name: Option<str>, pub path: Option<str>, pub removed_at: i64 }
+
+pub const TOMBSTONE_SECS: i64 = 86_400
+pub const RESULTS_SECS: i64 = 604_800
+pub const METAINFO_SECS: i64 = 604_800
+const METAINFO_BYTES: i64 = 67_108_864
+
+/// The deletion of a play's folder in the plays folder, on record until it is done.
+@derive(Eq, Show)
+pub struct Recorded {
+    pub key: i64
+    pub job: core.TorrentId
+    pub play: PlayName
+    /// The folder torrential made for the play, the only one this deletes.
+    pub folder: host.Identity
+    /// The most it takes up on disk.
+    pub bytes: u64
+}
+
+@derive(Eq, Show)
+pub struct StoredJob { pub record: JobRecord, pub metainfo: Option<Vec<u8>> }
+
+/// A play whose folder is to be deleted with its download: the folder's name, which folder that is, and the
+/// most it takes up.
+pub struct Doomed { pub play: PlayName, pub folder: host.Identity, pub bytes: u64 }
+
+pub linear struct Store { priv conn: Conn, priv path: str }
+
+pub fn Store.open(db: Db) -> Store needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Store.on(Conn.own(db)?, db) }
+
+/// The store on the connection `conn` to `db`.
+pub fn Store.on(move conn: Conn, db: Db) -> Store { Store { conn: move conn, path: db.path.clone() } }
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { conn, path: _ } = move s
+    conn.close()
+}
+
+fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+fn hex(id: core.TorrentId) -> bsqlite.OwnedVal { text(id.hex()) }
+fn text_or_null(s: Option<str>) -> bsqlite.OwnedVal { match s { .Some(s) => text(s), .None => .Null } }
+
+/// A row of an answer, read by position. A value of another type than asked for makes the row unreadable.
+pub struct Row { priv vals: Vec<bsqlite.OwnedVal> }
+
+pub fn Row.int(r: Row, i: u64) -> Option<i64> { match r.vals[i] { .Int(n) => .Some(n), _ => .None } }
+pub fn Row.text(r: Row, i: u64) -> Option<str> { match r.vals[i] { .Text(t) => .Some(std.text.from_utf8_lossy(t)), _ => .None } }
+pub fn Row.blob(r: Row, i: u64) -> Option<Vec<u8>> { match r.vals[i] { .Blob(b) => .Some(b.clone()), _ => .None } }
+pub fn Row.real(r: Row, i: u64) -> Option<f64> { match r.vals[i] { .Real(x) => .Some(x), .Int(n) => .Some(n.to_f64()), _ => .None } }
+pub fn Row.is_null(r: Row, i: u64) -> bool { r.vals[i].is_null() }
+
+/// Every row `sql` answers.
+pub fn rows(path: str, conn: Conn, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Row> needs { std.sys.Fs } fails { core.Error } {
+    let set: Result<bsqlite.RowSet, bsqlite.Error> = try conn.query(sql, params)
+    rows_of(path, move set)?
+}
+
+fn rows_of(path: str, move read: Result<bsqlite.RowSet, bsqlite.Error>) -> Vec<Row> fails { core.Error } {
+    let set = match move read { .Ok(set) => move set, .Err(e) => fail sql_error(path, e) }
+    let bsqlite.RowSet { columns: _, rows, outcome: _ } = move set
+    let out: Vec<Row> = []
+    for row in move rows {
+        let bsqlite.OutRow { vals, .. } = move row
+        out.push(Row { vals: move vals })
+    }
+    out
+}
+
+/// What a change to the database came to, with its failure as torrential reports it.
+fn kept<T>(path: str, move done: Result<T, bsqlite.Error>) -> T fails { core.Error } {
+    match move done { .Ok(value) => move value, .Err(e) => fail sql_error(path, e) }
+}
+
+fn put(mut tx: Link, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } { tx.run(sql, params)? }
+
+const JOBS: str = "SELECT j.id, j.info_hash, j.name, j.dir, j.selection, j.max_size, j.magnet, j.intent, j.finished_at, j.error, j.added_at, j.verified, j.piece_map, j.files_verified, m.bytes, j.max_size_from_setup, t.title, t.span, t.release, t.played, p.watched_at, p.by_hand, p.device, p.inode FROM jobs j LEFT JOIN metainfo m ON m.id = j.id LEFT JOIN job_titles t ON t.job = j.id LEFT JOIN plays p ON p.job = j.id ORDER BY j.added_at"
+
+pub fn Store.jobs(mut s: Store) -> Vec<StoredJob> needs { std.sys.Fs } fails { core.Error } {
+    read_jobs(s.path, rows(s.path, s.conn, JOBS, [])?)?
+}
+
+fn read_jobs(path: str, move rows: Vec<Row>) -> Vec<StoredJob> fails { core.Error } {
+    let jobs: Vec<StoredJob> = Vec.with_capacity(rows.len())
+    for row in move rows { jobs.push(read_job(path, move row)?) }
+    jobs
+}
+
+fn read_job(path: str, move row: Row) -> StoredJob fails { core.Error } {
+    let metainfo: Option<Vec<u8>> = match std.mem.replace<bsqlite.OwnedVal>(mut row.vals[14], .Null) { .Blob(bytes) => .Some(move bytes), _ => .None }
+    match (try stored(row, move metainfo)) { .Ok(job) => job, .Err(bad) => fail corrupt(path, "job ${row.text(0) ?? ""} has an unreadable ${bad.what}") }
+}
+
+struct Unreadable { what: str }
+
+fn stored(r: Row, move metainfo: Option<Vec<u8>>) -> StoredJob fails { Unreadable } {
+    let hash: Option<core.InfoHash> = json_of<core.InfoHash>(r.text(1))
+    let intent: Intent = match (r.text(7) ?? "", r.int(8), r.text(9)) {
+        ("running", .None, .None) => .Running,
+        ("paused", .None, .None) => .Paused,
+        ("done", .Some(finished_at), .None) => .Done { finished_at },
+        ("failed", .None, .Some(error)) => match json_of<core.Error>(.Some(error)) { .Some(error) => .Failed { error }, .None => fail Unreadable { what: "error" } },
+        _ => fail Unreadable { what: "intent" },
+    }
+    let piece_map: Option<core.PieceMap> = match r.text(12) {
+        .Some(m) => match core.PieceMap.of_text(m) { .Some(m) => .Some(m), .None => fail Unreadable { what: "piece map" } },
+        .None => .None,
+    }
+    let files_verified = json_of<Vec<u64>>(r.text(13))
+    if files_verified.is_none() && !r.is_null(13) { fail Unreadable { what: "file progress" } }
+    let home: Home = match (r.int(20), r.int(21), r.int(22), r.int(23)) {
+        (.Some(at), .Some(by_hand), .Some(device), .Some(inode)) => .Plays(Play { watched_at: std.num.max<i64>(at, 0) * 1000, by_hand: by_hand != 0, folder: identity(device, inode) }),
+        _ => .Folder,
+    }
+    let record = JobRecord {
+        id: match core.TorrentId.of_hex(r.text(0) ?? "") { .Some(id) => id, .None => fail Unreadable { what: "id" } },
+        info_hash: match hash { .Some(h) => h, .None => fail Unreadable { what: "info hash" } },
+        name: r.text(2),
+        dir: std.text.from_utf8_lossy(r.blob(3) ?? []),
+        selection: match json_of<core.Selection>(r.text(4)) { .Some(s) => s, .None => fail Unreadable { what: "selection" } },
+        cap: daemon.admission.Cap { bytes: (r.int(5) ?? 0).cast_unsigned(), from_setup: (r.int(15) ?? 0) != 0 },
+        magnet: r.text(6),
+        added_at: r.int(10) ?? 0,
+        intent,
+        verified: (r.int(11) ?? 0).cast_unsigned(),
+        piece_map,
+        files_verified,
+        title: linked(r)?,
+        home,
+    }
+    StoredJob { record, metainfo }
+}
+
+/// `text` as JSON, or None when it is not there or does not read.
+fn json_of<T: core.Wire>(text: Option<str>) -> Option<T> {
+    match text { .Some(text) => { let read: Option<T> = try core.json.decode<T>(text); read }, .None => .None }
+}
+
+fn linked(r: Row) -> Option<Linked> fails { Unreadable } {
+    let (title, span, played) = match (r.text(16), r.text(17), r.int(19)) { (.Some(t), .Some(s), .Some(p)) => (t, s, p), _ => return .None }
+    let release: Option<core.ReleaseId> = match r.text(18) {
+        .Some(text) => match core.ReleaseId.of_text(text) { .Some(id) => .Some(id), .None => fail Unreadable { what: "title link" } },
+        .None => .None,
+    }
+    match (core.TitleId.of_text(title), core.Span.of_text(span)) {
+        (.Some(title), .Some(span)) => .Some(Linked { link: core.TitleLink { title, span, release }, played: played != 0 }),
+        _ => fail Unreadable { what: "title link" },
+    }
+}
+
+/// A file's identity as the store keeps it, in two signed columns.
+fn identity(device: i64, inode: i64) -> host.Identity { host.Identity { device: device.cast_unsigned(), inode: inode.cast_unsigned() } }
+
+fn signed(n: u64) -> bsqlite.OwnedVal { .Int(n.cast_signed()) }
+
+fn intent_word(intent: Intent) -> str { match intent { .Running => "running", .Paused => "paused", .Done { .. } => "done", .Failed { .. } => "failed" } }
+fn intent_at(intent: Intent) -> bsqlite.OwnedVal { match intent { .Done { finished_at } => .Int(finished_at), _ => .Null } }
+fn intent_error(intent: Intent) -> bsqlite.OwnedVal { match intent { .Failed { error } => text(core.json.encode(error)), _ => .Null } }
+
+fn map_text(map: Option<core.PieceMap>) -> bsqlite.OwnedVal { match map { .Some(m) => text(m.text()), .None => .Null } }
+fn files_text(files: Option<Vec<u64>>) -> bsqlite.OwnedVal { match files { .Some(f) => text(core.json.encode(f)), .None => .Null } }
+
+pub fn Store.insert(mut s: Store, r: JobRecord, metainfo: Option<Vec<u8>>, now: i64) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx =>
+        put(mut tx, "INSERT INTO jobs (id, info_hash, name, dir, selection, max_size, magnet, intent, finished_at, error, added_at, verified, piece_map, files_verified, max_size_from_setup) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)", [
+            hex(r.id), text(core.json.encode(r.info_hash)), text_or_null(r.name), path_bytes(r.dir), text(core.json.encode(r.selection)), signed(r.cap.bytes), text_or_null(r.magnet),
+            text(intent_word(r.intent)), intent_at(r.intent), intent_error(r.intent), .Int(r.added_at), signed(r.verified), map_text(r.piece_map), files_text(r.files_verified), bsqlite.OwnedVal.bool(r.cap.from_setup),
+        ])?
+        insert_aliases(mut tx, r.id, r.info_hash)?
+        if metainfo is .Some(bytes) { upsert_metainfo(mut tx, r.id, bytes, now)? }
+        if r.title is .Some(linked) { insert_link(mut tx, r.id, linked.link, now)? }
+        if r.home is .Plays(play) {
+            put(mut tx, "INSERT INTO plays (job, watched_at, by_hand, device, inode) VALUES (?1, ?2, ?3, ?4, ?5)", [hex(r.id), unix(play.watched_at), bsqlite.OwnedVal.bool(play.by_hand), signed(play.folder.device), signed(play.folder.inode)])?
+        }
+        put(mut tx, "DELETE FROM tombstones WHERE id = ?1", [hex(r.id)])?
+    })? })?
+}
+
+/// A time as the database keeps it, in whole Unix seconds.
+fn unix(ms: i64) -> bsqlite.OwnedVal { .Int(std.num.max<i64>(ms, 0) / 1000) }
+
+/// A path as the database keeps it.
+fn path_bytes(path: str) -> bsqlite.OwnedVal { let bytes: [u8] = path; bsqlite.OwnedVal.blob(bytes) }
+
+pub fn Store.set_intent(mut s: Store, id: core.TorrentId, intent: Intent) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put_intent(mut tx, id, intent)? })? })?
+}
+
+fn put_intent(mut tx: Link, id: core.TorrentId, intent: Intent) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut tx, "UPDATE jobs SET intent = ?2, finished_at = ?3, error = ?4 WHERE id = ?1", [hex(id), text(intent_word(intent)), intent_at(intent), intent_error(intent)])?
+}
+
+fn put_progress(mut tx: Link, id: core.TorrentId, verified: u64, map: Option<core.PieceMap>, files: Option<Vec<u64>>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut tx, "UPDATE jobs SET verified = ?2, piece_map = ?3, files_verified = ?4 WHERE id = ?1", [hex(id), signed(verified), map_text(map), files_text(files)])?
+}
+
+/// Saves what a check found, and drops the resume data it contradicts.
+pub fn Store.record_check(mut s: Store, id: core.TorrentId, intent: Option<Intent>, verified: u64, map: Option<core.PieceMap>, files: Vec<u64>) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx =>
+        if intent is .Some(intent) { put_intent(mut tx, id, intent)? }
+        put_progress(mut tx, id, verified, map, .Some(files.clone()))?
+        put(mut tx, "DELETE FROM resume WHERE job = ?1", [hex(id)])?
+    })? })?
+}
+
+pub fn Store.set_selection(mut s: Store, id: core.TorrentId, selection: core.Selection) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put(mut tx, "UPDATE jobs SET selection = ?2 WHERE id = ?1", [hex(id), text(core.json.encode(selection))])? })? })?
+}
+
+pub fn Store.set_cap(mut s: Store, id: core.TorrentId, cap: daemon.admission.Cap) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put(mut tx, "UPDATE jobs SET max_size = ?2, max_size_from_setup = ?3 WHERE id = ?1", [hex(id), signed(cap.bytes), bsqlite.OwnedVal.bool(cap.from_setup)])? })? })?
+}
+
+/// Saves the name and file list a magnet's download learned from its peers.
+pub fn Store.learn(mut s: Store, id: core.TorrentId, name: str, hash: core.InfoHash, bytes: Vec<u8>, now: i64) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx =>
+        put(mut tx, "UPDATE jobs SET name = ?2, info_hash = ?3 WHERE id = ?1", [hex(id), text(name), text(core.json.encode(hash))])?
+        insert_aliases(mut tx, id, hash)?
+        upsert_metainfo(mut tx, id, bytes, now)?
+    })? })?
+}
+
+pub fn Store.cache_metainfo(mut s: Store, id: core.TorrentId, bytes: Vec<u8>, now: i64) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => upsert_metainfo(mut tx, id, bytes, now)? })? })?
+}
+
+pub fn Store.metainfo(mut s: Store, id: core.TorrentId) -> Option<Vec<u8>> needs { std.sys.Fs } fails { core.Error } {
+    first_blob(rows(s.path, s.conn, "SELECT bytes FROM metainfo WHERE id = ?1", [hex(id)])?)
+}
+
+pub fn Store.resume(mut s: Store, id: core.TorrentId) -> Option<Vec<u8>> needs { std.sys.Fs } fails { core.Error } {
+    first_blob(rows(s.path, s.conn, "SELECT bytes FROM resume WHERE job = ?1", [hex(id)])?)
+}
+
+fn first_blob(found: Vec<Row>) -> Option<Vec<u8>> { if found.is_empty() { .None } else { found[0].blob(0) } }
+
+pub fn Store.save_resume(mut s: Store, id: core.TorrentId, bytes: Vec<u8>, verified: u64, map: Option<core.PieceMap>, files: Option<Vec<u64>>, now: i64) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put_resume(mut tx, id, bytes, verified, map, files, now)? })? })?
+}
+
+fn put_resume(mut tx: Link, id: core.TorrentId, bytes: Vec<u8>, verified: u64, map: Option<core.PieceMap>, files: Option<Vec<u64>>, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut tx, "INSERT OR REPLACE INTO resume (job, bytes, saved_at) VALUES (?1, ?2, ?3)", [hex(id), .Blob(bytes.clone()), .Int(now)])?
+    put_progress(mut tx, id, verified, map, files)?
+}
+
+pub fn Store.finish(mut s: Store, id: core.TorrentId, finished_at: i64, bytes: Vec<u8>, verified: u64) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx =>
+        put_resume(mut tx, id, bytes, verified, .None, .None, finished_at)?
+        put_intent(mut tx, id, .Done { finished_at })?
+    })? })?
+}
+
+/// Removes a download, and puts on record that its play's folder is to be deleted, both or neither. Answers the
+/// deletion's key.
+pub fn Store.remove(mut s: Store, gone: Tombstone, play: Option<Doomed>) -> Option<i64> needs { std.sys.Fs } fails { core.Error } {
+    kept<Option<i64>>(s.path, try { s.conn.transaction<Option<i64>>({ mut tx =>
+        put(mut tx, "DELETE FROM jobs WHERE id = ?1", [hex(gone.id)])?
+        let key: Option<i64> = .None
+        if play is .Some(d) {
+            put(mut tx, "INSERT INTO deletions (job, play, device, inode, bytes) VALUES (?1, ?2, ?3, ?4, ?5)", [hex(gone.id), text(d.play.text()), signed(d.folder.device), signed(d.folder.inode), signed(d.bytes)])?
+            key = .Some(tx.last_insert_rowid())
+        }
+        let path: bsqlite.OwnedVal = match gone.path { .Some(p) => path_bytes(p), .None => .Null }
+        put(mut tx, "INSERT OR REPLACE INTO tombstones (id, name, path, removed_at) VALUES (?1, ?2, ?3, ?4)", [hex(gone.id), text_or_null(gone.name), path, .Int(gone.removed_at)])?
+        put(mut tx, "DELETE FROM tombstones WHERE removed_at < ?1", [.Int(gone.removed_at - TOMBSTONE_SECS)])?
+        evict_metainfo(mut tx, gone.removed_at)?
+        key
+    })? })?
+}
+
+/// The deletions on record that are not done, oldest first.
+pub fn Store.deletions(mut s: Store) -> Vec<Recorded> needs { std.sys.Fs } fails { core.Error } {
+    let recorded: Vec<Recorded> = []
+    for r in rows(s.path, s.conn, "SELECT rowid, job, play, device, inode, bytes FROM deletions ORDER BY rowid", [])? {
+        let key = r.int(0) ?? 0
+        match (core.TorrentId.of_hex(r.text(1) ?? ""), PlayName.parse(r.text(2) ?? "")) {
+            (.Some(job), .Some(play)) => recorded.push(Recorded { key, job, play, folder: identity(r.int(3) ?? 0, r.int(4) ?? 0), bytes: (r.int(5) ?? 0).cast_unsigned() }),
+            _ => fail corrupt(s.path, "deletion $key is unreadable"),
+        }
+    }
+    recorded
+}
+
+/// Notes that what is left of a deletion's folder takes up `bytes`.
+pub fn Store.left_to_delete(mut s: Store, key: i64, bytes: u64) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put(mut tx, "UPDATE deletions SET bytes = ?2 WHERE rowid = ?1", [.Int(key), signed(bytes)])? })? })?
+}
+
+pub fn Store.deleted(mut s: Store, key: i64) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put(mut tx, "DELETE FROM deletions WHERE rowid = ?1", [.Int(key)])? })? })?
+}
+
+const PLAYS_FOLDER: str = "SELECT device, inode FROM plays_folder"
+
+/// The plays folder the engine used last.
+pub fn Store.plays_folder(mut s: Store) -> Option<host.Identity> needs { std.sys.Fs } fails { core.Error } {
+    let found = rows(s.path, s.conn, PLAYS_FOLDER, [])?
+    if found.is_empty() { .None } else { .Some(identity(found[0].int(0) ?? 0, found[0].int(1) ?? 0)) }
+}
+
+/// Notes the plays folder the engine uses. When it used another before, the plays it had become downloads in a
+/// folder the person chose, and their folders are no longer deleted. Those not done stop with `stopped`, since
+/// their paths may now lead into the new folder.
+pub fn Store.use_plays_folder(mut s: Store, folder: host.Identity, stopped: core.Error) needs { std.sys.Fs } fails { core.Error } {
+    let before = s.plays_folder()?
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx =>
+        if before is .Some(before) {
+            if before != folder {
+                stop(mut tx, stopped)?
+                put(mut tx, "DELETE FROM plays", [])?
+                put(mut tx, "DELETE FROM deletions", [])?
+            }
+        }
+        put(mut tx, "INSERT OR REPLACE INTO plays_folder (one, device, inode) VALUES (1, ?1, ?2)", [signed(folder.device), signed(folder.inode)])?
+    })? })?
+}
+
+/// Stops every play not done with `stopped`, as when the plays folder cannot be used.
+pub fn Store.stop_plays(mut s: Store, stopped: core.Error) needs { std.sys.Fs } fails { core.Error } { kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => stop(mut tx, stopped)? })? })? }
+
+fn stop(mut tx: Link, stopped: core.Error) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut tx, "UPDATE jobs SET intent = 'failed', finished_at = NULL, error = ?1 WHERE intent != 'done' AND id IN (SELECT job FROM plays)", [text(core.json.encode(stopped))])?
+}
+
+/// Notes that someone pressed play on a play, or streamed it, at `at`, in Unix milliseconds.
+pub fn Store.watched(mut s: Store, id: core.TorrentId, at: i64) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put(mut tx, "UPDATE plays SET watched_at = ?2 WHERE job = ?1", [hex(id), unix(at)])? })? })?
+}
+
+/// Notes that the person asked for a play by hand, so it never leaves the plays folder by itself.
+pub fn Store.by_hand(mut s: Store, id: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put(mut tx, "UPDATE plays SET by_hand = 1 WHERE job = ?1", [hex(id)])? })? })?
+}
+
+/// Links a download that already existed to the title a play joined it for.
+pub fn Store.link(mut s: Store, id: core.TorrentId, link: core.TitleLink, now: i64) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => insert_link(mut tx, id, link, now)? })? })?
+}
+
+pub fn Store.played(mut s: Store, id: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put(mut tx, "UPDATE job_titles SET played = 1 WHERE job = ?1", [hex(id)])? })? })?
+}
+
+pub fn Store.remove_duplicate(mut s: Store, id: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx => put(mut tx, "DELETE FROM jobs WHERE id = ?1", [hex(id)])? })? })?
+}
+
+/// The downloads removed within the last day.
+pub fn Store.tombstones(mut s: Store, now: i64) -> Vec<Tombstone> needs { std.sys.Fs } fails { core.Error } {
+    let out: Vec<Tombstone> = []
+    for r in rows(s.path, s.conn, "SELECT id, name, path, removed_at FROM tombstones WHERE removed_at >= ?1", [.Int(now - TOMBSTONE_SECS)])? {
+        let id = match core.TorrentId.of_hex(r.text(0) ?? "") { .Some(id) => id, .None => fail corrupt(s.path, "a tombstone has an unreadable id") }
+        out.push(Tombstone { id, name: r.text(1), path: match r.blob(2) { .Some(p) => .Some(std.text.from_utf8_lossy(p)), .None => .None }, removed_at: r.int(3) ?? 0 })
+    }
+    out
+}
+
+/// The downloads known by either hash of `info_hash`.
+pub fn Store.alias_owners(mut s: Store, info_hash: core.InfoHash) -> Vec<core.TorrentId> needs { std.sys.Fs } fails { core.Error } {
+    let owners: Vec<core.TorrentId> = []
+    for key in alias_keys(info_hash) {
+        for r in rows(s.path, s.conn, "SELECT DISTINCT job FROM aliases WHERE hash = ?1", [text(key)])? {
+            let id = match core.TorrentId.of_hex(r.text(0) ?? "") { .Some(id) => id, .None => fail corrupt(s.path, "an alias names an unreadable job id") }
+            if !owners.contains(id) { owners.push(id) }
+        }
+    }
+    owners
+}
+
+/// Keeps what a search found for a week, with the link of a release that has one.
+pub fn Store.record_results(mut s: Store, found: Vec<(core.Release, Option<search.SavedLink>)>, now: i64) needs { std.sys.Fs } fails { core.Error } {
+    kept<()>(s.path, try { s.conn.transaction<()>({ mut tx =>
+        for f in found {
+            let link: bsqlite.OwnedVal = match f.1 { .Some(link) => text(core.json.encode(link)), .None => .Null }
+            put(mut tx, "INSERT OR REPLACE INTO results (id, release, seen_at, link) VALUES (?1, ?2, ?3, ?4)", [text(f.0.id.text()), text(core.json.encode(f.0)), .Int(now), link])?
+        }
+        put(mut tx, "DELETE FROM results WHERE seen_at < ?1", [.Int(now - RESULTS_SECS)])?
+    })? })?
+}
+
+/// What searches found within the last week, the latest first.
+pub fn Store.results(mut s: Store, now: i64) -> Vec<(core.Release, Option<search.SavedLink>)> needs { std.sys.Fs } fails { core.Error } {
+    let out: Vec<(core.Release, Option<search.SavedLink>)> = []
+    for r in rows(s.path, s.conn, "SELECT release, link FROM results WHERE seen_at >= ?1 ORDER BY seen_at DESC", [.Int(now - RESULTS_SECS)])? {
+        let release = json_of<core.Release>(r.text(0))
+        let link = json_of<search.SavedLink>(r.text(1))
+        if link.is_none() && !r.is_null(1) { fail corrupt(s.path, "a search result is unreadable") }
+        match release { .Some(release) => out.push((release, link)), .None => fail corrupt(s.path, "a search result is unreadable") }
+    }
+    out
+}
+
+fn alias_keys(h: core.InfoHash) -> Vec<str> {
+    let keys: Vec<str> = []
+    if h.v1() is .Some(v1) { keys.push(std.enc.hex_str(v1)) }
+    if h.v2() is .Some(v2) { keys.push(std.enc.hex_str(v2)) }
+    keys
+}
+
+fn insert_aliases(mut tx: Link, id: core.TorrentId, h: core.InfoHash) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for key in alias_keys(h) { put(mut tx, "INSERT OR IGNORE INTO aliases (hash, job) VALUES (?1, ?2)", [text(key), hex(id)])? }
+}
+
+fn insert_link(mut tx: Link, id: core.TorrentId, link: core.TitleLink, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let release: bsqlite.OwnedVal = match link.release { .Some(r) => text(r.text()), .None => .Null }
+    put(mut tx, "INSERT OR REPLACE INTO job_titles (job, title, span, release, played, linked_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)", [hex(id), text(link.title.text()), text(link.span.text()), release, .Int(now)])?
+}
+
+fn upsert_metainfo(mut tx: Link, id: core.TorrentId, bytes: Vec<u8>, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut tx, "INSERT OR REPLACE INTO metainfo (id, bytes, saved_at) VALUES (?1, ?2, ?3)", [hex(id), .Blob(bytes.clone()), .Int(now)])?
+    evict_metainfo(mut tx, now)?
+}
+
+/// Drops the file lists of torrents that are no download, once they are old or the newer ones fill the budget.
+fn evict_metainfo(mut tx: Link, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut tx, "DELETE FROM metainfo WHERE id NOT IN (SELECT id FROM jobs) AND saved_at < ?1", [.Int(now - METAINFO_SECS)])?
+    put(mut tx, "DELETE FROM metainfo WHERE id IN (SELECT id FROM (SELECT id, sum(length(bytes)) OVER (ORDER BY saved_at DESC, id) AS newer FROM metainfo WHERE id NOT IN (SELECT id FROM jobs)) WHERE newer > ?1)", [.Int(METAINFO_BYTES)])?
+}

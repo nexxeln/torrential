@@ -1,0 +1,76 @@
+/// The bar of controls along the bottom of the picture.
+namespace web
+
+fn App.clock_view(a: App, part: Part, classes: str) -> web.dom.Node needs { Page } {
+    let label = if a.stage.remaining { "Show time played" } else { "Show time left" }
+    let length = a.stage.length() ?? 0.0
+    press(web.text.glue(["shrink-0 rounded-lg px-2 py-1.5 text-sm font-medium whitespace-nowrap text-ink tabular-nums hover:bg-white/15 pointer-coarse:min-h-11 ", classes]), a.on_stage(.FlipClock), [
+        set("aria-label", label), set("title", label), set("data-time", ""),
+    ], [
+        el("span", "", [ready(a.on_stage(.Shown(part)))], [txt("0:00")]),
+        say("span", "font-normal text-ink/60 max-sm:hidden", web.text.glue([" / ", if length > 0.0 { web.format.clock(length) } else { "–:––" }])),
+    ])
+}
+
+fn App.volume_view(a: App) -> web.dom.Node needs { Page } {
+    let volume = if a.stage.seen.muted { 0.0 } else { a.stage.seen.volume }
+    let silent = volume == 0.0
+    div("group/volume flex items-center pointer-coarse:max-sm:hidden tv:hidden", [
+        control(if silent { "Unmute (M)" } else { "Mute (M)" }, if silent { web.icon.SPEAKER_X_MARK_20 } else { web.icon.SPEAKER_WAVE_20 }, "", a.on_stage(.Do(.Mute)), []),
+        div("flex w-0 items-center overflow-hidden transition-[width] duration-200 group-focus-within/volume:w-24 group-hover/volume:w-24 motion-reduce:transition-none max-sm:hidden", [
+            range("volume", "Volume", "mx-2 slider w-20 shrink-0", (0.0, 1.0, 0.01), volume, volume * 100.0, a.on_stage(.Volume)),
+        ]),
+    ])
+}
+
+fn App.controls_view(a: App) -> web.dom.Node needs { Page } {
+    let v = a.player.video
+    let stopped = a.stage.seen.paused || a.stage.seen.ended
+    let torrent = a.player_kind() is .Torrent
+    let first: Option<Setting> = if a.stage.menu.is_empty() { .None } else { .Some(a.stage.menu[0]) }
+    let line = if a.stage.subtitles.chosen().is_some() { box("span", "absolute inset-x-3 bottom-1 h-0.5 rounded-full bg-action", []) } else { none() }
+    let captions = control_with("Subtitles (C turns them on or off)", web.icon.CHAT_BUBBLE_BOTTOM_CENTER_TEXT_20, "", a.on_stage(.Menu(.Subtitles)), [
+        set("aria-haspopup", "menu"), set("aria-expanded", word(first == Option.Some(Setting.Subtitles))),
+    ], line)
+    let subtitle: Option<u32> = .None
+    if a.stage.subtitles.chosen() is .Some(t) { if t.source is .Some(.File { index }) { subtitle = .Some(index) } }
+    let video: Option<str> = if torrent { .None } else { .Some(a.player_video()) }
+    let cast = web.api.CastStart { reference: .Some(a.stage.id.clone()), file: .Some(a.stage.file), video, subtitle }
+    let room = "max-sm:hidden"
+    div("relative flex flex-col pr-(--edge-right) pb-(--edge-bottom) pl-(--edge-left)", [
+        // A phone has no room for the clock among the buttons, so it sits beside the timeline.
+        div("flex items-center gap-1", [div("min-w-0 flex-1", [a.bar_view()]), a.clock_view(.Clock, "sm:hidden")]),
+        div("flex items-center gap-1 max-sm:gap-0", [
+            control(if stopped { "Play (Space)" } else { "Pause (Space)" }, if stopped { web.icon.PLAY_24 } else { web.icon.PAUSE_24 }, "*:[svg]:size-6", a.on_stage(.Start), []),
+            if a.neighbor(true).is_some() { control(if torrent { "Next video (N)" } else { "Next episode (N)" }, web.icon.FORWARD_20, "", a.on_stage(.Next), []) } else { none() },
+            a.volume_view(),
+            a.clock_view(.ClockToo, "max-sm:hidden"),
+            a.chapter_view(),
+            div("min-w-0 flex-1", []),
+            if a.stage.videos.len() > 1 { control("Videos in this torrent", web.icon.QUEUE_LIST_20, "", a.on_stage(.Files), [set("aria-expanded", word(a.stage.files))]) } else { none() },
+            // A phone has no room for it here. Its settings list it too.
+            if torrent { none() } else {
+                control("Switch source (S)", web.icon.SQUARE_3_STACK_3_D_20, room, a.on_stage(.Sources), [set("aria-expanded", word(a.stage.sources)), set("data-sources", "")])
+            },
+            // On a phone the menu hangs from the whole bar, as the buttons are too near the left edge for its width.
+            el("div", "flex items-center gap-1 max-sm:gap-0 sm:relative", [set("data-menu-root", "true")], [
+                move captions,
+                control("Settings", web.icon.COG_6_TOOTH_20, "", a.on_stage(.Menu(.Main)), [set("aria-haspopup", "menu"), set("aria-expanded", word(first == Option.Some(Setting.Main)))]),
+                a.settings_view(),
+            ]),
+            cast_button(a, .Player, "player", "Play on TV", cast),
+            if a.player.air_play && a.stage.plan is .Direct { control("AirPlay", web.icon.TV_20, "", a.on_stage(.AirPlay), []) } else { none() },
+            if web.js.document().get("pictureInPictureEnabled").truthy() { control("Picture in picture", web.icon.ARROW_TOP_RIGHT_ON_SQUARE_20, room, a.on_stage(.PictureInPicture), []) } else { none() },
+            if can_fill_screen(v) {
+                control(if a.stage.fullscreen { "Leave fullscreen (F)" } else { "Fullscreen (F)" }, if a.stage.fullscreen { web.icon.ARROWS_POINTING_IN_20 } else { web.icon.ARROWS_POINTING_OUT_20 }, "", a.on_stage(.Do(.Fullscreen)), [])
+            } else { none() },
+        ]),
+    ])
+}
+
+fn App.chapter_view(a: App) -> web.dom.Node needs { Page } {
+    if a.stage.chapter is .Some(i) { if i < a.stage.media.chapters.len() { if a.stage.media.chapters[i].title is .Some(title) && !title.is_empty() {
+        return say("div", "min-w-0 truncate pl-1 text-sm text-ink/70 max-md:hidden", title)
+    } } }
+    none()
+}

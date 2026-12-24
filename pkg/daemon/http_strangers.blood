@@ -1,0 +1,61 @@
+namespace daemon.http
+
+/// Connections from one address of the home network that no request has shown a device's cookie or a cast grant on yet. A
+/// browser opens six at most to one site.
+const STRANGERS_PER_ADDRESS: u64 = 16
+/// Such connections from every address together, well inside the 256 file descriptors launchd gives a login service.
+const STRANGERS: u64 = 64
+
+/// The connections from the network that no request has shown a device's cookie or a cast grant on yet, oldest first. A new one
+/// always gets in, so strangers never turn away a paired phone or a TV. To make room, the oldest from its address closes once
+/// that address holds `STRANGERS_PER_ADDRESS`, or else the oldest of all once there are `STRANGERS`. Idle sockets cannot use up
+/// the engine's connections, and one address cannot crowd out the others.
+pub struct Strangers { open: std.sync.Mutex<Open> }
+
+struct Open { waiting: Vec<Waiting> = [], next: u64 = 1 }
+
+@derive(Copy)
+struct Waiting { id: u64, ip: std.sys.IpAddr }
+
+pub fn Strangers.new() -> Strangers { Strangers { open: std.sync.Mutex.new<Open>(Open {}) } }
+
+pub fn Strangers.close(move s: Strangers) { let Strangers { open } = s; let _ = std.sync.Mutex.into_inner(move open) }
+
+/// Counts a connection from `ip` until `leave` gets the number this gives. The accept loop calls it, so connections count in
+/// the order they came, and then closes those that `has` no longer knows.
+fn Strangers.admit(s: Strangers, ip: std.sys.IpAddr) -> u64 {
+    s.open.with { mut o =>
+        let oldest: Option<u64> = .None
+        let from_here: u64 = 0
+        for w in o.waiting {
+            if w.ip != ip { continue }
+            from_here += 1
+            if oldest.is_none() { oldest = .Some(w.id) }
+        }
+        if from_here < STRANGERS_PER_ADDRESS { oldest = if o.waiting.len() >= STRANGERS { .Some(o.waiting[0].id) } else { .None } }
+        if oldest is .Some(id) { let _ = o.drop(id) }
+        let id = o.next
+        o.next += 1
+        o.waiting.push(Waiting { id, ip })
+        id
+    }
+}
+
+/// Whether connection `id` still counts. One that does no longer must close, unless it left itself.
+fn Strangers.has(s: Strangers, id: u64) -> bool {
+    s.open.with { mut o =>
+        let found = false
+        for w in o.waiting { if w.id == id { found = true } }
+        found
+    }
+}
+
+/// Stops counting connection `id`: it ended, or its request showed a device's cookie or a cast grant, and then no newer
+/// stranger can close it. False when one already has.
+fn Strangers.leave(s: Strangers, id: u64) -> bool { s.open.with { mut o => o.drop(id) } }
+
+fn Open.drop(mut o: Open, id: u64) -> bool {
+    let before = o.waiting.len()
+    o.waiting.retain({ x => x.id != id })
+    o.waiting.len() < before
+}

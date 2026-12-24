@@ -1,0 +1,153 @@
+/// The pages of the app and their addresses.
+namespace web.route
+
+@derive(Eq, Show)
+pub enum Route {
+    /// Continue watching and the library, or with a query, the films and shows named like it.
+    Home { query: str },
+    /// `season` is the season shown, and `sources` the film or episode whose sources are listed.
+    Title { id: str, season: Option<u32>, sources: Option<str> },
+    /// A film or an episode, or a series for its next episode. `source` pins one release.
+    Play { video: str, source: Option<str> },
+    Torrents { query: str, everything: bool },
+    Watch { target: str, file: Option<u32> },
+    Downloads,
+    /// The phones and TVs that watch from this machine, and the code that adds one.
+    Devices,
+    Missing,
+}
+
+/// A page keeps its state while this stays the same.
+pub fn Route.place(r: Route) -> str {
+    match r {
+        .Home { .. } => "home",
+        .Title { id, .. } => web.text.glue(["title ", id]),
+        .Play { video, source } => web.text.glue(["play ", video, " ", source ?? ""]),
+        .Torrents { .. } => "torrents",
+        .Watch { target, file } => match file { .Some(f) => web.text.glue(["watch ", target, " ", web.text.whole(f.to_u64())]), .None => web.text.glue(["watch ", target]) },
+        .Downloads => "downloads",
+        .Devices => "devices",
+        .Missing => "missing",
+    }
+}
+
+pub fn Route.is_player(r: Route) -> bool { r is .Play { .. } | .Watch { .. } }
+
+fn is_title(s: str) -> bool { s.starts_with("tt") && core.text.is_digits(s[2..s.len()]) }
+
+/// A film, or one episode of a series: `tt0063350`, or `tt0903747:3:5`.
+fn is_video(s: str) -> bool {
+    let parts = core.text.split(s, ":")
+    is_title(parts[0]) && (parts.len() == 1 || parts.len() == 3 && core.text.is_digits(parts[1]) && core.text.is_digits(parts[2]))
+}
+
+/// A path segment as typed. A malformed escape stays as it is, and names no page.
+fn decoded(segment: str) -> str {
+    let (bytes, whole) = web.text.unescaped(segment)
+    let text = std.text.from_utf8_lossy(bytes)
+    if whole && std.slice.eq<u8>(text, bytes) { text } else { segment.clone() }
+}
+
+/// The route of a path and its query, which starts with `?` when there is one.
+pub fn parse(path: str, search: str) -> Route {
+    let parts: Vec<str> = []
+    for p in core.text.split(path, "/") { if !p.is_empty() { parts.push(decoded(p)) } }
+    let query = if search.starts_with("?") { search[1..search.len()].clone() } else { search.clone() }
+    let get = Params.of(query)
+    let n = parts.len()
+    if n == 0 { return .Home { query: get.first("q") ?? "" } }
+    match parts[0] {
+        "title" => if n == 2 && is_title(parts[1]) {
+            let sources = get.first("sources")
+            let season = get.first("season")
+            return .Title {
+                id: parts[1].clone(),
+                season: match season { .Some(s) => core.text.parse_u32(s).filter { _ => core.text.is_digits(s) }, .None => .None },
+                sources: sources.filter { s => is_video(s) },
+            }
+        },
+        "play" => if n == 2 && is_video(parts[1]) { return .Play { video: parts[1].clone(), source: get.first("source") } },
+        "torrents" => if n == 1 { return .Torrents { query: get.first("q") ?? "", everything: get.first("all").is_some() } },
+        "watch" => if n == 2 {
+            // Without a number the engine chooses. An empty one reads as 0, as in JavaScript.
+            let file: Option<u32> = match get.first("file") {
+                .Some(f) => if web.text.trim(f).is_empty() { .Some(0) } else { core.text.parse_u32(web.text.trim(f)) },
+                .None => .None,
+            }
+            return .Watch { target: parts[1].clone(), file }
+        },
+        "downloads" => if n == 1 { return .Downloads },
+        "devices" => if n == 1 { return .Devices },
+        _ => {}
+    }
+    .Missing
+}
+
+/// The members of a query, as `URLSearchParams` reads them.
+struct Params { all: Vec<(str, str)> }
+
+fn form_decoded(s: str) -> str { std.text.from_utf8_lossy(web.text.unescaped(core.text.join(core.text.split(s, "+"), " ")).0) }
+
+fn Params.of(query: str) -> Params {
+    let all: Vec<(str, str)> = []
+    for part in core.text.split(query, "&") {
+        if part.is_empty() { continue }
+        let (name, value) = core.text.split_once(part, "=") ?? (part.clone(), "")
+        all.push((form_decoded(name), form_decoded(value)))
+    }
+    Params { all }
+}
+
+fn Params.first(p: Params, name: str) -> Option<str> {
+    for m in p.all { if m.0 == name { return .Some(m.1.clone()) } }
+    .None
+}
+
+pub fn home(query: str) -> str { if query.is_empty() { "/" } else { web.text.glue(["/?q=", web.text.form(query)]) } }
+
+pub fn title(id: str, season: Option<u32>, sources: Option<str>) -> str {
+    let query = ""
+    if season is .Some(n) { std.text.push(mut query, web.text.glue(["?season=", web.text.whole(n.to_u64())])) }
+    if sources is .Some(s) { std.text.push(mut query, web.text.glue([if season.is_none() { "?" } else { "&" }, "sources=", web.text.form(s)])) }
+    web.text.glue(["/title/", id, query])
+}
+
+/// `video` keeps its colons, so an episode reads as `/play/tt0903747:3:5`.
+pub fn play(video: str, source: Option<str>) -> str {
+    match source { .Some(s) => web.text.glue(["/play/", video, "?source=", web.text.form(s)]), .None => web.text.glue(["/play/", video]) }
+}
+
+pub fn torrents(query: str, everything: bool) -> str {
+    let all: Vec<str> = []
+    if !query.is_empty() { all.push(web.text.glue(["q=", web.text.form(query)])) }
+    if everything { all.push("all=1") }
+    if all.is_empty() { "/torrents" } else { web.text.glue(["/torrents?", core.text.join(all, "&")]) }
+}
+
+pub fn watch(target: str, file: Option<u32>) -> str {
+    let path = web.text.glue(["/watch/", web.text.encoded(target)])
+    match file { .Some(f) => web.text.glue([path, "?file=", web.text.whole(f.to_u64())]), .None => path }
+}
+
+test "addresses name their pages" {
+    assert parse("/", "") == Route.Home { query: "" }
+    assert parse("/", "?q=night+of%20the") == Route.Home { query: "night of the" }
+    assert parse("/title/tt0063350", "?season=2&sources=tt0063350:2:1") == Route.Title { id: "tt0063350", season: .Some(2), sources: .Some("tt0063350:2:1") }
+    assert parse("/title/tt0063350", "?season=x&sources=y") == Route.Title { id: "tt0063350", season: .None, sources: .None }
+    assert parse("/play/tt0903747:3:5", "?source=ab") == Route.Play { video: "tt0903747:3:5", source: .Some("ab") }
+    assert parse("/play/night", "") == Route.Missing
+    assert parse("/torrents", "?q=sintel&all=1") == Route.Torrents { query: "sintel", everything: true }
+    assert parse("/watch/magnet%3A%3Fxt=1", "?file=4") == Route.Watch { target: "magnet:?xt=1", file: .Some(4) }
+    assert parse("/watch/ab", "?file=abc") == Route.Watch { target: "ab", file: .None }
+    assert parse("/watch/ab", "?file=") == Route.Watch { target: "ab", file: .Some(0) }
+    assert parse("/watch/%zz", "") == Route.Watch { target: "%zz", file: .None }
+    assert parse("/downloads/", "") == Route.Downloads
+    assert parse("/devices/x", "") == Route.Missing
+}
+
+test "a page's address reads back as the page" {
+    assert parse("/watch/a%20b%2F(c)", "") == Route.Watch { target: "a b/(c)", file: .None }
+    assert watch("a b/(c)", .Some(3)) == "/watch/a%20b%2F(c)?file=3"
+    assert title("tt1", .Some(2), .Some("tt1:2:3")) == "/title/tt1?season=2&sources=tt1%3A2%3A3"
+    assert torrents("", true) == "/torrents?all=1"
+}

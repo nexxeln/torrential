@@ -1,0 +1,47 @@
+namespace web
+
+/// What is kept by name: a list of the names' hashes beside what they stand for. For a few hundred names at most, where a
+/// `Map` is no faster and brings far more code.
+pub struct Table<T> { priv names: Vec<u64> = [], priv values: Vec<T> = [] }
+
+fn Table.at<T>(t: Table<T>, name: str) -> Option<u64> { t.place(web.text.hash(name)) }
+
+fn Table.place<T>(t: Table<T>, own: u64) -> Option<u64> {
+    for i in 0..t.names.len() { if t.names[i] == own { return .Some(i) } }
+    .None
+}
+
+pub fn Table.has<T>(t: Table<T>, name: str) -> bool { t.at(name).is_some() }
+
+/// The same by the name's `web.text.hash`.
+pub fn Table.holds<T>(t: Table<T>, hash: u64) -> bool { t.place(hash).is_some() }
+
+pub fn Table.get<T>(t: Table<T>, name: str) -> Option<view T> from {t} { match t.at(name) { .Some(i) => .Some(t.values[i]), .None => .None } }
+
+pub fn Table.put<T>(mut t: Table<T>, name: str, move value: T) {
+    match t.at(name) {
+        .Some(i) => t.values[i] = value,
+        .None => {
+            t.names.push(web.text.hash(name))
+            t.values.push(value)
+        }
+    }
+}
+
+pub fn Table.drop<T>(mut t: Table<T>, name: str) {
+    if t.at(name) is .Some(i) {
+        let _ = t.names.try_remove(i)
+        let _ = t.values.try_remove(i)
+    }
+}
+
+test "a table keeps the last value of a name" {
+    let t = Table<u32> {}
+    t.put("a", 1)
+    t.put("b", 2)
+    t.put("a", 3)
+    assert t.get("a") is .Some(x) && x == 3
+    t.drop("a")
+    assert !t.has("a") && t.has("b")
+    assert t.get("b") is .Some(y) && y == 2
+}

@@ -1,0 +1,169 @@
+/// What a key press asks of the player.
+namespace web.keys
+
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Toggle,
+    SeekBy(f64),
+    /// A fraction of the video's length.
+    SeekTo(f64),
+    /// One of these is forward when `on`, and back otherwise.
+    Step { on: bool },
+    Chapter { on: bool },
+    File { on: bool },
+    VolumeBy(f64),
+    Mute,
+    SpeedBy(i64),
+    Fullscreen,
+    Subtitles,
+    /// Seconds later. Negative is earlier.
+    SubtitleDelay(f64),
+    Audio,
+    /// The list of other sources to switch to.
+    Sources,
+    Stats,
+    Shortcuts,
+    /// Shows the controls with focus on the timeline, for a remote that has no other way to reach them.
+    Controls,
+    /// Escape or a remote's Back: close what is open, or go back.
+    Leave,
+}
+
+/// A group of shortcuts, as the sheet behind `?` lists them: the keys and what they do, by turns.
+pub struct Group { pub title: str, pub keys: Vec<str> }
+
+pub fn shortcuts() -> Vec<Group> {
+    [
+        Group { title: "Playback", keys: [
+            "Space  K", "Play or pause",
+            "←  →", "Back or forward 5 seconds",
+            "J  L", "Back or forward 10 seconds",
+            "Shift ←  →", "Back or forward 30 seconds",
+            "0 – 9", "Jump to 0% – 90%",
+            "Home  End", "Jump to the start or the end",
+            ",  .", "One frame back or forward, while paused",
+            "<  >", "Slower or faster",
+            "Page Up  Page Down", "Previous or next chapter",
+            "P  N", "Previous or next video in the torrent",
+            "S", "Switch to another source",
+        ] },
+        Group { title: "Sound and subtitles", keys: [
+            "↑  ↓", "Volume up or down",
+            "M", "Mute",
+            "A", "Next audio track",
+            "C", "Subtitles on or off",
+            "G  H", "Subtitles 0.1 s earlier or later",
+            "Shift G  H", "Subtitles 0.5 s earlier or later",
+        ] },
+        Group { title: "Window", keys: [
+            "F", "Fullscreen",
+            "I", "Playback details",
+            "?", "This list",
+            "Esc", "Close, or go back",
+        ] },
+    ]
+}
+
+/// A key press, and where it landed.
+pub struct Press {
+    pub key: str
+    pub code: str = ""
+    pub key_code: u32 = 0
+    pub shift: bool = false
+    /// Command, Control, or Alt is held, which makes it the browser's.
+    pub held: bool = false
+    /// It landed in a text field, where Backspace deletes.
+    pub in_text: bool = false
+    /// It landed in a menu or a form control, which use arrows, Home, End, and typing themselves.
+    pub in_control: bool = false
+    /// It landed on a button or a link.
+    pub on_button: bool = false
+}
+
+pub fn Press.of(event: web.js.Val) -> Press needs { web.js.Js } {
+    let target = event.get("target")
+    let inside = target.get("closest").exists()
+    Press {
+        key: event.get("key").to_text(),
+        code: event.get("code").to_text(),
+        key_code: event.get_number("keyCode").to_u32(),
+        shift: event.get("shiftKey").truthy(),
+        held: event.get("metaKey").truthy() || event.get("ctrlKey").truthy() || event.get("altKey").truthy(),
+        in_text: inside && target.within("input, textarea, [contenteditable]"),
+        in_control: inside && target.within("[role=menu], input, select, textarea, [contenteditable]"),
+        on_button: inside && target.within("button, a"),
+    }
+}
+
+/// Back on a remote: LG webOS sends key code 461, and Samsung Tizen 10009. Escape on any device, and on a
+/// TV also Backspace outside a text field.
+pub fn Press.is_back(p: Press) -> bool needs { web.Browser } {
+    p.key == "Escape" || p.key == "GoBack" || p.key_code == 461 || p.key_code == 10009 || p.key == "Backspace" && web.Browser.tv() && !p.in_text
+}
+
+fn letter(b: u8, shift: bool) -> Option<Command> {
+    match b {
+        'k' => .Some(.Toggle),
+        'j' => .Some(.SeekBy(-10.0)),
+        'l' => .Some(.SeekBy(10.0)),
+        'm' => .Some(.Mute),
+        'f' => .Some(.Fullscreen),
+        'c' => .Some(.Subtitles),
+        'a' => .Some(.Audio),
+        'i' => .Some(.Stats),
+        's' => .Some(.Sources),
+        'n' => .Some(.File { on: true }),
+        'p' => .Some(.File { on: false }),
+        'g' => .Some(.SubtitleDelay(if shift { -0.5 } else { -0.1 })),
+        'h' => .Some(.SubtitleDelay(if shift { 0.5 } else { 0.1 })),
+        _ => .None,
+    }
+}
+
+fn named(key: str, shift: bool) -> Option<Command> {
+    match key {
+        " " => .Some(.Toggle),
+        "ArrowLeft" => .Some(.SeekBy(if shift { -30.0 } else { -5.0 })),
+        "ArrowRight" => .Some(.SeekBy(if shift { 30.0 } else { 5.0 })),
+        "ArrowUp" => .Some(.VolumeBy(0.05)),
+        "ArrowDown" => .Some(.VolumeBy(-0.05)),
+        "Home" => .Some(.SeekTo(0.0)),
+        "End" => .Some(.SeekTo(1.0)),
+        "PageUp" => .Some(.Chapter { on: false }),
+        "PageDown" => .Some(.Chapter { on: true }),
+        "," => .Some(.Step { on: false }),
+        "." => .Some(.Step { on: true }),
+        "<" => .Some(.SpeedBy(-1)),
+        ">" => .Some(.SpeedBy(1)),
+        "?" => .Some(.Shortcuts),
+        _ => .None,
+    }
+}
+
+/// The command for a key press, or None when the key belongs to the control that has focus. Symbols are
+/// read as typed, wherever the layout puts them. Letters and digits fall back to the key's position, so
+/// they work on layouts that type other scripts or need Shift for digits.
+pub fn command(p: Press) -> Option<Command> needs { web.Browser } {
+    if p.held { return .None }
+    if p.is_back() { return .Some(.Leave) }
+    if p.in_control || (p.key == " " || p.key == "Enter") && p.on_button { return .None }
+    // On a TV, Enter plays or pauses, and Up and Down bring up the controls, since the TV's own remote
+    // sets the volume.
+    if web.Browser.tv() {
+        match p.key {
+            "Enter" => return .Some(.Toggle),
+            "ArrowUp" | "ArrowDown" => return .Some(.Controls),
+            _ => {}
+        }
+    }
+    let one = std.text.char_count(p.key) == 1 && p.key.len() < 4
+    let typed: u8 = if p.key.len() == 1 { std.text.ascii_lower(std.text.byte(p.key, 0)) } else { 0 }
+    let placed: u8 = if !p.code.is_empty() { std.text.byte(p.code, p.code.len() - 1) } else { 0 }
+    let digit: u8 = if web.text.is_digit(typed) { typed }
+        else if !p.shift && p.code.len() == 6 && p.code.starts_with("Digit") && web.text.is_digit(placed) && one && named(p.key, false).is_none() { placed }
+        else { 0 }
+    if digit != 0 { return .Some(.SeekTo((digit - '0').to_f64() / 10.0)) }
+    if typed >= 'a' && typed <= 'z' { return letter(typed, p.shift) }
+    if p.code.len() == 4 && p.code.starts_with("Key") && placed >= 'A' && placed <= 'Z' && one { return letter(placed + 32, p.shift) }
+    named(p.key, p.shift)
+}

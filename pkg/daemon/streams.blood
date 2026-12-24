@@ -1,0 +1,203 @@
+/// The downloads someone is streaming now, and how fast the other downloads may go meanwhile.
+namespace daemon
+
+/// A film with less than this on disk ahead of its player holds the other downloads back. It gives the line time to turn
+/// toward the film before the player runs out.
+const HOLD_UNDER: u64 = 60 * SECOND
+/// Once every film being watched has this much on disk ahead of its player, the other downloads go. A film let go at this lead
+/// drains for a minute before it holds them back again, so the caps change at most about once a minute. Its peers take up to
+/// half a minute to come back once the others are held again, which `HOLD_UNDER` leaves room for.
+const FREE_OVER: u64 = 120 * SECOND
+/// A film whose players have taken nothing and asked for nothing for this long is paused, and holds nothing back.
+const IDLE: u64 = 60 * SECOND
+/// What a held-back download may take, so its peers stay connected.
+const TRICKLE: u32 = 65_536
+/// How long a film whose runtime is unknown is taken to play. Most films run longer, so their lead is counted short and the
+/// other downloads wait longer rather than less.
+const GUESSED_RUNTIME: u64 = 2700 * SECOND
+/// How often the other downloads' limits follow the films, and each lead is measured.
+const DECIDE_EVERY: u64 = SECOND
+/// A film on disk all the way to its end plays on for good.
+const FOR_GOOD: u64 = std.u64.MAX
+
+/// What a player does with one answer's bytes.
+@derive(Copy, Eq, Show)
+enum Taking {
+    /// Nothing reads through the lease yet. Nothing ever reads through a cast's.
+    Nothing,
+    /// The player waits for the engine to write the bytes it asked for.
+    Waiting,
+    /// The answer has handed the player bytes it has yet to take, since then.
+    Since(u64),
+}
+
+/// How far one answer has got through the file it sends a player.
+@derive(Copy, Eq, Show)
+struct Reading {
+    /// The next byte the answer sends.
+    at: u64 = 0
+    taking: Taking = .Nothing
+    /// How long the film on disk after `at` plays, once measured.
+    lead: Option<u64> = .None
+}
+
+/// When the player last took bytes or asked for more, once it has.
+fn Reading.read_at(r: Reading, now: u64) -> Option<u64> { match r.taking { .Nothing => .None, .Waiting => .Some(now), .Since(since) => .Some(since) } }
+
+/// Whether the player has taken bytes or asked for more within `IDLE`.
+fn Reading.reading(r: Reading, now: u64) -> bool { match r.read_at(now) { .Some(at) => less(now, at) < IDLE, .None => false } }
+
+/// Everyone streaming a download, each from their request for its bytes until the answer ends. Each lease also counts as
+/// playing, which holds off an update's switch.
+pub struct Leases { state: std.sync.Mutex<LeaseBook> }
+
+struct LeaseBook {
+    next: u64 = 1
+    open: Vec<Lease> = []
+    /// When a player last read each download through an answer that has ended.
+    ended: std.BTreeMap<core.TorrentId, u64> = std.BTreeMap.new()
+    /// The downloads whose last stream has not closed, or closed without `closed` having said so.
+    known: std.BTreeSet<core.TorrentId> = std.BTreeSet.new()
+}
+
+struct Lease { number: u64, id: core.TorrentId, reading: Reading }
+
+pub fn Leases.new() -> Leases { Leases { state: std.sync.Mutex.new<LeaseBook>(LeaseBook {}) } }
+
+pub fn Leases.close(move l: Leases) { let Leases { state } = l; let _ = std.sync.Mutex.into_inner(move state) }
+
+fn Leases.add(l: Leases, id: core.TorrentId) -> u64 {
+    l.state.with { mut s =>
+        let number = s.next
+        s.next += 1
+        s.open.push(Lease { number, id, reading: Reading {} })
+        let _ = s.known.insert(id)
+        number
+    }
+}
+
+/// The answer that holds lease `number` has ended.
+fn Leases.drop(l: Leases, number: u64, now: u64) {
+    l.state.with { mut s =>
+        for lease in s.open {
+            if lease.number != number { continue }
+            if lease.reading.read_at(now) is .Some(at) { s.ended.insert(lease.id, std.num.max<u64>(at, s.ended.get_cloned(lease.id) ?? 0)) }
+        }
+        s.open.retain({ x => x.number != number })
+    }
+}
+
+/// The answer of lease `number` waits for the engine to write the bytes at `at`.
+pub fn Leases.waiting(l: Leases, number: u64, at: u64) { l.set(number, at, .Waiting) }
+
+/// The answer of lease `number` hands the player the bytes at `at`.
+pub fn Leases.writing(l: Leases, number: u64, at: u64, now: u64) { l.set(number, at, .Since(now)) }
+
+fn Leases.set(l: Leases, number: u64, at: u64, taking: Taking) {
+    l.state.with { mut s => for i in 0..s.open.len() { if s.open[i].number == number { s.open[i].reading.at = at; s.open[i].reading.taking = taking } } }
+}
+
+fn Leases.led(l: Leases, number: u64, lead: u64) {
+    l.state.with { mut s => for i in 0..s.open.len() { if s.open[i].number == number { s.open[i].reading.lead = .Some(lead) } } }
+}
+
+fn Leases.at(l: Leases, number: u64) -> u64 {
+    l.state.with { mut s => let at: u64 = 0; for x in s.open { if x.number == number { at = x.reading.at } }; at }
+}
+
+/// Whether no one streams, and no one did since `closed` and `forget` last ran.
+fn Leases.is_empty(l: Leases) -> bool { l.state.with { mut s => s.open.is_empty() && s.ended.is_empty() && s.known.is_empty() } }
+
+/// The downloads someone streams now.
+fn Leases.streamed(l: Leases) -> std.BTreeSet<core.TorrentId> {
+    l.state.with { mut s => let out: std.BTreeSet<core.TorrentId> = std.BTreeSet.new(); for x in s.open { let _ = out.insert(x.id) }; out }
+}
+
+/// The downloads whose last stream closed since this was last asked, which it forgets.
+fn Leases.closed(l: Leases) -> Vec<core.TorrentId> {
+    let open = l.streamed()
+    l.state.with { mut s =>
+        let closed: Vec<core.TorrentId> = [id for id in s.known.to_vec_cloned() if !open.contains(id)]
+        for id in closed { let _ = s.known.remove(id) }
+        closed
+    }
+}
+
+/// How far `id` runs ahead of the players watching it, if anyone is.
+fn Leases.lead(l: Leases, id: core.TorrentId, now: u64) -> Option<u64> {
+    l.state.with { mut s =>
+        let readings: Vec<Reading> = []
+        for x in s.open { if x.id == id { readings.push(x.reading) } }
+        watched(readings, s.ended.get_cloned(id), now)
+    }
+}
+
+/// Forgets when a player last read each download that no one has read for `IDLE`.
+fn Leases.forget(l: Leases, now: u64) {
+    l.state.with { mut s => for e in s.ended.entries_cloned() { if less(now, e.1) >= IDLE { let _ = s.ended.remove(e.0) } } }
+}
+
+/// Measures how far the film on disk runs ahead of lease `number`, whose answer sends file `file` of `id`. `runtime` is how
+/// long the file plays in nanoseconds, once something has read it. An answer does this at once and then each second.
+pub fn Leases.measure(l: Leases, number: u64, hub: Hub, id: core.TorrentId, file: u32, size: u64, runtime: Option<u64>) {
+    let at = l.at(number)
+    let rate = bitrate(size, runtime)
+    let window = std.num.min<u64>(rate.saturating_mul(FREE_OVER / SECOND), less(size, at))
+    let measured: u64 = match (try hub.ask_engine(.Written { id, file, offset: at, length: window, runs: (FREE_OVER / SECOND).to_u32() })) {
+        .Ok(.Runs(runs)) => lead(runs, window, rate, at + window == size),
+        // The engine lets go of a download once it is done, and has nothing past the end.
+        _ => FOR_GOOD,
+    }
+    l.led(number, measured)
+}
+
+/// Bytes of a file of `size` bytes that play each second, as if it played evenly for `runtime`.
+fn bitrate(size: u64, runtime: Option<u64>) -> u64 {
+    let ns = runtime ?? 0
+    let secs = (if ns == 0 { GUESSED_RUNTIME } else { ns }).to_f64() / 1e9
+    std.num.max<u64>((size.to_f64() / secs).to_u64(), 1)
+}
+
+/// How long the film on disk after a reader plays at `rate` bytes a second, from how much of each of the equal runs of the
+/// `window` bytes after the reader is on disk.
+fn lead(runs: Vec<core.Slice>, window: u64, rate: u64, to_the_end: bool) -> u64 {
+    let on_disk: u64 = 0
+    while on_disk < runs.len() && runs[on_disk].is_complete() { on_disk += 1 }
+    if on_disk == runs.len() && to_the_end { return FOR_GOOD }
+    let bytes = if runs.is_empty() { 0 } else { window * on_disk / runs.len() }
+    (bytes.to_f64() / rate.to_f64() * 1e9).to_u64()
+}
+
+/// How the other downloads stand toward the films being watched.
+@derive(Copy, Eq, Show)
+enum Others {
+    /// They go as fast as they can.
+    Free,
+    /// They trickle, so the films being watched have the line.
+    Held,
+}
+
+/// How the other downloads stand, from how they stood and how far each film being watched runs ahead of its players. A lead
+/// between the two marks leaves them as they were.
+fn decide(before: Others, leads: Vec<u64>) -> Others {
+    let after: Others = .Free
+    for lead in leads {
+        if lead < HOLD_UNDER { return .Held }
+        if lead < FREE_OVER { after = before }
+    }
+    after
+}
+
+/// How far a download runs ahead of the players watching it, if anyone is. It is watched from a player's first read until its
+/// players have been idle for `IDLE`, through the gap between one answer and the next, like the one between ffprobe's read and
+/// the player's. While no answer reading it has measured its lead, it counts as behind. `ended` is when a player last read it
+/// through an answer that has ended. A cast's lease, which nothing reads through, does not count, so a paused cast's download
+/// is held back like any other.
+fn watched(readings: Vec<Reading>, ended: Option<u64>, now: u64) -> Option<u64> {
+    let last = ended
+    for r in readings { if r.read_at(now) is .Some(at) { last = .Some(std.num.max<u64>(at, last ?? 0)) } }
+    match last { .Some(at) => if less(now, at) >= IDLE { return .None }, .None => return .None }
+    let least: Option<u64> = .None
+    for r in readings { if r.reading(now) { if r.lead is .Some(lead) { least = .Some(std.num.min<u64>(lead, least ?? lead)) } } }
+    .Some(least ?? 0)
+}

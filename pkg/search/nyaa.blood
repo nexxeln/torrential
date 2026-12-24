@@ -1,0 +1,45 @@
+/// Nyaa's RSS feed, with seeders and a trusted mark in the `nyaa:` namespace.
+namespace search.nyaa
+
+/// The trackers nyaa.si puts in its own magnet links.
+const TRACKERS: [str; 5] = [
+    "http://nyaa.tracker.wf:7777/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+]
+
+/// DDoS-Guard sometimes answers 200 with an empty body; that is a failure, not zero results.
+pub fn parse(body: [u8]) -> Vec<search.Observation> fails { search.Unread } {
+    let empty = true
+    for b in body { if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != 12 { empty = false } }
+    if empty { fail search.Unread { why: "empty body" } }
+    let trackers: Vec<str> = []
+    for t in TRACKERS { if search.tracker(t) is .Some(url) { trackers.push(url) } }
+    let out: Vec<search.Observation> = []
+    for item in search.rss.items(body)? { if observation(item, trackers) is .Some(o) { out.push(o) } }
+    out
+}
+
+fn observation(item: search.rss.Item, trackers: Vec<str>) -> Option<search.Observation> {
+    let hash = search.infohash(item.get("infoHash") ?? return .None) ?? return .None
+    let torrent_url: Option<str> = match item.get("link") { .Some(l) => search.web_url(l), .None => .None }
+    let o = search.Observation.new(.Hash { hash, torrent_url }, item.get("title") ?? return .None) ?? return .None
+    o.flag(.Trusted, (item.get("trusted") ?? "") == "Yes")
+    o.peers = search.Peers.new(count(item, "seeders"), count(item, "leechers"))
+    o.size = match item.get("size") { .Some(s) => core.units.parse_size(s), .None => .None }
+    o.published = match item.get("pubDate") { .Some(d) => search.dates.rfc2822(d), .None => .None }
+    o.category = match item.get("categoryId") { .Some(c) => .Some(category(c)), .None => .None }
+    o.trackers = trackers.clone()
+    o.info_url = match item.get("guid") { .Some(g) => search.web_url(g), .None => .None }
+    .Some(o)
+}
+
+fn count(item: search.rss.Item, field: str) -> Option<u32> { match item.get(field) { .Some(n) => search.count(n), .None => .None } }
+
+fn category(id: str) -> core.Category {
+    let id = search.trim(id)
+    if id == "6_2" { return .Game }
+    match core.text.split(id, "_")[0] { "1" | "4" => .Video, "2" => .Audio, "3" => .Book, "6" => .Software, _ => .Other }
+}

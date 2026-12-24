@@ -1,0 +1,145 @@
+/// The UI over a terminal and an engine of the test's own.
+namespace tui
+
+/// What the terminal of a test was told, and what a person does at it.
+struct Desk {
+    /// The keys to type, each once the screen has shown the words before it since the last.
+    steps: Vec<(str, str)>
+    /// Everything written, and how much of it came before the last key.
+    written: str = ""
+    seen: u64 = 0
+    entered: bool = false
+    left: bool = false
+    /// Whether the cursor was shown again, after that.
+    cursor: bool = false
+    /// Waits that brought nothing. A test that never ends has thousands.
+    idle: u64 = 0
+    asked: Vec<str> = []
+    ended: str = ""
+}
+
+fn told(desk: std.sync.Shared<std.sync.Mutex<Desk>>, what: str) { std.sync.Shared.with_mutex(desk, { mut d => d.asked.push(what.clone()) }) }
+
+fn next_keys(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Option<str> {
+    std.sync.Shared.with_mutex(desk, { mut d =>
+        if d.steps.is_empty() { Option<str>.None } else if d.written[d.seen..d.written.len()].contains(d.steps[0].0) {
+            Option<str>.Some(d.steps[0].1.clone())
+        } else { Option<str>.None }
+    })
+}
+
+layer Terminal.Desk(desk: std.sync.Shared<std.sync.Mutex<Desk>>): tui.term.Terminal needs { std.sys.Clock } {
+    fn enter() -> tui.term.Tty fails { std.os.Errno } {
+        std.sync.Shared.with_mutex(desk, { mut d => d.entered = true })
+        tui.term.Tty {}
+    }
+    fn size(tty: tui.term.Tty) -> (u16, u16) fails { std.os.Errno } { (100, 30) }
+    fn wait(tty: tui.term.Tty, keys: bool, timeout: Option<u64>) -> tui.term.Woke fails { std.os.Errno } {
+        if next_keys(desk).is_some() { return tui.term.Woke { input: true } }
+        if timeout == Option.Some(0) { return tui.term.Woke {} }
+        // Told by the clock, since a sleep of 1 ms takes several on macOS.
+        let from = std.sys.Clock.now()
+        std.sys.Clock.sleep(std.time.millis(1))
+        let idle = std.sync.Shared.with_mutex(desk, { mut d => d.idle += std.sys.Clock.now() - from; d.idle })
+        if idle > 5_000_000_000 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+        tui.term.Woke {}
+    }
+    fn read(tty: tui.term.Tty, mut into: [u8]) -> u64 {
+        let keys = next_keys(desk) ?? ""
+        for i in 0..keys.len() { into[i] = std.text.byte(keys, i) }
+        std.sync.Shared.with_mutex(desk, { mut d => let _ = try d.steps.remove(0); d.seen = d.written.len() })
+        keys.len()
+    }
+    fn write(tty: tui.term.Tty, bytes: [u8]) fails { std.os.Errno } {
+        let text = std.text.from_utf8_lossy(bytes)
+        std.sync.Shared.with_mutex(desk, { mut d => d.written = "${d.written}$text" })
+    }
+    fn leave(tty: tui.term.Tty) fails { std.os.Errno } { std.sync.Shared.with_mutex(desk, { mut d => d.left = true }) }
+    fn show_cursor(tty: tui.term.Tty) fails { std.os.Errno } { std.sync.Shared.with_mutex(desk, { mut d => d.cursor = d.left }) }
+    fn copy(text: str) -> bool { false }
+}
+
+/// An engine with the downloads of `jobs`, which never closes the connection by itself.
+layer Backend.Desk(desk: std.sync.Shared<std.sync.Mutex<Desk>>, newer: Option<str>): Backend needs { std.tasks.Tasks } {
+    fn search(query: core.SearchQuery, partial: |core.SearchResult, Vec<str>| -> ()) -> core.SearchResult fails { core.Error } {
+        told(desk, "search ${query.text}")
+        partial(tui.partial(), pending_sources())
+        result(night(), final_sources())
+    }
+    fn files(reference: str) -> core.FilesReply fails { core.Error } { dvd_files() }
+    fn get(reference: str, files: Option<Vec<str>>) -> core.GetReply fails { core.Error } { started_reply(jobs()[0]) }
+    fn play(reference: str) -> str fails { core.Error } { "mpv" }
+    fn pause(id: str) -> Vec<core.Change> fails { core.Error } { told(desk, "pause $id"); [] }
+    fn resume(id: str) -> Vec<core.Change> fails { core.Error } { told(desk, "resume $id"); [] }
+    fn remove(id: str) -> Vec<core.Change> fails { core.Error } { [] }
+    fn verify(id: str) -> Vec<core.Change> fails { core.Error } { [] }
+    fn watch(event: |core.Event| -> ()) fails { core.Error } {
+        event(.Snapshot { jobs: jobs() })
+        let _ = try std.tasks.sleep(std.time.seconds(60))
+    }
+    fn free_space() -> Option<u64> { .None }
+    fn preferences() -> core.Preferences fails { core.Error } { core.Preferences {} }
+    fn machine() -> Option<core.Machine> { .Some(mac()) }
+    fn save_preferences(edit: Edit) -> core.Preferences fails { core.Error } { edit.to.clone() }
+    fn newer_version() -> Option<str> { newer.clone() }
+    fn upgrade() -> Option<str> fails { core.Error } { .Some("0.9.0") }
+    fn open(folder: str) fails { core.Error } { told(desk, "open $folder") }
+    fn home() -> core.Home fails { core.Error } { tui.home() }
+    fn titles(words: str) -> Vec<core.TitleCard> fails { core.Error } { found() }
+    fn title(id: core.TitleId) -> core.TitlePage fails { core.Error } { night_page(.None) }
+    fn play_title(video: core.VideoRef, step: |core.AttemptEvent| -> ()) -> (str, core.TitlePlayed) fails { core.Error } {
+        ("mpv", played("Night of the Living Dead (1968)", "tt0063350", .None))
+    }
+}
+
+layer Ending.Desk(desk: std.sync.Shared<std.sync.Mutex<Desk>>): Ending {
+    fn ended(how: Result<Exit, str>) {
+        std.sync.Shared.with_mutex(desk, { mut d => d.ended = "${if d.left && d.cursor { "restored" } else { "raw" }} ${match how { .Ok(exit) => "$exit", .Err(e) => e }}" })
+    }
+}
+
+fn taken(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Desk {
+    let d = std.sync.Shared.with_mutex(desk, { mut d => d.clone() })
+    std.sync.Shared.release_mutex(move desk)
+    d
+}
+
+/// Runs the UI while `steps` are done at it, and answers what happened.
+fn played_out(steps: Vec<(str, str)>, newer: Option<str>) -> Desk needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, tui.term.Bell } {
+    let desk = std.sync.Shared.new_mutex<Desk>(Desk { steps: steps.clone() })
+    provide { Terminal.Desk(desk), Backend.Desk(desk, newer), Ending.Desk(desk) } { run(.NoColor, .Some("/Users/ada")) }
+    taken(move desk)
+}
+
+test "runs until the person quits, and says what goes on" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks, tui.term.Bell } {
+        let d = played_out([("continue", "d"), ("stackexchange", "/"), ("search", "night"), ("night", "\r"), ("colorized", "\x03")], .None)
+        assert d.ended == "restored Exit.Quit"
+        assert d.asked == ["search night"]
+        assert std.sys.Stdio.Capture.stdout_text()? == "1 download continues in the background.\n"
+    }
+}
+
+test "starts the new version once an update is installed" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks, tui.term.Bell } {
+        let d = played_out([("0.9.0", "U"), ("restart", "q")], .Some("0.9.0"))
+        assert d.ended == "restored Exit.Restart"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "a terminal that fails ends the UI with what the system said" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tui.term.Bell } {
+        let d = played_out([("no such words", "q")], .None)
+        assert d.ended == "restored Operation timed out (os error ${std.os.ETIMEDOUT})"
+    }
+}
+
+test "copies through the terminal" {
+    provide { std.sys.Host } {
+        let desk = std.sync.Shared.new_mutex<Desk>(Desk { steps: [] })
+        for text in ["path", "pa", "p"] { provide { Terminal.Desk(desk) } { copy(tui.term.Tty {}, text) } }
+        let d = taken(move desk)
+        assert d.written == "\x1b]52;c;cGF0aA==\x07\x1b]52;c;cGE=\x07\x1b]52;c;cA==\x07"
+    }
+}

@@ -7,3 +7,7 @@
 /web/node_modules
 /web/dist
 /image
+
+# Blood build state
+.blood/
+/pkg/assets/built

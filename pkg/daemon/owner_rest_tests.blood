@@ -1,0 +1,60 @@
+/// When the owner has nothing to do until a letter comes.
+namespace daemon
+
+/// The rows `o.rests()` has to answer, as the engine goes from its start to rest and back.
+fn case_rest(root: str) needs { Rigged } fails { core.Error } {
+    let asks: std.sync.Channel<Asked> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move asks)
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move answers)
+    let hub: std.sync.Shared<Hub> = std.sync.Shared.new(Hub.new())
+    defer std.sync.Shared.release_with(move hub, { move h => h.close() })
+    let conns = Connections.new(Db.connect("$root/state.db")?)?
+    defer conns.close()
+    let o = Owner.new(hub.share(), conns, Reach.new(asks, answers, ["$root/plays"]), rig_config(root, Setting {}))?
+    defer o.close()
+    expect(!o.rests())
+    o.tick()
+    expect(o.rests())
+
+    // Each letter is followed by a whole round of what comes with time.
+    let film = made(1, "film", [("film.mkv", GI)])
+    o.receive(.Command(.LetGo { id: film.info_hash.id() }))
+    expect(!o.rests())
+    nap(1010)
+    o.tick()
+    expect(o.rests())
+
+    let entry = JobEntry.new(stored_job(1), .None, .Absent)
+    entry.record.intent = .Paused
+    o.enter(entry)
+    expect(o.rests())
+    let id = entry.record.id
+    let i = o.index(id)
+    o.jobs[i].record.intent = .Running
+    expect(!o.rests())
+    o.jobs[i].record.intent = .Paused
+    o.jobs[i].observed = .InEngine(.Pausing)
+    expect(!o.rests())
+    o.jobs[i].observed = .InEngine(.Paused)
+    expect(o.rests())
+
+    // Someone streams it, and then no one does, which the next round notes.
+    let lease: u64 = o.hub.with { h => h.leases.add(id) }
+    expect(!o.rests())
+    o.hub.with { h => h.leases.drop(lease, 0) }
+    expect(!o.rests())
+    nap(1010)
+    o.tick()
+    expect(o.rests())
+
+    // A folder that has not answered.
+    let _ = o.reach.reach("$root/elsewhere")
+    expect(!o.rests())
+}
+
+test "the owner rests only when nothing it has to do comes with time" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, _swarm => case_rest(root)? })? }
+    }
+}

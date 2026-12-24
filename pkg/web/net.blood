@@ -1,0 +1,151 @@
+/// Requests to the engine and what comes back: a whole answer, or a stream of text.
+namespace web.net
+
+/// How a request's answer is wanted.
+@derive(Copy, Eq)
+pub enum As {
+    /// All of it at once.
+    Whole,
+    /// A `.Text` for each line of the body that is not blank, then `.End`. One the engine refused comes whole.
+    Lines,
+    /// A `.Text` for each piece of text as it arrives, then `.End`.
+    Pieces,
+}
+
+struct Request {
+    id: u32
+    /// The page that asked, whose requests end with it. 0 outlives every page.
+    scope: u32
+    on: web.Msg
+    abort: web.js.Val
+    slot: u32
+    status: u64
+    want: As
+    stays: bool
+    /// Reads the body of a stream.
+    reader: web.js.Val = web.js.UNDEFINED
+    /// The start of a line whose end has not arrived.
+    rest: str = ""
+}
+
+pub struct Net { requests: Vec<Request>, next: u32 }
+
+/// Where a request is: its response arrived, its body did, a piece of it did, or something failed.
+@derive(Copy)
+pub enum Stage { Answered, Read, Piece, Broken }
+
+pub fn Net.new() -> Net { Net { requests: [], next: 1 } }
+
+/// What to ask, and how.
+pub struct Ask {
+    pub path: str
+    /// JSON to post. Empty asks with GET.
+    pub body: str = ""
+    pub want: As = .Whole
+    pub scope: u32 = 0
+    /// Goes on after the page is gone.
+    pub keepalive: bool = false
+    /// A refusal for want of pairing stays with this request, and the page stays where it is.
+    pub stays: bool = false
+}
+
+/// Asks the engine. `on` hears each `Reply`. Answers a number that `stop` takes.
+pub fn Net.send(mut n: Net, mut slots: web.dom.Slots, ask: Ask, move on: web.Msg) -> u32 needs { web.js.Js } {
+    let id = n.next
+    n.next += 1
+    let abort = web.js.GLOBAL.get("AbortController").make([]).keep()
+    let options = web.js.object([("signal", abort.get("signal"))])
+    if !ask.body.is_empty() {
+        options.set_text("method", "POST")
+        options.set("headers", web.js.object([("content-type", web.js.text("application/json"))]))
+        options.set_text("body", ask.body)
+    }
+    if ask.keepalive { options.set("keepalive", web.js.TRUE) }
+    let promise = web.js.GLOBAL.call("fetch", [web.js.text(ask.path), options])
+    let slot = slots.settle(promise, .Net { id, stage: .Answered }, .Net { id, stage: .Broken })
+    n.requests.push(Request { id, scope: ask.scope, on, abort, slot, status: 0, want: ask.want, stays: ask.stays })
+    id
+}
+
+/// What a request moved on to: the messages for whoever asked, each with its reply.
+pub fn Net.step(mut n: Net, mut slots: web.dom.Slots, id: u32, stage: Stage, value: web.js.Val) -> Vec<(web.Msg, web.api.Reply)> needs { web.js.Js } {
+    let at = match n.requests.find_index({ r => r.id == id }) { .Some(at) => at, .None => return [] }
+    let out: Vec<(web.Msg, web.api.Reply)> = []
+    let on = n.requests[at].on.clone()
+    match stage {
+        .Answered => {
+            let status = value.get_number("status").to_u64()
+            n.requests[at].status = status
+            if n.requests[at].want != As.Whole && status >= 200 && status < 300 && value.get("body").exists() {
+                let decoder = web.js.GLOBAL.get("TextDecoderStream").make([])
+                n.requests[at].reader = value.get("body").call("pipeThrough", [decoder]).call("getReader", []).keep()
+                n.requests[at].slot = n.pull(mut slots, at)
+            } else {
+                n.requests[at].slot = slots.settle(value.call("text", []), .Net { id, stage: .Read }, .Net { id, stage: .Broken })
+            }
+            return out
+        }
+        .Piece => {
+            if !value.get("done").truthy() {
+                let text = value.get("value").to_text()
+                n.requests[at].slot = n.pull(mut slots, at)
+                if n.requests[at].want == As.Pieces {
+                    out.push((on, .Text(text)))
+                    return out
+                }
+                std.text.push(mut n.requests[at].rest, text)
+                let from: u64 = 0
+                loop {
+                    let end = std.text.find_from(n.requests[at].rest, "\n", from) ?? n.requests[at].rest.len()
+                    if end >= n.requests[at].rest.len() { break }
+                    let line = web.text.trim(n.requests[at].rest[from..end])
+                    if !line.is_empty() { out.push((on.clone(), .Text(line))) }
+                    from = end + 1
+                }
+                if from > 0 {
+                    let rest = n.requests[at].rest[from..n.requests[at].rest.len()].clone()
+                    n.requests[at].rest = rest
+                }
+                return out
+            }
+            out.push((on, .End))
+        }
+        .Read => out.push((on, if n.requests[at].stays { .Broken } else { .Answer { status: n.requests[at].status, body: value.to_text() } })),
+        .Broken => out.push((on, .Broken)),
+    }
+    if n.requests.try_remove(at) is .Some(r) { r.close() }
+    out
+}
+
+fn Net.pull(n: Net, mut slots: web.dom.Slots, at: u64) -> u32 needs { web.js.Js } {
+    let r = n.requests[at]
+    slots.settle(r.reader.call("read", []), .Net { id: r.id, stage: .Piece }, .Net { id: r.id, stage: .Broken })
+}
+
+fn Request.close(r: Request) needs { web.js.Js } {
+    if r.reader.exists() { r.reader.release() }
+    r.abort.release()
+}
+
+fn Net.end(mut n: Net, mut slots: web.dom.Slots, at: u64) needs { web.js.Js } {
+    if n.requests.try_remove(at) is .Some(r) {
+        slots.drop(r.slot)
+        // A stream left early hangs up, so the engine stops what it was for.
+        let _ = r.abort.call("abort", [])
+        r.close()
+    }
+}
+
+/// Leaves a request. Nothing hears of it again.
+pub fn Net.stop(mut n: Net, mut slots: web.dom.Slots, id: u32) needs { web.js.Js } {
+    if n.requests.find_index({ r => r.id == id }) is .Some(at) { n.end(mut slots, at) }
+}
+
+/// Leaves every request of a page.
+pub fn Net.leave(mut n: Net, mut slots: web.dom.Slots, scope: u32) needs { web.js.Js } {
+    let at = n.requests.len()
+    while at > 0 {
+        at -= 1
+        if n.requests[at].scope == scope { n.end(mut slots, at) }
+    }
+}

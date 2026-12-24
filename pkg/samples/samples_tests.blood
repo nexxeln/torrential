@@ -1,0 +1,26 @@
+/// The names and cuts of recorded fixtures, and the arguments of the programs.
+namespace samples
+
+test "a fixture is named after its path, its query and what it holds" {
+    for (url, body, name) in [
+        ("https://apibay.org/q.php?q=ubuntu", "[{}]", "q.php-big-buck-bunny.json"), ("https://nyaa.si/?page=rss", "<?xml version=\"1.0\"?>", "index-big-buck-bunny.xml"),
+        ("https://example.org/a/b.torrent", "d8:announce", "a-b.torrent"), ("https://example.org/get/torrent/7", "d8:announce", "get-torrent-7.torrent"),
+        ("https://example.org/", "  <HTML>", "index.html"), ("https://example.org/feed", "<RSS>", "feed.xml"),
+    ] { assert samples.record.file_name(url, "Big Buck, Bunny", std.bytes.of_str(body)) == name }
+}
+
+test "a long feed is cut after 40 items and stays a feed" {
+    let whole = "<?xml?><rss><channel>${std.text.repeat("<item>x</item>", 40)}</channel></rss>"
+    assert samples.record.trim_rss(std.bytes.of_str(whole)) == std.bytes.of_str(whole)
+    let long = "<?xml?><rss><channel>${std.text.repeat("<item>x</item>", 41)}</channel></rss>"
+    assert samples.record.trim_rss(std.bytes.of_str(long)) == std.bytes.of_str("<?xml?><rss><channel>${std.text.repeat("<item>x</item>", 40)}\n</channel>\n</rss>\n")
+    assert samples.record.trim_rss(b"plain") == std.bytes.of_str("plain")
+}
+
+test "the flags name a screen and languages" {
+    let read: (core.VideoRef, core.Profile) = samples.title_sources.wanted_of(["tt1727587", "--screen", "2160p", "--language", "en", "--prefer", "hi"]) ?? (core.VideoRef.parse("tt0000001")?, core.Profile {})
+    assert read.0.text() == "tt1727587"
+    assert read.1.preferences.screen == .Some(core.Screen.Tv4k)
+    let wrongs: Vec<Vec<str>> = [["film"], ["--screen"], ["tt1727587", "--screen", "720p"], ["--language", "en"], []]
+    for wrong in wrongs { assert samples.title_sources.wanted_of(wrong) is .None }
+}

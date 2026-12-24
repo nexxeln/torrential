@@ -1,0 +1,72 @@
+/// The built web app, which the binary carries.
+namespace daemon.web
+
+const INDEX: str = "/index.html"
+/// The build names these files by a hash of their content, so a browser can keep them for good.
+const HASHED: str = "/assets/"
+
+const TYPES: [(str, str); 15] = [
+    ("html", "text/html; charset=utf-8"),
+    ("js", "text/javascript; charset=utf-8"),
+    ("css", "text/css; charset=utf-8"),
+    ("json", "application/json"),
+    ("map", "application/json"),
+    ("svg", "image/svg+xml"),
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("webp", "image/webp"),
+    ("ico", "image/x-icon"),
+    ("woff2", "font/woff2"),
+    ("woff", "font/woff"),
+    ("txt", "text/plain; charset=utf-8"),
+    ("webmanifest", "application/manifest+json"),
+    // Browsers compile WebAssembly as it arrives only with this type.
+    ("wasm", "application/wasm"),
+]
+
+/// A file of the web app, at its path on the engine's port.
+pub struct Asset { pub path: str, pub content: Content }
+
+/// Where a file's bytes are: in the program, at this place in `assets.paths`, or here.
+pub enum Content { Carried(u32), Held(Vec<u8>) }
+
+/// The largest file the web app may have.
+const LARGEST: u64 = 64 << 20
+
+/// The file, and whether it is still packed with gzip, which only a browser that `unpacks` it gets.
+pub fn Asset.read(a: Asset, unpacks: bool) -> (Vec<u8>, bool) needs { assets.Carried } {
+    match a.content { .Carried(at) => fitting(assets.read(at), assets.packed(at), unpacks), .Held(bytes) => (bytes.clone(), false) }
+}
+
+fn fitting(move bytes: Vec<u8>, packed: bool, unpacks: bool) -> (Vec<u8>, bool) {
+    if packed && !unpacks { (std.compress.gzip.decompress(bytes, LARGEST) ?? [], false) } else { (bytes, packed) }
+}
+
+/// The files the program carries.
+pub fn carried() -> Vec<Asset> needs { assets.Carried } {
+    let paths = assets.paths()
+    [Asset { path: paths[at].clone(), content: .Carried(at.to_u32()) } for at in 0..paths.len()]
+}
+
+/// Where in the files one is, and how it goes to a browser.
+@derive(Eq, Show)
+pub struct Found {
+    pub at: u64
+    pub content_type: str
+    /// The `Cache-Control` value.
+    pub cache: str
+}
+
+/// The file at `path`. A path under `/assets/` that names no file is missing; any other path that names no file is a page of
+/// the app, which index.html renders.
+pub fn find(files: Vec<Asset>, path: str) -> Option<Found> {
+    let at = match files.find_index({ f => f.path == path }) {
+        .Some(at) => at,
+        .None => if path.starts_with(HASHED) { return .None } else { files.find_index({ f => f.path == INDEX })? },
+    }
+    let route = files[at].path.clone()
+    let extension = match core.text.rsplit_once(route, ".") { .Some(parts) => parts.1.clone(), .None => "" }
+    let content_type = "application/octet-stream"
+    for t in TYPES { if t.0 == extension { content_type = t.1.clone() } }
+    .Some(Found { at, content_type, cache: if route.starts_with(HASHED) { "public, max-age=31536000, immutable" } else { "no-cache" } })
+}

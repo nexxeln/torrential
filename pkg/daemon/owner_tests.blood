@@ -1,0 +1,1234 @@
+/// The owner with the test engine: what a person's commands and the engine's events make of the downloads.
+namespace daemon
+
+bundle Rigged = { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, host.Disk, Disk, FakeDisk, Torrents, std.tasks.Tasks }
+
+layer Torrents.Fake: Torrents {
+    fn read(bytes: Vec<u8>) -> Metainfo fails { core.Error } { daemon.fake.parse(bytes)? }
+    fn list(bytes: Vec<u8>) -> Metainfo fails { core.Error } { daemon.fake.parse(bytes)?.slim() }
+}
+
+const GI: u64 = 1_073_741_824
+const MI: u64 = 1_048_576
+/// A piece of a made-up torrent of 1 GiB.
+const GI_PIECE: u64 = GI / 1024
+const STALL: u64 = SECOND
+const MS: u64 = 1_000_000
+
+/// What a test sets before the engine starts.
+struct Setting {
+    plays_max: u64 = 21_474_836_480
+    idle_after: u64 = IDLE_AFTER
+    max_size: Option<u64> = .None
+    deletion_pause: u64 = 0
+    /// How long a title play waits.
+    timing: daemon.titles.Timing = TIMING
+    /// The preferences in config.yaml, and the display of this machine: none, as on a server.
+    preferences: core.Preferences = core.Preferences {}
+    display: Option<core.Display> = .None
+    /// The ffmpeg and ffprobe on this machine, and what the engine does without them.
+    tools: daemon.ffmpeg.Tools = daemon.ffmpeg.Tools {}
+    fetch: daemon.ffmpeg.fetch.Fetch = .Unavailable
+    /// Where searches for TVs go: nowhere that answers, unless a test runs a fake TV.
+    tvs: std.sys.SocketAddr = std.sys.SocketAddr.localhost(9)
+}
+
+/// The engine a test asks. `hub` reaches the owner.
+struct Rig { root: str, setting: Setting }
+
+fn rig_config(root: str, s: Setting) -> OwnerConfig {
+    OwnerConfig {
+        default_dir: "$root/downloads", probe_dir: "$root/probes", max_active: 3, save_resume_every: 100 * MS, stall_after: STALL, writes_stop_within: SECOND,
+        plays: Plays { root: "$root/plays", max: s.plays_max, idle_after: s.idle_after }, trash: .At("$root/trash"), deletion_pause: s.deletion_pause,
+    }
+}
+
+fn own(move hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, root: str, setting: Setting) -> Option<Ended> needs { host.FolderCalls, Owning } {
+    let ready = hub.share()
+    let ended: Result<Ended, core.Error> = try owned(move hub, asks, answers, root, setting)
+    if ended is .Err(e) { daemon.log.say("the owner did not start: ${e.line()}") }
+    ready.with { h => h.owner_over() }
+    std.sync.Shared.release_with(move ready, { move h => h.close() })
+    match ended { .Ok(e) => .Some(e), .Err(_) => .None }
+}
+
+/// Runs an owner until it ends. It uses the connection until then.
+fn owned(move hub: std.sync.Shared<Hub>, asks: std.sync.Channel<Asked>, answers: std.sync.Channel<Answer>, root: str, setting: Setting) -> Ended needs { host.FolderCalls, Owning } fails { core.Error } {
+    let opened: Result<Connections, core.Error> = try { Connections.new(Db.connect("$root/state.db")?)? }
+    let conns = match move opened {
+        .Ok(conns) => move conns,
+        .Err(e) => { asks.close(); std.sync.Shared.release_with(move hub, { move h => h.close() }); fail e },
+    }
+    defer conns.close()
+    let o = Owner.new(move hub, conns, Reach.new(asks, answers, ["$root/plays"]), rig_config(root, setting))?
+    let ended = o.run()
+    o.close()
+    ended
+}
+
+/// Runs `body` against an engine whose home is `root`. The engine crashes when `body` ends, so what it had not saved is lost.
+/// Answers how the owner ended.
+fn boot(root: str, setting: Setting, swarm: daemon.fake.Swarm, body: |Rig, Hub| -> () from { body }) -> Option<Ended> needs { Rigged } {
+    let asks: std.sync.Channel<Asked> = std.sync.Channel.new(0)
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)
+    let hub: std.sync.Shared<Hub> = std.sync.Shared.new(Hub.new())
+    let ended: Option<Ended> = .None
+    let rig = Rig { root: root.clone(), setting: setting.clone() }
+    scope {
+        let looks = fork { looking(asks, answers) }
+        let owner = fork { own(hub.share(), asks, answers, root, setting) }
+        let engine = fork { with_hub(hub.share(), swarm) }
+        hub.with { h => body(rig, h) }
+        hub.with { h => h.crash() }
+        ended = owner.join_ok()
+        engine.join_ok()
+        looks.join_ok()
+    }
+    std.sync.Shared.release_with(move hub, { move h => h.close() })
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move answers)
+    ended
+}
+
+fn with_hub(move hub: std.sync.Shared<Hub>, swarm: daemon.fake.Swarm) needs { std.sys.Clock } {
+    hub.with { h => daemon.fake.run(h, swarm) }
+    std.sync.Shared.release_with(move hub, { move h => h.close() })
+}
+
+/// Ends the engine and the owner at once, as a crash does.
+fn Hub.crash(h: Hub) {
+    match move hand(h.mail, .EngineOver) { .Some(back) => back.drop(), .None => {} }
+    h.engine.close()
+}
+
+fn made(n: u8, name: str, files: Vec<(str, u64)>) -> daemon.fake.TorrentFile {
+    daemon.fake.TorrentFile { info_hash: .V1([n; 20]), name: name.clone(), files: [daemon.fake.File { path: f.0.clone(), size: f.1 } for f in files] }
+}
+
+fn magnet_of(uri: str) -> Source { let m: Option<Magnet> = try Magnet.parse(uri); .Magnet(m ?? Magnet.of_hash(.V1([0; 20]))) }
+
+fn by_magnet(t: daemon.fake.TorrentFile) -> Source { magnet_of("magnet:?xt=urn:btih:${t.info_hash.id().hex()}&dn=${t.name}") }
+
+fn by_file(t: daemon.fake.TorrentFile) -> Source {
+    let m: Option<Metainfo> = try t.metainfo()
+    match m { .Some(m) => .Torrent { metainfo: m.clone(), origin: .File }, .None => by_magnet(t) }
+}
+
+fn by_id(t: daemon.fake.TorrentFile) -> Source { .Download(t.info_hash.id()) }
+
+fn named(t: daemon.fake.TorrentFile) -> str { short(t.info_hash.id()) }
+
+fn Rig.downloads(r: Rig) -> str { "${r.root}/downloads" }
+
+fn Rig.request(r: Rig, source: Source) -> GetCommand { GetCommand { source: source.clone(), dir: .Some(r.downloads()), setup_max_size: r.setting.max_size } }
+
+fn Hub.get(h: Hub, get: GetCommand) -> core.GetReply fails { core.Error } { h.ask<core.GetReply>({ move reply => .Get { get: get.clone(), reply: move reply } })? }
+
+fn Rig.get(r: Rig, h: Hub, source: Source, files: Vec<str>) -> core.GetReply fails { core.Error } {
+    let g = r.request(source)
+    g.files = files.clone()
+    h.get(g)?
+}
+
+fn Rig.play(r: Rig, h: Hub, source: Source, files: Vec<u32>) -> core.Job fails { core.Error } {
+    let play = PlayCommand { source: source.clone(), to: .Folder(.Some(r.downloads())), files: files.clone(), setup_max_size: r.setting.max_size, finish: .Stream }
+    h.ask<(core.Job, Metainfo)>({ move reply => .Play { play: play.clone(), reply: move reply } })?.0
+}
+
+fn results(changes: Vec<core.Change>) -> Vec<(str, str)> { [(c.id[0..6].clone(), c.result.word()) for c in changes] }
+
+fn Hub.pause(h: Hub, refs: Vec<str>) -> Vec<(str, str)> fails { core.Error } { results(h.ask<Vec<core.Change>>({ move reply => .Pause { refs: refs.clone(), reply: move reply } })?) }
+
+fn Hub.resume(h: Hub, refs: Vec<str>, all: bool) -> Vec<(str, str)> fails { core.Error } { results(h.ask<Vec<core.Change>>({ move reply => .Resume { refs: refs.clone(), all, reply: move reply } })?) }
+
+fn Hub.rm(h: Hub, refs: Vec<str>, delete: bool) -> Vec<core.Change> fails { core.Error } { h.ask<Vec<core.Change>>({ move reply => .Remove { refs: refs.clone(), delete, reply: move reply } })? }
+
+fn Hub.verify(h: Hub, reference: str, repair: bool) -> Vec<(str, str)> fails { core.Error } { results(h.ask<Vec<core.Change>>({ move reply => .Verify { reference: reference.clone(), repair, reply: move reply } })?) }
+
+fn Hub.jobs(h: Hub) -> Vec<core.Job> { let jobs: Option<Vec<core.Job>> = try h.ask<Vec<core.Job>>({ move reply => .Status { refs: [], reply: move reply } }); jobs ?? [] }
+
+fn stands(jobs: Vec<core.Job>) -> Vec<str> { [j.status.name() for j in jobs] }
+
+fn Hub.states(h: Hub) -> Vec<str> { stands(h.jobs()) }
+
+fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: (ms * MS).to_i64() }) }
+
+/// The downloads once `done` holds of them, which it has to within five seconds.
+fn Hub.until(h: Hub, what: str, done: |Vec<core.Job>| -> bool) -> Vec<core.Job> needs { std.sys.Clock, std.sys.Stdio } {
+    let deadline = std.sys.Clock.now() + 5 * SECOND
+    loop {
+        let jobs = h.jobs()
+        if done(jobs) { return jobs }
+        if std.sys.Clock.now() >= deadline {
+            daemon.log.say("timed out waiting until $what: ${stands(jobs)}")
+            expect(false)
+        }
+        nap(10)
+    }
+}
+
+fn Hub.until_all(h: Hub, wanted: Vec<str>) -> Vec<core.Job> needs { std.sys.Clock, std.sys.Stdio } { h.until("$wanted", { jobs => stands(jobs) == wanted }) }
+
+fn Hub.files_of(h: Hub, t: daemon.fake.TorrentFile, within: u64) -> FilesInfo needs { std.sys.Clock } fails { core.Error } {
+    let deadline = std.sys.Clock.now() + within
+    let target: MetaTarget = .Job(t.info_hash.id())
+    h.ask<FilesInfo>({ move reply => .Metadata { target: target.clone(), deadline, reply: move reply } })?
+}
+
+/// What is verified of each file, as the `files` command finds it.
+fn Hub.file_bytes(h: Hub, t: daemon.fake.TorrentFile) -> Vec<u64> needs { std.sys.Clock } fails { core.Error } {
+    match h.files_of(t, SECOND)?.download {
+        .Some(d) => match d.verified {
+            .Known(bytes) => bytes.clone(),
+            .Engine { saved } => match (try h.ask_engine(.FileProgress(t.info_hash.id()))) { .Ok(.Progress(bytes)) => bytes, _ => saved.clone() },
+        },
+        .None => [],
+    }
+}
+
+fn failure<T>(got: Result<T, core.Error>) -> core.Error { match got { .Ok(_) => core.Error.internal("it did not fail"), .Err(e) => e.clone() } }
+
+fn stopped_by(j: core.Job) -> core.Error { match j.status { .Error { error } => error.clone(), _ => core.Error.internal("it is ${j.status.name()}") } }
+
+fn plenty() -> Space { Space { device: 1, total: 1000 * GI, free: 500 * GI } }
+
+/// Runs `body` in a folder of its own, with a swarm of `rate` bytes a second.
+fn rigged(rate: u64, body: |str, daemon.fake.Swarm| -> () from { body } fails E) needs { host.FolderCalls, std.sys.Fs, std.sys.Env, std.os.Libc, host.Calls } fails { E, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("owner")?
+    defer tmp.close()?
+    let swarm = daemon.fake.Swarm.new(rate)
+    defer daemon.fake.Swarm.close(move swarm)
+    body(host.real_path(tmp.path()) ?? "", swarm)?
+}
+
+/// A test body says nothing when it ends well.
+fn went(done: Result<(), core.Error>) needs { std.sys.Clock, std.sys.Stdio } {
+    if done is .Err(e) { daemon.log.say("failed: ${e.line()}"); expect(false) }
+}
+
+fn over_crashes(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let film = made(1, "film", [("film.mkv", GI)])
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try { expect(r.get(h, by_magnet(film), [])?.outcome == core.GetOutcome.Started) }) })
+    let _ = boot(root, Setting {}, swarm, { _r, h => went(try {
+        let jobs = h.jobs()
+        expect(jobs.len() == 1 && jobs[0].id == film.info_hash.id() && jobs[0].status.name() == "metadata")
+        expect(h.resume([named(film)], false)? == [("010101", "already_running")])
+    }) })
+}
+
+test "a download running at a crash carries on when the engine starts again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => over_crashes(root, swarm)? })? }
+    }
+}
+
+fn case_crashes_in_a_row_bring_back_running_downloads_and_leave_paus(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.get(h, by_magnet(made(2, "film", [("film.mkv", GI)])), [])?
+        let show = made(3, "show", [("show.mkv", GI)])
+        let _ = r.get(h, by_magnet(show), [])?
+        let _ = h.pause([named(show)])?
+    }) })
+    let _ = boot(root, Setting {}, swarm, { _r, h =>
+        expect(h.states() == ["metadata", "paused"])
+    })
+    let _ = boot(root, Setting {}, swarm, { _r, h =>
+        expect(h.states() == ["metadata", "paused"])
+    })
+}
+
+test "crashes in a row bring back running downloads and leave paused ones paused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_crashes_in_a_row_bring_back_running_downloads_and_leave_paus(root, swarm)? })? }
+    }
+}
+
+fn case_a_finished_download_is_done_and_stays_done_after_a_restart(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.get(h, by_file(made(2, "arch.iso", [("arch.iso", GI)])), [])?
+        let jobs = h.until_all(["done"])
+        expect(jobs[0].progress.verified == GI)
+        expect(jobs[0].path == Option.Some("${r.downloads()}/arch.iso"))
+    }) })
+    let _ = boot(root, Setting {}, swarm, { _r, h =>
+        expect(h.states() == ["done"])
+    })
+}
+
+test "a finished download is done and stays done after a restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => case_a_finished_download_is_done_and_stays_done_after_a_restart(root, swarm)? })? }
+    }
+}
+
+fn case_get_rechecks_a_finished_download_only_when_a_file_is_gone(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let iso = made(2, "arch.iso", [("arch.iso", GI)])
+        let _ = r.get(h, by_file(iso), [])?
+        let _ = h.until_all(["done"])
+        FakeDisk.file("${r.downloads()}/arch.iso", GI)
+        let intact = r.get(h, by_id(iso), [])?
+        FakeDisk.file("${r.downloads()}/arch.iso", GI / 2)
+        let cut = r.get(h, by_id(iso), [])?
+        expect(intact.outcome == core.GetOutcome.Existing && intact.job.progress.verified == GI)
+        expect(cut.outcome is .Started | .Queued)
+        expect(cut.job.progress.verified == 0)
+    }) })
+}
+
+test "get rechecks a finished download only when a file is gone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => case_get_rechecks_a_finished_download_only_when_a_file_is_gone(root, swarm)? })? }
+    }
+}
+
+fn case_adding_a_file_to_a_finished_download_keeps_its_progress(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(5, "film", [("film.mkv", GI), ("film.srt", 50_000)])
+        let _ = r.get(h, by_file(film), ["film.mkv"])?
+        let _ = h.until_all(["done"])
+        FakeDisk.file("${r.downloads()}/film/film.mkv", GI)
+        let both = r.get(h, by_id(film), ["film.mkv", "film.srt"])?
+        expect(both.outcome == core.GetOutcome.Updated && both.job.progress.verified == GI)
+    }) })
+}
+
+test "adding a file to a finished download keeps its progress" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => case_adding_a_file_to_a_finished_download_keeps_its_progress(root, swarm)? })? }
+    }
+}
+
+fn case_get_is_idempotent_and_reports_a_changed_selection(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(3, "film", [("film.mkv", GI), ("film.srt", 50_000), ("extras.mkv", GI)])
+        swarm.publish(film)
+        expect(r.get(h, by_magnet(film), [])?.outcome == core.GetOutcome.Started)
+        let _ = h.until("metadata arrived", { jobs => jobs[0].progress.size.is_some() })
+        expect(r.get(h, by_magnet(film), [])?.outcome == core.GetOutcome.Existing)
+        let updated = r.get(h, by_id(film), ["film.*"])?
+        expect(updated.outcome == core.GetOutcome.Updated)
+        expect(updated.previous_selection == Option.Some(core.Selection.All))
+        expect(updated.job.selection == core.Selection.Patterns(["film.*"]))
+        expect(updated.job.progress.size == Option.Some(GI + 50_000))
+        expect(h.jobs().len() == 1)
+    }) })
+}
+
+test "get is idempotent and reports a changed selection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_get_is_idempotent_and_reports_a_changed_selection(root, swarm)? })? }
+    }
+}
+
+fn case_pause_and_rm_are_idempotent_and_rm_keeps_the_path(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let iso = made(4, "arch.iso", [("arch.iso", GI)])
+        let _ = r.get(h, by_file(iso), [])?
+        let id = named(iso)
+        expect(h.pause([id.clone()])? == [(id.clone(), "paused")])
+        expect(h.pause([id.clone()])? == [(id.clone(), "already_paused")])
+        expect(h.states() == ["paused"])
+        let path: Option<str> = .Some("${r.downloads()}/arch.iso")
+        let gone = h.rm([id.clone()], false)?
+        expect(gone[0].result == core.ChangeResult.Removed && gone[0].path == path)
+        let again = h.rm([id.clone()], false)?
+        expect(again[0].result == core.ChangeResult.AlreadyRemoved && again[0].path == path)
+        expect(h.jobs().is_empty())
+        expect(failure<Vec<core.Change>>(try h.rm(["abcdef"], false)).code == core.ErrorCode.NotFound)
+    }) })
+}
+
+test "pause and rm are idempotent and rm keeps the path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_pause_and_rm_are_idempotent_and_rm_keeps_the_path(root, swarm)? })? }
+    }
+}
+
+fn case_disk_size_and_conflicting_directories_refuse_a_download(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let big = made(5, "big", [("a.bin", 40 * GI), ("b.bin", 20 * GI)])
+        let large = failure<core.GetReply>(try r.get(h, by_file(big), []))
+        expect(large.code == core.ErrorCode.TooLarge && large.message == "the selection is 60.0 GiB, over the 50 GiB cap")
+        let raised = r.request(by_file(big))
+        raised.max_size = .Some(60 * GI)
+        FakeDisk.set_free(69 * GI)
+        let full = failure<core.GetReply>(try h.get(raised))
+        expect(full.code == core.ErrorCode.DiskFull)
+        expect(match full.details { .Some(d) => d.space == Option.Some(core.Space { required: 70 * GI, available: 69 * GI }), .None => false })
+        FakeDisk.set_free(500 * GI)
+        FakeDisk.directory("${r.downloads()}/big/b.bin")
+        let taken = failure<core.GetReply>(try h.get(raised))
+        expect(taken.code == core.ErrorCode.PathConflict)
+        expect(match taken.details { .Some(d) => d.paths == Option.Some(["${r.downloads()}/big/b.bin"]), .None => false })
+        expect(h.jobs().is_empty())
+        raised.files = ["a.bin"]
+        expect(h.get(raised)?.outcome == core.GetOutcome.Started)
+    }) })
+}
+
+test "disk, size and conflicting directories refuse a download" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_disk_size_and_conflicting_directories_refuse_a_download(root, swarm)? })? }
+    }
+}
+
+fn case_existing_files_need_only_unallocated_space_and_are_not_assum(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        FakeDisk.set_free(12 * GI)
+        FakeDisk.file("${r.downloads()}/first/a.bin", 9 * GI)
+        let reply = r.get(h, by_file(made(52, "first", [("a.bin", 10 * GI)])), [])?
+        expect(reply.outcome == core.GetOutcome.Started)
+        // Only the engine's hash check can verify data.
+        expect(reply.job.progress.verified == 0)
+        // The first download needs 1 GiB, not another 10 GiB. The second learns its files from a magnet, which checks after
+        // the file list arrives too.
+        let second = made(53, "second", [("b.bin", 10 * GI)])
+        FakeDisk.file("${r.downloads()}/second/b.bin", 9 * GI)
+        swarm.publish(second)
+        let _ = r.get(h, by_magnet(second), [])?
+        let _ = h.until_all(["downloading", "downloading"])
+    }) })
+}
+
+test "existing files need only unallocated space and are not assumed verified" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_existing_files_need_only_unallocated_space_and_are_not_assum(root, swarm)? })? }
+    }
+}
+
+fn case_a_symbolic_link_stops_a_download_when_its_file_list_arrives_(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(44, "film", [("film.mkv", GI)])
+        swarm.publish(film)
+        let dir = r.downloads()
+        FakeDisk.link("$dir/film")
+        let _ = r.get(h, by_magnet(film), [])?
+        let jobs = h.until_all(["error"])
+        expect(stopped_by(jobs[0]).message == "$dir/film is a symbolic link, and torrential writes only inside $dir")
+        let _ = h.rm([named(film)], false)?
+        for n in 45..48u8 { let _ = r.get(h, by_file(made(n, "busy$n", [("f", GI)])), [])? }
+        let set = made(48, "set", [("a.bin", GI), ("docs/b.bin", GI)])
+        expect(r.get(h, by_file(set), [])?.outcome == core.GetOutcome.Queued)
+        FakeDisk.link("$dir/set/docs")
+        let _ = h.rm([named(made(45, "", []))], false)?
+        let jobs = h.until("the queued download stopped", { jobs => jobs[2].status.name() != "queued" })
+        let e = stopped_by(jobs[2])
+        expect(e.code == core.ErrorCode.PathConflict)
+        expect(e.message == "$dir/set/docs is a symbolic link, and torrential writes only inside $dir")
+        expect(e.hint == Option.Some("remove the link, then run torrential resume 303030"))
+    }) })
+}
+
+test "a symbolic link stops a download when its file list arrives or before it starts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_a_symbolic_link_stops_a_download_when_its_file_list_arrives_(root, swarm)? })? }
+    }
+}
+
+fn case_a_download_cannot_take_files_another_download_claims_whateve(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let first = made(50, "pack", [("same.bin", GI)])
+        swarm.withhold(first.info_hash.id(), 2)
+        let _ = r.get(h, by_file(first), [])?
+        let _ = h.until_all(["error"])
+        expect(r.get(h, by_file(made(51, "Pack", [("same.bin", GI)])), [])?.outcome == core.GetOutcome.Started)
+        let e = failure<core.GetReply>(try r.get(h, by_file(made(52, "PACK", [("same.bin", GI)])), []))
+        let dir = r.downloads()
+        expect(e.code == core.ErrorCode.PathConflict)
+        expect(e.message == "1 file under $dir/PACK is already a file of download 333333 (Pack)")
+        expect(e.hint == Option.Some("choose another folder with --dir, or remove 333333 with torrential rm 333333"))
+        swarm.withhold(first.info_hash.id(), 0)
+        let _ = h.resume([named(first)], false)?
+        let jobs = h.until("the first stopped again", { jobs => stopped_by(jobs[0]).code == core.ErrorCode.PathConflict })
+        let e = stopped_by(jobs[0])
+        expect(e.message == "1 file under $dir/pack is already a file of download 333333 (Pack)")
+        expect(e.hint == Option.Some("remove 333333 with torrential rm 333333, then run torrential resume 323232"))
+    }) })
+}
+
+test "a download cannot take files another download claims, whatever their case" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => case_a_download_cannot_take_files_another_download_claims_whateve(root, swarm)? })? }
+    }
+}
+
+const OVER: str = "run torrential get 292929 --max-size 3GiB to allow it, or pick fewer files with --files"
+
+/// A download stopped over the cap of 2 GiB that `torrential setup` saved.
+fn over_its_cap(r: Rig, h: Hub, swarm: daemon.fake.Swarm, n: u8) -> daemon.fake.TorrentFile needs { std.sys.Clock, std.sys.Stdio } fails { core.Error } {
+    let film = made(n, "film$n", [("film.mkv", 2 * GI), ("extras.mkv", GI)])
+    swarm.publish(film)
+    let _ = r.get(h, by_magnet(film), [])?
+    let id = film.info_hash.id()
+    let _ = h.until("it stopped", { jobs => let any = false; for j in jobs { any = any || j.id == id && j.status.name() == "error" }; any })
+    film
+}
+
+fn case_a_cap_from_setup_is_named_when_the_file_list_arrives_over_it(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting { max_size: .Some(2 * GI) }, swarm, { r, h => went(try {
+        let _ = over_its_cap(r, h, swarm, 41)?
+        let e = stopped_by(h.jobs()[0])
+        expect(e.code == core.ErrorCode.TooLarge)
+        expect(e.message == "the selection is 3.0 GiB, over the 2 GiB cap from torrential setup")
+        expect(e.hint == Option.Some(OVER))
+    }) })
+}
+
+test "a cap from setup is named when the file list arrives over it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_a_cap_from_setup_is_named_when_the_file_list_arrives_over_it(root, swarm)? })? }
+    }
+}
+
+fn case_get_runs_a_download_stopped_over_its_cap_once_it_fits(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting { max_size: .Some(2 * GI) }, swarm, { r, h => went(try {
+        let film = over_its_cap(r, h, swarm, 41)?
+        let show = over_its_cap(r, h, swarm, 43)?
+        expect(failure<core.GetReply>(try r.get(h, by_id(film), [])).code == core.ErrorCode.TooLarge)
+        let fewer = r.get(h, by_id(film), ["film.mkv"])?
+        expect(fewer.outcome == core.GetOutcome.Updated && fewer.job.status.name() == "checking")
+        expect(match fewer.plan { .Some(p) => p.selected_size == 2 * GI, .None => false })
+        let raised = r.request(by_id(show))
+        raised.max_size = .Some(4 * GI)
+        let id = show.info_hash.id()
+        // The test engine is done checking at once, too soon for a reader to see it.
+        swarm.hold_of(.Downloading, id)
+        expect(h.get(raised)?.outcome is .Started | .Queued)
+        expect(h.get(raised)?.outcome == core.GetOutcome.Existing)
+        let _ = h.until("the show runs", { jobs => let any = false; for j in jobs { any = any || j.id == id && j.status.name() == "checking" }; any })
+        swarm.let_go()
+        let _ = h.until("the show downloads", { jobs => let any = false; for j in jobs { any = any || j.id == id && j.status.name() == "downloading" }; any })
+    }) })
+}
+
+test "get runs a download stopped over its cap once it fits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_get_runs_a_download_stopped_over_its_cap_once_it_fits(root, swarm)? })? }
+    }
+}
+
+fn case_resume_leaves_a_download_over_its_cap_stopped(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting { max_size: .Some(2 * GI) }, swarm, { r, h => went(try {
+        let film = over_its_cap(r, h, swarm, 41)?
+        let iso = made(42, "arch.iso", [("arch.iso", GI)])
+        let _ = r.get(h, by_file(iso), [])?
+        let _ = h.pause([named(iso)])?
+        let one = failure<Vec<(str, str)>>(try h.resume([named(film)], false))
+        expect(one.code == core.ErrorCode.TooLarge && one.hint == Option.Some(OVER))
+        expect(h.resume([], true)? == [("2a2a2a", "resumed")])
+        expect(h.jobs()[0].status.name() == "error")
+    }) })
+}
+
+test "resume leaves a download over its cap stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_resume_leaves_a_download_over_its_cap_stopped(root, swarm)? })? }
+    }
+}
+
+fn case_repair_leaves_a_download_over_its_cap_stopped(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting { max_size: .Some(2 * GI) }, swarm, { r, h => went(try {
+        let film = over_its_cap(r, h, swarm, 41)?
+        let e = failure<Vec<(str, str)>>(try h.verify(named(film), true))
+        expect(e.code == core.ErrorCode.TooLarge && e.hint == Option.Some(OVER))
+        expect(h.jobs()[0].status.name() == "error")
+    }) })
+}
+
+test "repair leaves a download over its cap stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_repair_leaves_a_download_over_its_cap_stopped(root, swarm)? })? }
+    }
+}
+
+fn case_other_downloads_on_the_same_disk_count_against_free_space(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        FakeDisk.set_free(90 * GI)
+        let _ = r.get(h, by_file(made(6, "first", [("x", 45 * GI)])), [])?
+        let e = failure<core.GetReply>(try r.get(h, by_file(made(7, "second", [("y", 45 * GI)])), []))
+        expect(e.code == core.ErrorCode.DiskFull && e.message.contains("plus 45.0 GiB for other downloads"))
+    }) })
+}
+
+test "other downloads on the same disk count against free space" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_other_downloads_on_the_same_disk_count_against_free_space(root, swarm)? })? }
+    }
+}
+
+fn case_three_downloads_run_at_once_and_the_rest_queue(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let outcomes: Vec<core.GetOutcome> = []
+        for n in 10..14u8 { outcomes.push(r.get(h, by_file(made(n, "t$n", [("f", GI)])), [])?.outcome) }
+        expect(outcomes == [core.GetOutcome.Started, core.GetOutcome.Started, core.GetOutcome.Started, core.GetOutcome.Queued])
+        let _ = h.until_all(["downloading", "downloading", "downloading", "queued"])
+        let _ = h.pause([named(made(10, "", []))])?
+        let _ = h.until_all(["paused", "downloading", "downloading", "downloading"])
+    }) })
+}
+
+test "three downloads run at once and the rest queue" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_three_downloads_run_at_once_and_the_rest_queue(root, swarm)? })? }
+    }
+}
+
+fn case_both_hashes_of_a_hybrid_torrent_name_one_download(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let hybrid = daemon.fake.TorrentFile { info_hash: .Hybrid { v1: [0x21; 20], v2: [0x77; 32] }, name: "hybrid", files: [daemon.fake.File { path: "hybrid", size: GI }] }
+        swarm.publish(hybrid)
+        let _ = r.get(h, by_magnet(hybrid), [])?
+        let _ = h.until("metadata arrived", { jobs => jobs[0].progress.size.is_some() })
+        expect(r.get(h, magnet_of("magnet:?xt=urn:btmh:1220${"77".repeat(32)}"), [])?.outcome == core.GetOutcome.Existing)
+        expect(h.jobs().len() == 1)
+    }) })
+}
+
+test "both hashes of a hybrid torrent name one download" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_both_hashes_of_a_hybrid_torrent_name_one_download(root, swarm)? })? }
+    }
+}
+
+fn case_two_downloads_that_turn_out_to_be_one_hybrid_torrent_converg(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let hybrid = daemon.fake.TorrentFile { info_hash: .Hybrid { v1: [0x31; 20], v2: [0x32; 32] }, name: "hybrid", files: [daemon.fake.File { path: "hybrid", size: GI }] }
+        let original = r.get(h, magnet_of("magnet:?xt=urn:btmh:1220${"32".repeat(32)}"), [])?.job.id
+        let _ = r.get(h, magnet_of("magnet:?xt=urn:btih:${"31".repeat(20)}"), [])?
+        expect(h.jobs().len() == 2)
+        swarm.publish(hybrid)
+        let jobs = h.until("one job is left", { jobs => jobs.len() == 1 })
+        expect(jobs[0].id == original)
+    }) })
+}
+
+test "two downloads that turn out to be one hybrid torrent converge" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_two_downloads_that_turn_out_to_be_one_hybrid_torrent_converg(root, swarm)? })? }
+    }
+}
+
+fn case_a_pattern_matching_no_file_stops_the_download_when_metadata_(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(22, "film", [("film.mp4", GI)])
+        swarm.publish(film)
+        let _ = r.get(h, by_magnet(film), ["*.mkv"])?
+        let e = stopped_by(h.until_all(["error"])[0])
+        expect(e.code == core.ErrorCode.NoSelection && e.message == "no file in film matches \"*.mkv\"")
+    }) })
+}
+
+test "a pattern matching no file stops the download when metadata arrives" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_a_pattern_matching_no_file_stops_the_download_when_metadata_(root, swarm)? })? }
+    }
+}
+
+fn Hub.peers_files(h: Hub, t: daemon.fake.TorrentFile, within: u64) -> FilesInfo needs { std.sys.Clock } fails { core.Error } {
+    let deadline = std.sys.Clock.now() + within
+    let target: MetaTarget = match by_magnet(t) { .Magnet(m) => .Magnet(m.clone()), _ => .Job(t.info_hash.id()) }
+    h.ask<FilesInfo>({ move reply => .Metadata { target: target.clone(), deadline, reply: move reply } })?
+}
+
+fn case_files_fetch_metadata_from_peers_and_get_reuses_it(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(23, "film", [("film.mkv", GI), ("setup.exe", 1000)])
+        swarm.publish(film)
+        let info = h.peers_files(film, 5 * SECOND)?
+        expect(info.source == core.MetadataSource.Peers)
+        expect([f.path.clone() for f in info.metainfo.files] == ["film.mkv", "setup.exe"])
+        let again = h.peers_files(film, 5 * SECOND)?
+        expect(again.source == core.MetadataSource.Cache)
+        let dry = r.request(.Torrent { metainfo: again.metainfo.clone(), origin: .Peers })
+        dry.files = ["*.mkv"]
+        dry.dry_run = true
+        let reply = h.get(dry)?
+        expect(reply.outcome == core.GetOutcome.Planned)
+        expect(match reply.plan { .Some(p) => p.selected_files == 1 && p.total_files == 2 && p.selected_size == GI, .None => false })
+        expect(h.jobs().is_empty())
+    }) })
+}
+
+test "files fetch metadata from peers and get reuses it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_files_fetch_metadata_from_peers_and_get_reuses_it(root, swarm)? })? }
+    }
+}
+
+fn case_files_without_peers_time_out(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { _r, h =>
+        let e = failure<FilesInfo>(try h.peers_files(made(24, "lonely", [("x", 1)]), 200 * MS))
+        expect(e.code == core.ErrorCode.MetadataTimeout)
+    })
+}
+
+test "files without peers time out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_files_without_peers_time_out(root, swarm)? })? }
+    }
+}
+
+fn case_verify_reports_damage_and_repair_downloads_it_again(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let iso = made(25, "arch.iso", [("arch.iso", GI)])
+        let _ = r.get(h, by_file(iso), [])?
+        let _ = h.until_all(["done"])
+        swarm.damage(iso.info_hash.id(), 3)
+        expect(h.verify(named(iso), false)? == [(named(iso), "checking")])
+        let e = stopped_by(h.until_all(["error"])[0])
+        expect(e.code == core.ErrorCode.VerificationFailed && e.message == "3 damaged pieces in the selected files")
+        swarm.damage(iso.info_hash.id(), 3)
+        let _ = h.verify(named(iso), true)?
+        let _ = h.until_all(["done"])
+    }) })
+}
+
+test "verify reports damage and repair downloads it again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => case_verify_reports_damage_and_repair_downloads_it_again(root, swarm)? })? }
+    }
+}
+
+fn case_repair_counts_the_damaged_pieces_as_missing_until_they_downl(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let iso = made(28, "arch.iso", [("arch.iso", GI)])
+        let _ = r.get(h, by_file(iso), [])?
+        let _ = h.until_all(["done"])
+        swarm.set_rate(0)
+        swarm.damage(iso.info_hash.id(), 3)
+        let _ = h.verify(named(iso), true)?
+        expect(h.until_all(["downloading"])[0].progress.verified == GI - 3 * GI_PIECE)
+        swarm.set_rate(100 * GI)
+        expect(h.until_all(["done"])[0].progress.verified == GI)
+    }) })
+}
+
+test "repair counts the damaged pieces as missing until they download again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => case_repair_counts_the_damaged_pieces_as_missing_until_they_downl(root, swarm)? })? }
+    }
+}
+
+fn case_resume_after_a_failed_verify_downloads_the_damaged_pieces_ag(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let iso = made(29, "arch.iso", [("arch.iso", GI)])
+        let _ = r.get(h, by_file(iso), [])?
+        let _ = h.until_all(["done"])
+        swarm.set_rate(0)
+        swarm.damage(iso.info_hash.id(), 2)
+        let _ = h.verify(named(iso), false)?
+        expect(h.until_all(["error"])[0].progress.verified == GI - 2 * GI_PIECE)
+        let _ = h.resume([named(iso)], false)?
+        expect(h.until_all(["downloading"])[0].progress.verified == GI - 2 * GI_PIECE)
+    }) })
+}
+
+test "resume after a failed verify downloads the damaged pieces again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => case_resume_after_a_failed_verify_downloads_the_damaged_pieces_ag(root, swarm)? })? }
+    }
+}
+
+fn case_a_crash_keeps_the_progress_and_the_piece_map_of_the_last_sav(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let verified: u64 = 0
+    let map: Option<core.PieceMap> = .None
+    let set = made(31, "set", [("a.bin", GI), ("b.bin", GI)])
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.get(h, by_file(set), ["a.bin"])?
+        let _ = h.until("a quarter is verified", { jobs => jobs[0].progress.verified >= GI / 4 })
+        swarm.set_rate(0)
+        nap(500)
+        let p = h.jobs()[0].progress
+        verified = p.verified
+        map = p.piece_map
+    }) })
+    let text = match map { .Some(m) => m.text(), .None => "" }
+    expect(text.len() == 64 && text[32..64] == "-".repeat(32))
+    let _ = boot(root, Setting {}, swarm, { _r, h =>
+        let p = h.until_all(["downloading"])[0].progress
+        expect(p.verified == verified && p.piece_map == map)
+        swarm.set_rate(100 * GI)
+        expect(h.until_all(["done"])[0].progress.piece_map.is_none())
+    })
+}
+
+test "a crash keeps the progress and the piece map of the last save, and done drops the map" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(GI / 2, { root, swarm => case_a_crash_keeps_the_progress_and_the_piece_map_of_the_last_sav(root, swarm)? })? }
+    }
+}
+
+fn case_a_paused_download_keeps_its_file_bytes_across_a_restart(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let set = made(33, "set", [("a.bin", GI), ("b.bin", GI / 3), ("c.bin", GI / 5)])
+    let paused: Vec<u64> = []
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.get(h, by_file(set), ["a.bin", "c.bin"])?
+        let _ = h.until("a third is verified", { jobs => jobs[0].progress.verified >= GI / 3 })
+        let _ = h.pause([named(set)])?
+        paused = h.file_bytes(set)?
+        nap(300)
+    }) })
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.downloads()
+        let job = h.jobs()[0]
+        expect(job.status.name() == "paused" && paused[0] + paused[2] == job.progress.verified)
+        expect(paused[2] > 0)
+        expect(h.file_bytes(set)? == paused)
+    }) })
+}
+
+test "a paused download keeps its file bytes across a restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(GI / 2, { root, swarm => case_a_paused_download_keeps_its_file_bytes_across_a_restart(root, swarm)? })? }
+    }
+}
+
+/// Verifies `t` once the engine is done saving what stopped it.
+fn Hub.verify_soon(h: Hub, t: daemon.fake.TorrentFile, repair: bool) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5 * SECOND
+    loop {
+        match (try h.verify(named(t), repair)) { .Ok(_) => return, .Err(e) => expect(e.code == core.ErrorCode.JobConflict) }
+        expect(std.sys.Clock.now() < deadline)
+        nap(10)
+    }
+}
+
+fn case_a_download_whose_missing_pieces_have_no_source_stops_and_res(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(34, "film", [("film.mp4", GI), ("film.ogv", GI)])
+        swarm.withhold(film.info_hash.id(), 2)
+        let _ = r.get(h, by_file(film), ["film.mp4"])?
+        let jobs = h.until_all(["error"])
+        expect(jobs[0].progress.verified == GI - 4 * GI_PIECE)
+        let e = stopped_by(jobs[0])
+        expect(e.code == core.ErrorCode.NoSource)
+        expect(e.message == "no peer or web seed has had the remaining 2 pieces (4.0 MiB) for 1s")
+        expect(e.hint == Option.Some("run torrential resume 222222 to try again; the 1.0 GiB already verified is kept"))
+        h.verify_soon(film, false)
+        // Pieces that never arrived are not damage.
+        expect(stopped_by(h.until_all(["error"])[0]).code == core.ErrorCode.NoSource)
+        swarm.withhold(film.info_hash.id(), 0)
+        let _ = h.resume([named(film)], false)?
+        let _ = h.until_all(["done"])
+    }) })
+}
+
+test "a download whose missing pieces have no source stops and resume looks again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => case_a_download_whose_missing_pieces_have_no_source_stops_and_res(root, swarm)? })? }
+    }
+}
+
+fn case_a_repair_after_no_source_gives_its_sources_a_full_window_aga(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(36, "film", [("film.mp4", GI)])
+        swarm.withhold(film.info_hash.id(), 2)
+        let _ = r.get(h, by_file(film), [])?
+        let _ = h.until_all(["error"])
+        let repaired = std.sys.Clock.now()
+        h.verify_soon(film, true)
+        let _ = h.until_all(["downloading"])
+        expect(stopped_by(h.until_all(["error"])[0]).code == core.ErrorCode.NoSource)
+        expect(std.sys.Clock.now() - repaired >= STALL)
+    }) })
+}
+
+test "a repair after no source gives its sources a full window again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => case_a_repair_after_no_source_gives_its_sources_a_full_window_aga(root, swarm)? })? }
+    }
+}
+
+fn case_a_stop_whose_save_fails_leaves_the_engine_with_the_error_tha(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(37, "film", [("film.mp4", GI)])
+        let id = film.info_hash.id()
+        swarm.withhold(id, 2)
+        let _ = r.get(h, by_file(film), [])?
+        let _ = h.until("all but the withheld pieces", { jobs => jobs[0].progress.verified == GI - 2 * GI_PIECE })
+        nap(300)
+        swarm.refuse_saves(id, core.Error.new(.StorageError, "could not save the resume data: disk full"))
+        let deadline = std.sys.Clock.now() + 5 * SECOND
+        while swarm.refused_saves(id) == 0 { expect(std.sys.Clock.now() < deadline); nap(10) }
+        nap(200)
+        let jobs = h.jobs()
+        expect(stopped_by(jobs[0]).code == core.ErrorCode.NoSource && jobs[0].progress.verified == GI - 2 * GI_PIECE)
+        // It left the engine instead of saving again.
+        expect(swarm.refused_saves(id) == 1)
+    }) })
+}
+
+test "a stop whose save fails leaves the engine with the error that stopped it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => case_a_stop_whose_save_fails_leaves_the_engine_with_the_error_tha(root, swarm)? })? }
+    }
+}
+
+fn run_sql(root: str, sql: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let db = Db.connect("$root/state.db")?.open()?
+    let done = (try db.exec(sql)) is .Ok(_)
+    db.close()
+    expect(done)
+}
+
+fn Hub.restart(h: Hub) fails { core.Error } { h.ask<()>({ move reply => .Restart { reply: move reply } })? }
+
+fn case_an_update_restarts_the_engine_only_once_every_download_is_sa(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let film = made(37, "film", [("film.mkv", GI)])
+    let ended = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.get(h, by_file(film), [])?
+        let _ = h.until_all(["downloading"])
+        run_sql(root, "CREATE TRIGGER no_saves BEFORE INSERT ON resume BEGIN SELECT RAISE(FAIL, 'disk I/O error'); END;")?
+        let refused = failure<()>(try h.restart())
+        expect(refused.code == core.ErrorCode.StorageError && refused.message == "the engine could not save the progress of every download")
+        let _ = h.until_all(["downloading"])
+        run_sql(root, "DROP TRIGGER no_saves")?
+        h.restart()?
+    }) })
+    expect(ended == Option.Some(Ended.Restart))
+}
+
+test "an update restarts the engine only once every download is saved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(GI_PIECE, { root, swarm => case_an_update_restarts_the_engine_only_once_every_download_is_sa(root, swarm)? })? }
+    }
+}
+
+fn case_a_stop_saves_every_download(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let iso = made(38, "arch.iso", [("arch.iso", GI)])
+    let ended = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.get(h, by_file(iso), [])?
+        let _ = h.until("some is verified", { jobs => jobs[0].progress.verified >= GI / 8 })
+        h.ask<()>({ move reply => .Shutdown { reply: move reply } })?
+        expect(failure<core.GetReply>(try r.get(h, by_file(iso), [])).message == "the engine is shutting down")
+    }) })
+    expect(ended == Option.Some(Ended.Stopped))
+    swarm.set_rate(0)
+    let _ = boot(root, Setting {}, swarm, { _r, h => expect(h.jobs()[0].progress.verified >= GI / 8) })
+}
+
+test "a stop saves every download" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(GI / 2, { root, swarm => case_a_stop_saves_every_download(root, swarm)? })? }
+    }
+}
+
+fn case_a_download_that_gets_nothing_from_peers_that_have_its_pieces(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.get(h, by_file(made(35, "film", [("film.mp4", GI)])), [])?
+        let _ = h.until_all(["downloading"])
+        nap(1500)
+        let job = h.jobs()[0]
+        expect(job.status.name() == "downloading" && job.progress.verified == 0)
+    }) })
+}
+
+test "a download that gets nothing from peers that have its pieces keeps waiting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_a_download_that_gets_nothing_from_peers_that_have_its_pieces(root, swarm)? })? }
+    }
+}
+
+fn case_following_every_download_includes_ones_started_later(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let _ = r.get(h, by_file(made(30, "before.iso", [("before.iso", GI)])), [])?
+        let (jobs, seat) = h.ask<(Vec<core.Job>, u64)>({ move reply => .Watch { refs: [], reply: move reply } })?
+        expect(jobs.len() == 1)
+        let later = made(31, "later.iso", [("later.iso", GI)])
+        let _ = r.get(h, by_file(later), [])?
+        let seen: Option<str> = .None
+        while seen.is_none() {
+            match h.updates.next(seat, 5 * SECOND) {
+                .Update(.Job(job)) => if job.id == later.info_hash.id() { seen = job.name },
+                .Update(_) => {},
+                _ => break,
+            }
+        }
+        h.updates.leave(seat)
+        expect(seen == Option.Some("later.iso"))
+    }) })
+}
+
+test "following every download includes ones started later" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_following_every_download_includes_ones_started_later(root, swarm)? })? }
+    }
+}
+
+/// Pauses `t` and notes when that has returned.
+fn pause_noted(h: Hub, t: daemon.fake.TorrentFile, returned: std.sync.Atomic<u64>) -> Vec<(str, str)> {
+    let changes: Option<Vec<(str, str)>> = try h.pause([named(t)])
+    let _ = returned.fetch_add(1, .AcqRel)
+    changes ?? []
+}
+
+fn until_held(swarm: daemon.fake.Swarm, n: u64) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 20 * SECOND
+    while swarm.held() < n { expect(std.sys.Clock.now() < deadline); nap(10) }
+}
+
+fn two_pauses(h: Hub, swarm: daemon.fake.Swarm, iso: daemon.fake.TorrentFile) needs { std.sys.Clock, std.tasks.Tasks } {
+    let returned: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    swarm.hold(.Paused)
+    scope {
+        let first = fork { pause_noted(h, iso, returned) }
+        until_held(swarm, 1)
+        let second = fork { pause_noted(h, iso, returned) }
+        nap(300)
+        // Writes have not stopped.
+        let early = returned.load(.Acquire)
+        swarm.let_go()
+        let (a, b) = (first.join_ok(), second.join_ok())
+        expect(early == 0 && a == [("3c3c3c", "paused")] && b == [("3c3c3c", "already_paused")])
+    }
+    let _ = std.sync.Atomic.into_inner(move returned)
+}
+
+fn case_every_pause_returns_once_writes_stop_or_fails_when_they_do_n(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let iso = made(60, "arch.iso", [("arch.iso", GI)])
+        let _ = r.get(h, by_file(iso), [])?
+        let _ = h.until_all(["downloading"])
+        two_pauses(h, swarm, iso)
+        let _ = h.resume([named(iso)], false)?
+        let _ = h.until_all(["downloading"])
+        swarm.hold(.Paused)
+        let started = std.sys.Clock.now()
+        let e = failure<Vec<(str, str)>>(try h.pause([named(iso)]))
+        expect(std.sys.Clock.now() - started >= SECOND)
+        expect(e.code == core.ErrorCode.JobConflict && e.message == "writes to 3c3c3c did not stop within 1s")
+        expect(e.hint == Option.Some("run torrential pause 3c3c3c again; it returns once writes stop"))
+        swarm.let_go()
+        expect(h.pause([named(iso)])? == [("3c3c3c", "already_paused")])
+    }) })
+}
+
+test "every pause returns once writes stop, or fails when they do not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_every_pause_returns_once_writes_stop_or_fails_when_they_do_n(root, swarm)? })? }
+    }
+}
+
+fn case_play_downloads_exactly_the_files_it_names(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(90, "film", [("Film [2024].mkv", 3 * GI), ("Film.en.srt", 40_000), ("extras.mkv", GI)])
+        let job = r.play(h, by_file(film), [0, 1])?
+        expect(job.selection == core.Selection.Patterns(["Film [[]2024[]].mkv", "Film.en.srt"]))
+        expect(job.progress.size == Option.Some(3 * GI + 40_000))
+        expect(match h.files_of(film, SECOND)?.download { .Some(d) => d.wanted == [true, true, false], .None => false })
+        let e = failure<core.Job>(try r.play(h, by_magnet(made(91, "unknown", [("a.mkv", GI)])), [0]))
+        expect(e.code == core.ErrorCode.Usage && e.message == "5b5b5b has no file list yet, so it cannot be played")
+        expect(failure<core.Job>(try r.play(h, by_file(film), [3])).message == "5a5a5a has 3 files, so it has no file 3")
+    }) })
+}
+
+test "play downloads exactly the files it names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_play_downloads_exactly_the_files_it_names(root, swarm)? })? }
+    }
+}
+
+fn case_play_adds_its_files_to_a_paused_download_and_resumes_it(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(92, "film", [("film.mkv", GI), ("film.srt", 40_000), ("extras.mkv", GI)])
+        let _ = r.get(h, by_file(film), ["extras.mkv"])?
+        let _ = h.pause([named(film)])?
+        expect(h.states() == ["paused"])
+        expect(r.play(h, by_id(film), [0, 2])?.selection == core.Selection.Patterns(["extras.mkv", "film.mkv"]))
+        let _ = h.until_all(["downloading"])
+        let every = made(93, "every", [("a.mkv", GI), ("b.mkv", GI)])
+        let _ = r.get(h, by_file(every), [])?
+        expect(r.play(h, by_id(every), [1])?.selection == core.Selection.All)
+    }) })
+}
+
+test "play adds its files to a paused download and resumes it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_play_adds_its_files_to_a_paused_download_and_resumes_it(root, swarm)? })? }
+    }
+}
+
+fn case_a_played_download_runs_while_every_slot_is_taken(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        for n in 94..98u8 { let _ = r.get(h, by_file(made(n, "t$n", [("f.mkv", GI)])), [])? }
+        let _ = h.until_all(["downloading", "downloading", "downloading", "queued"])
+        let _ = r.play(h, by_id(made(97, "", [])), [0])?
+        let _ = r.play(h, by_file(made(98, "film", [("film.mkv", GI)])), [0])?
+        let _ = h.until_all(["downloading", "downloading", "downloading", "downloading", "downloading"])
+    }) })
+}
+
+test "a played download runs while every slot is taken" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_a_played_download_runs_while_every_slot_is_taken(root, swarm)? })? }
+    }
+}
+
+fn rates(jobs: Vec<core.Job>) -> Vec<u64> { [j.progress.down_rate for j in jobs] }
+
+/// Starts a stream of the first file of `t`, whose player waits for the bytes at `at`.
+fn Hub.watch_from(h: Hub, t: daemon.fake.TorrentFile, at: u64) -> u64 fails { core.Error } {
+    let lease = h.ask<(StreamFile, u64)>({ move reply => .Stream { id: t.info_hash.id(), index: 0, reply: move reply } })?.1
+    h.leases.waiting(lease, at)
+    lease
+}
+
+fn case_while_a_film_is_behind_its_player_the_other_downloads_trickl(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(100, "film", [("film.mkv", 40 * GI)])
+        let _ = r.get(h, by_file(made(99, "iso", [("disc.iso", 40 * GI)])), [])?
+        let _ = r.get(h, by_file(film), [])?
+        let _ = h.until("both at full speed", { jobs => rates(jobs) == [8 * MI, 8 * MI] })
+        let lease = h.watch_from(film, 40_000_000_000)?
+        h.leases.measure(lease, h, film.info_hash.id(), 0, 40 * GI, .None)
+        let _ = h.until("the iso down to 64 KiB/s", { jobs => rates(jobs) == [65_536, 8 * MI] })
+        let _ = h.pause([named(film)])?
+        let _ = h.until("the iso back at full speed", { jobs => rates(jobs)[0] == 8 * MI })
+        h.end_lease(lease)
+    }) })
+}
+
+test "while a film is behind its player the other downloads trickle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(8 * MI, { root, swarm => case_while_a_film_is_behind_its_player_the_other_downloads_trickl(root, swarm)? })? }
+    }
+}
+
+fn case_the_other_downloads_keep_trickling_between_ffprobe_s_read_of(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(102, "film", [("film.mkv", 40 * GI)])
+        let _ = r.get(h, by_file(made(101, "iso", [("disc.iso", 40 * GI)])), [])?
+        let _ = r.get(h, by_file(film), [])?
+        let _ = h.until("both at full speed", { jobs => rates(jobs) == [8 * MI, 8 * MI] })
+        let lease = h.watch_from(film, 40_000_000_000)?
+        let _ = h.until("the iso down to 64 KiB/s", { jobs => rates(jobs) == [65_536, 8 * MI] })
+        h.end_lease(lease)
+        expect(!h.playing.any())
+        for _ in 0..30u64 { expect(rates(h.jobs()) == [65_536, 8 * MI]); nap(100) }
+    }) })
+}
+
+test "the other downloads keep trickling between ffprobe's read of a film and its player's" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(8 * MI, { root, swarm => case_the_other_downloads_keep_trickling_between_ffprobe_s_read_of(root, swarm)? })? }
+    }
+}
+
+fn case_a_file_list_that_comes_while_the_folder_does_not_answer_down(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let film = made(33, "film", [("film.mkv", GI)])
+        swarm.publish(film)
+        swarm.hold(.Metadata)
+        let _ = r.get(h, by_magnet(film), [])?
+        until_held(swarm, 1)
+        FakeDisk.stall(r.downloads())
+        swarm.let_go()
+        let job = h.until("its file list is here", { jobs => jobs[0].name.is_some() })[0]
+        expect(job.status.name() == "metadata" && job.progress.verified == 0)
+        FakeDisk.let_go(r.downloads())
+        let _ = h.until_all(["done"])
+    }) })
+}
+
+test "a file list that comes while the folder does not answer downloads once it does" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(GI, { root, swarm => case_a_file_list_that_comes_while_the_folder_does_not_answer_down(root, swarm)? })? }
+    }
+}
+
+fn is_waiting(e: core.Error, dir: str) -> bool { e.code == core.ErrorCode.StorageError && e.message == "torrential is waiting for access to $dir" }
+
+fn Hub.answers_at_once(h: Hub) needs { std.sys.Clock } {
+    let asked = std.sys.Clock.now()
+    let _ = h.jobs()
+    expect(std.sys.Clock.now() - asked < SECOND / 2)
+}
+
+fn got(r: Rig, h: Hub, source: Source) -> Result<core.GetReply, core.Error> { try r.get(h, source, []) }
+
+fn get_behind_a_prompt(r: Rig, h: Hub, film: daemon.fake.TorrentFile) needs { std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let waiting = fork { got(r, h, by_magnet(film)) }
+        nap(300)
+        h.answers_at_once()
+        let said = waiting.join_ok()
+        expect(is_waiting(failure<core.GetReply>(said), r.downloads()))
+    }
+}
+
+fn case_the_engine_answers_while_a_download_folder_keeps_a_get_waiti(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h =>
+        let film = made(1, "film", [("film.mkv", GI)])
+        FakeDisk.stall(r.downloads())
+        get_behind_a_prompt(r, h, film)
+        FakeDisk.let_go(r.downloads())
+        let again: Result<core.GetReply, core.Error> = try r.get(h, by_magnet(film), [])
+        expect(again is .Ok(reply) && reply.outcome == core.GetOutcome.Started)
+        expect(h.jobs().len() == 1)
+    })
+}
+
+test "the engine answers while a download folder keeps a get waiting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_the_engine_answers_while_a_download_folder_keeps_a_get_waiti(root, swarm)? })? }
+    }
+}
+
+fn case_a_folder_that_stops_answering_holds_up_only_what_needs_it(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let share = "${r.root}/share"
+        let (iso, film) = (made(30, "arch.iso", [("arch.iso", GI)]), made(31, "film", [("film.mkv", GI)]))
+        let into = r.request(by_file(iso))
+        into.dir = .Some(share.clone())
+        let _ = h.get(into)?
+        let _ = h.until_all(["done"])
+        FakeDisk.file("$share/arch.iso", GI)
+        into.source = by_file(film)
+        // It must not finish before the pause.
+        swarm.set_rate(0)
+        let _ = h.get(into)?
+        let _ = h.pause([named(film)])?
+        swarm.set_rate(100 * GI)
+        // get of a download there
+        FakeDisk.stall(share)
+        expect(is_waiting(failure<core.GetReply>(try r.get(h, by_id(iso), [])), share))
+        h.answers_at_once()
+        FakeDisk.let_go(share)
+        nap(300)
+        FakeDisk.stall(share)
+        expect(is_waiting(failure<Vec<(str, str)>>(try h.verify(named(iso), false)), share))
+        FakeDisk.let_go(share)
+        nap(300)
+        FakeDisk.stall(share)
+        expect(is_waiting(failure<Vec<core.Change>>(try h.rm([named(iso)], true)), share))
+        FakeDisk.let_go(share)
+        nap(300)
+        // get of a new download there
+        FakeDisk.stall(share)
+        let other = made(32, "other", [("other.mkv", GI)])
+        into.source = by_file(other)
+        expect(is_waiting(failure<core.GetReply>(try h.get(into)), share))
+        h.answers_at_once()
+        FakeDisk.let_go(share)
+        nap(300)
+        // The download there waits to start.
+        FakeDisk.stall(share)
+        expect(h.resume([named(film)], false)? == [(named(film), "resumed")])
+        nap(300)
+        expect(h.states() == ["done", "queued"])
+        FakeDisk.let_go(share)
+        let _ = h.until("it starts once the folder answers", { jobs => jobs[1].status.name() != "queued" })
+        // A download elsewhere counts the one there once it answers.
+        FakeDisk.stall(share)
+        expect(r.get(h, by_file(other), [])?.outcome == core.GetOutcome.Started)
+        h.answers_at_once()
+        FakeDisk.let_go(share)
+    }) })
+}
+
+test "a folder that stops answering holds up only what needs it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => case_a_folder_that_stops_answering_holds_up_only_what_needs_it(root, swarm)? })? }
+    }
+}

@@ -1,0 +1,329 @@
+/// Pulls the tags and the text out of an XML document, taking and refusing what the Rust `quick-xml` crate did.
+/// Entities are left as they are, and nothing outside the document is read.
+namespace search.xml
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// What is between `<` and `>`.
+    Start(Span),
+    /// What is between `<` and `/>`.
+    Empty(Span),
+    /// The name of the tag that ends.
+    End(Span),
+    /// Text or CDATA.
+    Text(Span),
+    /// What is between `&` and `;`.
+    Ref(Span),
+    /// A comment, a declaration, a processing instruction or a DOCTYPE.
+    Other,
+    Eof,
+}
+
+pub struct Reader { text: str, at: u64, open: Vec<Span> }
+
+pub fn Reader.new(text: str) -> Reader {
+    // A byte order mark is not text.
+    let at: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    Reader { text: text.clone(), at, open: [] }
+}
+
+pub fn Reader.text(r: Reader, s: Span) -> str { r.text[s.from..s.to].clone() }
+
+fn is_space(b: u8) -> bool { b == ' ' || b == '\r' || b == '\n' || b == '\t' }
+
+/// Where a name that starts at `from` ends.
+fn name_end(text: str, from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && !is_space(std.text.byte(text, at)) { at += 1 }
+    at
+}
+
+/// A name without its namespace.
+fn local(text: str, from: u64, to: u64) -> str {
+    let colon = std.text.find_byte_in(text, from, to, ':')
+    if colon < to { text[colon + 1..to].clone() } else { text[from..to].clone() }
+}
+
+/// The name of a start tag or an end tag, without its namespace.
+pub fn Reader.name(r: Reader, tag: Span) -> str { local(r.text, tag.from, name_end(r.text, tag.from, tag.to)) }
+
+pub fn Reader.end_name(r: Reader, tag: Span) -> str { local(r.text, tag.from, tag.to) }
+
+/// The next event, or why the document is not well formed. Nothing may be read after a failure.
+pub fn Reader.next(mut r: Reader) -> Event fails { search.Unread } {
+    let len = r.text.len()
+    if r.at >= len { return .Eof }
+    let b = std.text.byte(r.text, r.at)
+    if b == '<' { return r.markup()? }
+    let from = r.at
+    if b == '&' {
+        let at = from + 1
+        while at < len {
+            let c = std.text.byte(r.text, at)
+            if c == ';' || c == '&' || c == '<' { break }
+            at += 1
+        }
+        if at >= len || std.text.byte(r.text, at) != ';' {
+            fail ill("entity or character reference not closed: `;` not found before end of input")
+        }
+        r.at = at + 1
+        return .Ref(Span { from: from + 1, to: at })
+    }
+    while r.at < len && std.text.byte(r.text, r.at) != '<' && std.text.byte(r.text, r.at) != '&' { r.at += 1 }
+    .Text(Span { from, to: r.at })
+}
+
+fn ill(why: str) -> search.Unread { search.Unread { why: "ill-formed document: $why" } }
+
+fn syntax(why: str) -> search.Unread { search.Unread { why: "syntax error: $why" } }
+
+fn unclosed(what: str, end: str) -> search.Unread { syntax("$what not closed: `$end` not found before end of input") }
+
+/// Where the tag that starts at `from` ends. A `>` in quotes does not end it.
+fn tag_end(text: str, from: u64) -> u64 fails { search.Unread } {
+    let quote: u8 = 0
+    for at in from..text.len() {
+        let b = std.text.byte(text, at)
+        if quote == 0 {
+            if b == '>' { return at }
+            if b == '\'' || b == '"' { quote = b }
+        } else if b == quote {
+            quote = 0
+        }
+    }
+    match quote {
+        0 => fail unclosed("tag", ">"),
+        '\'' => fail unclosed("attribute value", "'"),
+        _ => fail unclosed("attribute value", "\""),
+    }
+}
+
+/// The first `>` from `from` on that follows `before`, all of which lies at or after `from`.
+fn end_after(text: str, from: u64, before: str) -> Option<u64> {
+    let at = std.text.find_sub_in(text, from, text.len(), "$before>")?
+    .Some(at + before.len())
+}
+
+priv fn Reader.markup(mut r: Reader) -> Event fails { search.Unread } {
+    let from = r.at
+    let len = r.text.len()
+    if from + 1 >= len { fail unclosed("tag", ">") }
+    let second = std.text.byte(r.text, from + 1)
+    if second == '!' { return r.bang()? }
+    if second == '?' {
+        let end = end_after(r.text, from, "?")
+        let .Some(at) = end else {
+            // Only a declaration has a space or a question mark after `<?xml`.
+            let word = std.text.matches_at(r.text, from, "<?xml")
+            let next: u8 = if from + 5 < len { std.text.byte(r.text, from + 5) } else { ' ' }
+            fail unclosed(if word && (is_space(next) || next == '?') { "XML declaration" } else { "processing instruction" }, "?>")
+        }
+        if at - from < 3 { fail unclosed("processing instruction", "?>") }
+        r.at = at + 1
+        return .Other
+    }
+    let end = tag_end(r.text, from)?
+    r.at = end + 1
+    if second == '/' {
+        let to = end
+        while to > from + 2 && is_space(std.text.byte(r.text, to - 1)) { to -= 1 }
+        // A name of spaces alone keeps them.
+        if to == from + 2 { to = end }
+        let name = Span { from: from + 2, to }
+        let found = r.text[name.from..name.to].clone()
+        let last: Option<Span> = try r.open.pop()
+        match last {
+            .Some(open) => if r.text[open.from..open.to] != found {
+                fail ill("expected `</${r.text[open.from..open.to]}>`, but `</$found>` was found")
+            },
+            .None => fail ill("close tag `</$found>` does not match any open tag"),
+        }
+        return .End(name)
+    }
+    if end > from + 1 && std.text.byte(r.text, end - 1) == '/' { return .Empty(Span { from: from + 1, to: end - 1 }) }
+    let tag = Span { from: from + 1, to: end }
+    r.open.push(Span { from: tag.from, to: name_end(r.text, tag.from, tag.to) })
+    .Start(tag)
+}
+
+/// What starts with `<!`.
+priv fn Reader.bang(mut r: Reader) -> Event fails { search.Unread } {
+    let from = r.at
+    let third: u8 = if from + 2 < r.text.len() { std.text.byte(r.text, from + 2) } else { 0 }
+    if third == '[' {
+        let end = end_after(r.text, from, "]]")
+        let .Some(at) = end else { fail unclosed("CDATA", "]]>") }
+        if !std.text.matches_at(r.text, from, "<![CDATA[") { fail unclosed("CDATA", "]]>") }
+        r.at = at + 1
+        return .Text(Span { from: from + 9, to: at - 2 })
+    }
+    if third == '-' {
+        // `<!-->` and `<!--->` are not whole comments.
+        let end = end_after(r.text, from + 2, "--")
+        while end is .Some(at) { if at - from > 5 { break } else { end = end_after(r.text, at - 1, "--") } }
+        let .Some(at) = end else { fail unclosed("comment", "-->") }
+        if !std.text.matches_at(r.text, from, "<!--") { fail unclosed("comment", "-->") }
+        r.at = at + 1
+        return .Other
+    }
+    if third == 'D' || third == 'd' {
+        let .Some(at) = doctype_end(r.text, from) else { fail unclosed("DOCTYPE", ">") }
+        if !is_doctype(r.text, from) { fail unclosed("DOCTYPE", ">") }
+        let name = from + 9
+        while name < at && is_space(std.text.byte(r.text, name)) { name += 1 }
+        if name == at { fail ill("`<!DOCTYPE>` declaration does not contain a name of a document type") }
+        r.at = at + 1
+        return .Other
+    }
+    fail syntax("unknown or missed symbol in markup")
+}
+
+/// Whether `<!DOCTYPE` is at `from`, in any case.
+fn is_doctype(text: str, from: u64) -> bool {
+    let word = "<!doctype"
+    if from + word.len() > text.len() { return false }
+    for i in 0..word.len() {
+        if std.text.ascii_lower(std.text.byte(text, from + i)) != std.text.byte(word, i) { return false }
+    }
+    true
+}
+
+/// Where the DOCTYPE that starts at `from` ends, past the declarations it may hold in brackets.
+fn doctype_end(text: str, from: u64) -> Option<u64> {
+    let len = text.len()
+    let at = from
+    while at < len {
+        let b = std.text.byte(text, at)
+        if b == '>' { return .Some(at) }
+        at += 1
+        if b == '\'' || b == '"' {
+            at = std.text.find_byte_in(text, at, len, b)
+            if at >= len { return .None }
+            at += 1
+        } else if b == '[' {
+            break
+        }
+    }
+    while at < len {
+        let b = std.text.byte(text, at)
+        at += 1
+        if b == ']' {
+            let end = std.text.find_byte_in(text, at, len, '>')
+            return if end < len { .Some(end) } else { .None }
+        }
+        if b != '<' { continue }
+        if std.text.matches_at(text, at, "?") {
+            at = end_after(text, at + 1, "?")?
+        } else if std.text.matches_at(text, at, "!--") {
+            at = end_after(text, at + 3, "--")? + 1
+        } else {
+            let quoted: u64 = if std.text.matches_at(text, at, "!ENTITY") { 7 }
+                else if std.text.matches_at(text, at, "!ATTLIST") { 8 }
+                else if std.text.matches_at(text, at, "!NOTATION") { 9 }
+                else { 0 }
+            if quoted > 0 {
+                let end: Result<u64, search.Unread> = try { tag_end(text, at + quoted)? }
+                match end { .Ok(e) => at = e, .Err(_) => return .None }
+            } else {
+                at = std.text.find_byte_in(text, at, len, '>') + 1
+            }
+        }
+    }
+    .None
+}
+
+/// The value of the first attribute named `name`, whatever its namespace. Broken attributes are passed over, and
+/// a value with an entity XML does not define counts as none.
+pub fn Reader.attribute(r: Reader, tag: Span, name: str) -> Option<str> {
+    let text = r.text
+    let to = tag.to
+    let at = name_end(text, tag.from, to)
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    loop {
+        while at < to && is_space(std.text.byte(text, at)) { at += 1 }
+        if at >= to { return .None }
+        let key = at
+        // A name may start with `=`.
+        at += 1
+        while at < to && !is_space(std.text.byte(text, at)) && std.text.byte(text, at) != '=' { at += 1 }
+        let key_end = at
+        while at < to && is_space(std.text.byte(text, at)) { at += 1 }
+        if at >= to { return .None }
+        if std.text.byte(text, at) != '=' { continue }
+        if !seen.insert(text[key..key_end].clone()) {
+            // The value of a repeated name is skipped up to a space, wherever its quotes are.
+            while at < to && !is_space(std.text.byte(text, at)) { at += 1 }
+            continue
+        }
+        at += 1
+        while at < to && is_space(std.text.byte(text, at)) { at += 1 }
+        if at >= to { return .None }
+        let quote = std.text.byte(text, at)
+        if quote != '"' && quote != '\'' {
+            while at < to && !is_space(std.text.byte(text, at)) { at += 1 }
+            continue
+        }
+        let from = at + 1
+        let end = std.text.find_byte_in(text, from, to, quote)
+        if end >= to { return .None }
+        at = end + 1
+        if local(text, key, key_end) == name { return normal(text, from, end) }
+    }
+}
+
+/// The value of an attribute, its entities resolved and its line breaks and tabs made spaces.
+fn normal(text: str, from: u64, to: u64) -> Option<str> {
+    let out = ""
+    let at = from
+    while at < to {
+        let run = at
+        while at < to {
+            let b = std.text.byte(text, at)
+            if b == '&' || b == '\t' || b == '\r' || b == '\n' { break }
+            at += 1
+        }
+        out.push(text[run..at])
+        if at >= to { break }
+        let b = std.text.byte(text, at)
+        if b == '&' {
+            let end = std.text.find_byte_in(text, at + 1, to, ';')
+            if end >= to { return .None }
+            out.push_char(entity(text[at + 1..end])?)
+            at = end + 1
+        } else {
+            out.push(" ")
+            at += if b == '\r' && at + 1 < to && std.text.byte(text, at + 1) == '\n' { 2 } else { 1 }
+        }
+    }
+    .Some(out)
+}
+
+/// The character an entity stands for, or None for one XML does not define.
+pub fn entity(name: str) -> Option<std.text.Char> {
+    match name {
+        "amp" => .Some('&'),
+        "lt" => .Some('<'),
+        "gt" => .Some('>'),
+        "quot" => .Some('"'),
+        "apos" => .Some('\''),
+        _ => if core.text.after(name, "#") is .Some(number) { character(number) } else { .None },
+    }
+}
+
+fn character(number: str) -> Option<std.text.Char> {
+    let hex = number.starts_with("x")
+    let digits = if hex { number[1..number.len()] } else { number[0..number.len()] }
+    if digits.is_empty() { return .None }
+    let code: u64 = 0
+    for i in 0..digits.len() {
+        let b = std.text.byte(digits, i)
+        let value: u8 = if b >= '0' && b <= '9' { b - '0' } else if hex { std.enc.hex_nibble(b)? } else { return .None }
+        code = code * (if hex { 16u64 } else { 10 }) + value.to_u64()
+        if code > 0x10FFFF { return .None }
+    }
+    if code == 0 { return .None }
+    std.text.Char.check(code.to_u32())
+}

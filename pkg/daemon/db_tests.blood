@@ -1,0 +1,155 @@
+namespace daemon
+
+fn refused(path: str) -> core.Error needs { std.sys.Fs, std.sys.Clock } {
+    match (try Db.connect(path)) { .Ok(_) => core.Error.internal("it opened"), .Err(e) => move e }
+}
+
+fn run(path: str, sql: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let conn = (Db { path: path.clone() }).open()?
+    defer bsqlite.Database.close(move conn)
+    first_int(path, mut conn, sql)?
+}
+
+test "damaged state is reported and never reset" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let text = "this is not a database, but it is somebody's data"
+        let bytes: [u8] = text
+        std.sys.Fs.write(path, bytes.to_vec())?
+        assert refused(path).code == core.ErrorCode.StateCorrupt
+        assert std.sys.Fs.read_text(path)? == text
+    }
+}
+
+test "migrating backs up the old database first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let _ = Db.connect(path)?
+        let _ = run(path, "INSERT INTO tombstones (id, removed_at) VALUES ('a', 100)")?
+        let steps = migrations()
+        let shipped = steps.len()
+        steps.push("ALTER TABLE jobs ADD COLUMN note TEXT;")
+        let _ = connect_with(path, steps)?
+        assert run(path, "PRAGMA user_version")? == shipped.to_i64() + 1
+        let backup = "${dir.path()}/state.v$shipped.bak"
+        assert run(backup, "SELECT count(*) FROM tombstones")? == 1
+        assert run(backup, "PRAGMA user_version")? == shipped.to_i64()
+        assert run(backup, "SELECT count(*) FROM sqlite_schema WHERE sql LIKE '%note TEXT%'")? == 0
+    }
+}
+
+test "a failed migration leaves the database as it was" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let _ = Db.connect(path)?
+        let steps = migrations()
+        steps.push("CREATE TABLE extra (a TEXT) STRICT;\nALTER TABLE nothing ADD COLUMN note TEXT;")
+        assert (try connect_with(path, steps)) is .Err(_)
+        assert run(path, "PRAGMA user_version")? == 9
+        assert run(path, "SELECT count(*) FROM sqlite_schema WHERE name = 'extra'")? == 0
+    }
+}
+
+test "a newer schema is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let _ = Db.connect(path)?
+        let _ = run(path, "PRAGMA user_version = 99")?
+        let e = refused(path)
+        assert e.code == core.ErrorCode.StateCorrupt
+        assert e.message == "the state database $path is from a newer torrential (schema version 99; this version reads up to 9)"
+        assert e.hint == Option.Some("install the newer torrential again")
+        let backup = "${dir.path()}/state.v9.bak"
+        let text: [u8] = "the state before the update"
+        std.sys.Fs.write(backup, text.to_vec())?
+        assert refused(path).hint == Option.Some("install the newer torrential again, or stop it and replace $path with $backup, the state from before the update")
+    }
+}
+
+const COUNT: str = "INSERT INTO tombstones (id, removed_at) VALUES (?1, ?2)"
+
+test "a statement that failed is there to run again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let conn = Conn.own(Db.connect(path)?)?
+        defer conn.close()
+        assert conn.execute(COUNT, [text("a"), .Int(1)])? == 1
+        let same: Result<i64, bsqlite.Error> = try conn.execute(COUNT, [text("a"), .Int(2)])
+        assert same is .Err(.Constraint)
+        let short: Result<i64, bsqlite.Error> = try conn.execute(COUNT, [text("b")])
+        assert short is .Err(.Usage)
+        assert conn.execute(COUNT, [text("b"), .Int(3)])? == 1
+        assert conn.query("SELECT id FROM tombstones", [])?.rows.len() == 2
+    }
+}
+
+fn fill(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error, bsqlite.Error, std.sys.IoError } {
+    let conn = Conn.own(Db.connect(path)?)?
+    defer conn.close()
+    let _ = conn.execute(COUNT, [text("first"), .Int(0)])?
+    let long = std.sys.Fs.stat("$path-wal")?.len
+    for i in 0..20i64 { let _ = conn.execute(COUNT, [text("early $i"), .Int(i)])? }
+    if !(std.os.target() is .Windows) { expect(long > LONGER && std.sys.Fs.stat("$path-wal")?.len == long) }
+    // Enough for bsqlite to empty the log and start it again.
+    for i in 0..1500i64 { conn.transaction<()>({ mut tx => tx.run(COUNT, [text("late $i"), .Int(i)])? })? }
+    expect(std.sys.Fs.stat("$path-wal")?.len < 8 * LONGER)
+}
+
+test "saves fill the room kept at the end of the log, and are all there without the engine that made them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        fill(path)?
+        let _ = Db.connect(path)?
+        assert run(path, "SELECT count(*) FROM tombstones")? == 1521
+    }
+}
+
+test "a database with a row its rules forbid is refused, as SQLite's quick_check does" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let ruled = 0
+        for step in migrations() { ruled += step.split(" CHECK (").len() - 1 }
+        // Every rule of the schema is one of these.
+        assert ruled == 10 && rules().len() == 7
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let _ = Db.connect(path)?
+        let _ = run(path, "INSERT INTO library (title, kind, name, saved_at) VALUES ('tt1', 'film', 'A', 1)")?
+        let _ = Db.connect(path)?
+        let _ = run(path, EMPTY_LOG)?
+        let bytes = std.sys.Fs.read(path)?
+        let row: [u8] = "tt1film"
+        let at: u64 = 0
+        while bytes.view_of()[at..at + row.len] != row { at += 1 }
+        bytes[at + 4] = 0x6c
+        bytes[at + 5] = 0x69
+        std.sys.Fs.write(path, bytes)?
+        assert refused(path).message == "the state database $path is damaged: CHECK constraint failed in library"
+    }
+}
+
+test "a page size SQLite does not have means the file is not a database" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let _ = Db.connect(path)?
+        let bytes = std.sys.Fs.read(path)?
+        bytes[16] = 0
+        bytes[17] = 7
+        std.sys.Fs.write(path, bytes)?
+        assert refused(path).message == "the state database $path is damaged: file is not a database"
+    }
+}

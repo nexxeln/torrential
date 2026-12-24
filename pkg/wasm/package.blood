@@ -1,0 +1,9 @@
+/// The web app as the WebAssembly library that `boot.js` loads.
+Package {
+    name: "wasm"
+    deps: [Dep { name: "web", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["web_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

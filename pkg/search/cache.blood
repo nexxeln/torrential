@@ -1,0 +1,127 @@
+/// Each source's answer to a query, kept for five minutes, and every release a search returned, so a short ID from
+/// a search resolves later.
+///
+/// Answers are kept per source and before filtering: a later search with the same words reuses every source that
+/// answered, applies its own filters, sort, and limit, and fetches only the sources that failed.
+namespace search
+
+/// Knaben's CDN caches searches for the same five minutes.
+const TTL: u64 = 300_000_000_000
+const MAX_ANSWERS: u64 = 512
+const MAX_RECENT: u64 = 2048
+
+pub struct ResultCache { state: std.sync.Mutex<CacheState> }
+
+struct CacheState {
+    answers: std.BTreeMap<AnswerKey, KeptAnswer> = std.BTreeMap.new()
+    /// By the release's ID as text.
+    recent: std.BTreeMap<str, Recent> = std.BTreeMap.new()
+    seq: u64 = 0
+}
+
+@derive(Eq)
+struct KeptAnswer { at: u64, rows: Vec<Observation> }
+
+@derive(Eq)
+struct Recent { seq: u64, release: core.Release, saved: Option<SavedLink> }
+
+@derive(Eq, Ord, Show)
+pub struct AnswerKey {
+    pub source: str
+    pub scope: str
+    pub text: str
+    pub adult: bool
+    /// A title's search, whose answers also list the items' files.
+    pub title: bool
+}
+
+/// A release as a cache keeps it: its own links, and what an engine may save of a private one.
+@derive(Eq, Show)
+pub struct Remembered { pub release: core.Release, pub saved: Option<SavedLink> }
+
+pub fn ResultCache.new() -> ResultCache { ResultCache { state: std.sync.Mutex.new<CacheState>(CacheState {}) } }
+
+pub fn ResultCache.close(move c: ResultCache) {
+    let ResultCache { state } = c
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+fn trim_recent(mut s: CacheState) {
+    if s.recent.len() <= MAX_RECENT { return }
+    let all: Vec<(u64, str)> = []
+    s.recent.for_each { id, r => all.push((r.seq, id.clone())) }
+    all.sort_by({ a, b => a.0.cmp(b.0) })
+    for i in 0..all.len() - MAX_RECENT { let _ = s.recent.remove(all[i].1) }
+}
+
+fn insert_recent(mut s: CacheState, r: Remembered) {
+    s.seq += 1
+    s.recent.insert(r.release.id.text(), Recent { seq: s.seq, release: r.release.clone(), saved: r.saved.clone() })
+}
+
+/// Releases from recent searches whose ID starts with `prefix`, newest first. More than one match means the
+/// prefix is ambiguous.
+///
+/// Unlike a `SearchResult`, these keep links from private sources, which can carry a Torznab API key or a tracker
+/// passkey: they are for downloading, not for printing.
+pub fn ResultCache.find(c: ResultCache, prefix: core.HexPrefix) -> Vec<core.Release> {
+    let found: Vec<Recent> = c.state.with { mut s => matching(s.recent, prefix) }
+    found.sort_by({ a, b => b.seq.cmp(a.seq) })
+    [r.release.clone() for r in found]
+}
+
+fn matching(recent: std.BTreeMap<str, Recent>, prefix: core.HexPrefix) -> Vec<Recent> {
+    let found: Vec<Recent> = []
+    recent.for_each { _, r => if prefix.matches(r.release.id) { found.push(r.clone()) } }
+    found
+}
+
+/// The private `.torrent` link of a recent release, without its API key, for an engine to save. None when its
+/// link is public, or it has none.
+pub fn ResultCache.saved_link(c: ResultCache, id: core.ReleaseId) -> Option<SavedLink> {
+    let recent: Option<Recent> = c.state.with { mut s => s.recent.get_cloned(id.text()) }
+    match recent { .Some(r) => r.saved.clone(), .None => .None }
+}
+
+fn ResultCache.answer(c: ResultCache, key: AnswerKey, now: u64) -> Option<Vec<Observation>> {
+    let kept: Option<KeptAnswer> = c.state.with { mut s => s.answers.get_cloned(key) }
+    match kept { .Some(k) => if now.saturating_sub(k.at) < TTL { .Some(k.rows.clone()) } else { .None }, .None => .None }
+}
+
+fn ResultCache.store(c: ResultCache, key: AnswerKey, rows: Vec<Observation>, now: u64) {
+    c.state.with { mut s =>
+        if s.answers.len() >= MAX_ANSWERS { make_room(mut s, now) }
+        s.answers.insert(key.clone(), KeptAnswer { at: now, rows: rows.clone() })
+    }
+}
+
+/// Drops the answers that are too old to use, or else the oldest.
+fn make_room(mut s: CacheState, now: u64) {
+    let all: Vec<(u64, AnswerKey)> = []
+    s.answers.for_each { key, kept => all.push((kept.at, key.clone())) }
+    all.sort_by({ a, b => a.0.cmp(b.0) })
+    for (at, key) in all {
+        if now.saturating_sub(at) < TTL && s.answers.len() < MAX_ANSWERS { break }
+        let _ = s.answers.remove(key)
+    }
+}
+
+/// Remembers what an earlier engine process saved, newest first, so their IDs still resolve. Call it before the
+/// first search: it never replaces a release this cache already holds. Shown releases carry no private links, and
+/// saved links carry no key.
+pub fn ResultCache.restore(c: ResultCache, saved: Vec<Remembered>) {
+    c.state.with { mut s =>
+        for i in 0..saved.len() {
+            let r = saved[saved.len() - 1 - i].clone()
+            if s.recent.get_cloned(r.release.id.text()).is_none() { insert_recent(mut s, r) }
+        }
+        trim_recent(mut s)
+    }
+}
+
+fn ResultCache.remember(c: ResultCache, releases: Vec<Remembered>) {
+    c.state.with { mut s =>
+        for r in releases { insert_recent(mut s, r) }
+        trim_recent(mut s)
+    }
+}
