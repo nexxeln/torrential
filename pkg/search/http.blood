@@ -2,7 +2,7 @@
 /// failed. The requests themselves are the service `Web`, so tests answer them without a network.
 namespace search
 
-pub const VERSION: str = "0.9.0"
+pub const VERSION: str = "0.9.1"
 
 const MILLISECOND: u64 = 1_000_000
 const SECOND: u64 = 1_000_000_000

@@ -4,7 +4,7 @@ fn ip(text: str) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.parse(text) ?? std.sys.I
 fn heard(location: str, from: str) -> Option<Heard> { .Some(Heard { location: std.url.parse(location) ?? return .None, from: ip(from) }) }
 
 test "a search asks for media renderers with the headers UPnP names" {
-    assert request(std.sys.SocketAddr.v4(ip(GROUP), PORT)) == "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\nUSER-AGENT: UPnP/1.1 torrential/0.9.0\r\n\r\n"
+    assert request(std.sys.SocketAddr.v4(ip(GROUP), PORT)) == "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\nUSER-AGENT: UPnP/1.1 torrential/0.9.1\r\n\r\n"
 }
 
 test "an answer gives where the description is" {

@@ -146,7 +146,7 @@ test "public sessions use every way to find peers, and bound and local ones do n
     let public = settings_for(.Public, 6881, .None)
     assert public.listen_interfaces == "0.0.0.0:6881,[::]:6881"
     assert public.enable_dht && public.enable_lsd && public.enable_upnp && public.enable_natpmp
-    assert public.user_agent == "torrential/0.9.0"
+    assert public.user_agent == "torrential/0.9.1"
     let bound = settings_for(.Public, 6881, .Some("wg0"))
     assert bound.listen_interfaces == "wg0:6881"
     assert bound.outgoing_interfaces == "wg0"
