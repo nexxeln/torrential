@@ -57,6 +57,9 @@ fn as_the_steps_make(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio
     bsqlite.Database.close(move conn)
     expect(emptied.is_some())
     let steps = std.sys.Fs.read(path)?
+    expect(steps[OURS_AT..OURS_AT + OURS.len].to_vec() == [0, 0, 0, 0])
+    // The one difference: it says that this torrential made it.
+    for i in 0..OURS.len { steps[OURS_AT + i] = OURS[i] }
     let made = "$path.made"
     let _: Option<()> = try make_new(made)
     let same = is_there(made) && std.sys.Fs.read(made)? == steps
@@ -170,6 +173,27 @@ fn cut_short(path: str) needs { std.sys.Fs } fails { core.Error, std.sys.IoError
     std.sys.Fs.write("$path-wal", b("its log"))?
     keep_old(path)?
     expect(folder_of(path)? == [(name, b("the state")), ("state.db", b("later")), ("state.db-wal", b("its log"))])
+}
+
+test "a database this torrential made is not copied, and one an older torrential made is" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } { with_db({ path => ours_or_older(path)? })? }
+}
+
+fn ours_or_older(path: str) needs { Torrents, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error, std.sys.IoError } {
+    for n in 1..4u8 {
+        let _ = open_state(path)?
+        let store = open_at(path)?
+        let saved: Result<(), core.Error> = try { store.insert(stored_job(n), .None, 100)? }
+        store.close()
+        saved?
+        expect(is_ours(path) && !is_there(kept_path(path)))
+    }
+    expect((open_state(path)?.1 ?? []).len() == 3)
+    let older = "$path.older.db"
+    let _ = Db.connect(older)?
+    expect(!is_ours(older))
+    let _ = open_state(older)?
+    expect(is_there(kept_path(older)))
 }
 
 test "a disk too full for the copy leaves the old database closed and as it was" {
