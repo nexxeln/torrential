@@ -55,8 +55,8 @@ Remove-Item Env:TORRENTIAL_HOME
 Say 'install.ps1 installs this build over a running one'
 $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', 'dist' -PassThru
 foreach ($try in 1..150) {
-  if (Test-Connection 127.0.0.1 -TcpPort 8765 -Quiet) { break }
-  Start-Sleep -Milliseconds 200
+  $probe = New-Object Net.Sockets.TcpClient
+  try { $probe.Connect('127.0.0.1', 8765); break } catch { Start-Sleep -Milliseconds 200 } finally { $probe.Dispose() }
 }
 $dir = "$env:LOCALAPPDATA\Programs\torrential"
 try {
