@@ -243,8 +243,10 @@ class Engine:
     def get(self, torrent):
         return self.run("get", str(torrent), "--dir", str(self.downloads))["reply"]["job"]["id"]
 
-    def first_piece(self):
-        while not verified(self.jobs()[0]):
+    def first_piece(self, within=120):
+        until = time.time() + within
+        while not verified((jobs := self.jobs())[0]):
+            assert time.time() < until, f"{self.program} has no piece after {within} s: {json.dumps(jobs)[:2000]}"
             time.sleep(0.01)
 
     def finish(self, count=1, every=0.05, within=1200):
@@ -500,10 +502,11 @@ def full(bench, way, count, size=4 * GIB, folder=RAM, part=None):
 
 def web(bench):
     """One film from a web seed alone."""
-    [torrent] = make([FILM], GIB, 2 * MIB)
-    bytes = torrent.read_bytes()
+    [plain] = make([FILM], GIB, 2 * MIB)
     url = f"http://127.0.0.1:{SITE}/{FILM}".encode()
-    torrent.write_bytes(bytes[:-1] + b"8:url-list%d:%se" % (len(url), url))
+    # A file of its own, since `full` uses the other one again.
+    torrent = DATA / "web.torrent"
+    torrent.write_bytes(plain.read_bytes()[:-1] + b"8:url-list%d:%se" % (len(url), url))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", SITE), WebSeed)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     right = digest(DATA / FILM)
@@ -582,11 +585,10 @@ def leak(bench):
 
     torrents = make([f"part{k:03}.bin" for k in range(8)], 64 * MIB, MIB)
     with Seeds(torrents, "tcp", 5) as seeds:
-        loops = [threading.Thread(target=loop, args=(name, program, ENGINE + k)) for k, (name, program) in enumerate(bench.programs.items())]
-        for t in loops:
-            t.start()
-        for t in loops:
-            t.join()
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            loops = [pool.submit(loop, name, program, ENGINE + k) for k, (name, program) in enumerate(bench.programs.items())]
+        for one in loops:
+            one.result()
 
 
 PARTS = {
