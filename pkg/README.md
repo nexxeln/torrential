@@ -5,7 +5,7 @@ The rewrite of torrential 0.8.1 in [Blood](https://github.com/anomalyco/blood). 
 ## Set up
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh | sh -s -- --version 0.0.19
 sudo apt-get install -y clang-20 lld-20 llvm-20
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=clang-20
 git submodule update --init vendor/btorrent
