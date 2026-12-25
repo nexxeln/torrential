@@ -35,7 +35,7 @@ jobs:
       - name: Every package's tests
         run: |
           failed=
-          for package in core host fetch search daemon torrents tui cli; do
+          for package in core host fetch search daemon torrents tui cli web; do
             echo "::group::$package"
             blood test "pkg/$package" || failed="$failed $package"
             echo "::endgroup::"

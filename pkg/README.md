@@ -154,4 +154,6 @@ These are meant to stay, or wait for Blood or a library. Faults and weaker tests
 - Without a network, the search for online subtitles answers at once that there are none. 0.8.1 took 8 s to say the same.
 - When a signal ends or suspends the terminal UI, or a part of it crashes, the terminal is put back first. 0.8.1 left it raw, and after a crash in the background it went on drawing.
 - The web app is larger: 0.73 MB of code where 0.8.1 had 0.43 MB, and 0.31 MB against 0.13 MB as the engine sends it, packed.
+- Settings, paired engines, the engine's token, the login service's file and a pulled film are flushed to the disk before the command says they are saved, and `pull` flushes about every second and notes in `FILE.part.flushed` how far it got. 0.8.1 left that to the system, so a power cut could empty them. When a pull goes on and finds 512 bytes of zeros after that point, or a zero at the end, it copies from that point again.
+- `torrential connect` moves a damaged list of paired engines to `remotes.json.damaged` and starts a new one. 0.8.1 stopped there.
 - On Windows, `pull` refuses every file name with `\` or `:`. 0.8.1 read `\` as the end of a folder's name, and refused `:` only behind a drive's letter.

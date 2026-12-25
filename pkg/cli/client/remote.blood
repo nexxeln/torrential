@@ -58,22 +58,47 @@ impl daemon.record.Record for Remote {
     }
 }
 
-fn Remotes.read(paths: daemon.Paths) -> Remotes needs { std.sys.Fs } fails { core.Error } {
+/// The list as it was saved, or what is wrong with it when it is damaged.
+fn Remotes.saved(paths: daemon.Paths) -> Result<Remotes, str> needs { std.sys.Fs } fails { core.Error } {
     let file = paths.remotes()
-    let why = match (try std.sys.Fs.read(file)) {
-        .Ok(bytes) => match (try daemon.record.of<Remotes>(bytes)) { .Ok(remotes) => return remotes, .Err(e) => e.why },
-        .Err(e) => if e.kind is .NotFound { return Remotes { paired: [] } } else { daemon.files.why(e) },
+    match (try std.sys.Fs.read(file)) {
+        .Ok(bytes) => match (try daemon.record.of<Remotes>(bytes)) { .Ok(remotes) => .Ok(remotes), .Err(e) => .Err(e.why) },
+        .Err(e) => if e.kind is .NotFound { .Ok(Remotes { paired: [] }) } else {
+            fail core.Error.new(.StateCorrupt, "cannot read $file: ${daemon.files.why(e)}").hinted("make sure you may read that file, then run the command again")
+        },
     }
-    fail core.Error.new(.StateCorrupt, "cannot read $file: $why").hinted("run torrential connect --local, or connect to the engine again")
 }
 
-fn Remotes.write(r: Remotes, paths: daemon.Paths) needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+fn Remotes.read(paths: daemon.Paths) -> Remotes needs { std.sys.Fs } fails { core.Error } {
+    match Remotes.saved(paths)? {
+        .Ok(remotes) => remotes,
+        .Err(why) => fail core.Error.new(.StateCorrupt, "cannot read ${paths.remotes()}: $why").hinted("run torrential connect --local, or connect to the engine again"),
+    }
+}
+
+/// Writes the list. A damaged one that is there moves aside first, and this returns where to.
+fn Remotes.write(r: Remotes, paths: daemon.Paths) -> Option<str> needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
     let file = paths.remotes()
     let text: [u8] = core.json.encode_pretty(r)
+    // Read again, as pairing may have waited long for a code and another connect may have written a good one meanwhile.
+    let aside: Option<str> = if Remotes.saved(paths)? is .Err(_) { .Some(free_name("$file.damaged")) } else { .None }
     try {
         daemon.files.make_folders(paths.state, 0o777)?
+        if aside is .Some(to) { std.sys.Fs.rename(file, to)? }
         daemon.files.write_private(file, text)?
     } catch { e => fail core.Error.new(.StateCorrupt, "cannot write $file: ${daemon.files.why(e)}") }
+    aside
+}
+
+/// `path`, or `path-2` and so on when that is there already.
+fn free_name(path: str) -> str needs { std.sys.Fs } {
+    let name = path.clone()
+    let n: u64 = 2
+    while (try std.sys.Fs.lstat(name)) is .Ok(_) {
+        name = "$path-$n"
+        n += 1
+    }
+    name
 }
 
 /// The engine on another machine every command drives, or None for this machine's.
@@ -98,11 +123,15 @@ enum Connected { Local, Remote { address: daemon.wire.Address, device: str, vers
 
 pub fn connect_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
     let paths = daemon.Paths.from_process(env)?
-    let remotes = Remotes.read(paths)?
+    let remotes = match Remotes.saved(paths)? { .Ok(saved) => saved, .Err(_) => Remotes { paired: [] } }
     let typed: Option<str> = if m.has("local") { .None } else { m.text("address") }
     let typed = match typed {
         .Some(t) => t,
-        .None => { remotes.using = .None; remotes.write(paths)?; return shown(mode, .Local) }
+        .None => {
+            remotes.using = .None
+            let aside = remotes.write(paths)?
+            return shown(mode, .Local, aside)
+        }
     }
     let (address, linked) = try { daemon.wire.Address.parse(typed)? } catch { e => fail core.Error.new(.Usage, e.why).hinted("pass a URL, a host:port, or a machine's name") }
     if is_this_machine(address) {
@@ -119,10 +148,12 @@ pub fn connect_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) 
             .None => paired(address, typed_code(address, mode)?, env)?,
         },
     }
-    let kept: Vec<Remote> = [p.clone() for p in remotes.paired if p.address != address]
+    // Another connect may have written the list while this one waited for a code.
+    let latest = match Remotes.saved(paths)? { .Ok(saved) => saved, .Err(_) => remotes }
+    let kept: Vec<Remote> = [p.clone() for p in latest.paired if p.address != address]
     kept.push(chosen.clone())
-    Remotes { using: .Some(address), paired: kept }.write(paths)?
-    shown(mode, .Remote { address: chosen.address, device: chosen.device, version: conn.engine_version })
+    let aside = Remotes { using: .Some(address), paired: kept }.write(paths)?
+    shown(mode, .Remote { address: chosen.address, device: chosen.device, version: conn.engine_version }, aside)
 }
 
 /// Pairs with the engine at `address` and checks that it answers this torrential's requests.
@@ -195,7 +226,8 @@ fn pair(address: daemon.wire.Address, code: str) -> Remote needs { std.sys.Host 
     fail core.Error.new(.NotPaired, "the engine at ${address.text()} refused to pair with HTTP ${head.status}: ${if why == "" { "no reason given" } else { why }}")
 }
 
-fn shown(mode: cli.output.Mode, connected: Connected) -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+/// Says which engine every command drives now, and where a damaged list of paired engines went.
+fn shown(mode: cli.output.Mode, connected: Connected, aside: Option<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let doc = match connected {
         .Local => cli.output.Doc {
             body: .Fields { title: [], fields: [("engine", cli.output.styled("this machine's", .Mint))] },
@@ -208,5 +240,6 @@ fn shown(mode: cli.output.Mode, connected: Connected) -> u8 needs { std.sys.Env,
             next: .Some("torrential status"),
         },
     }
+    if aside is .Some(path) { doc.summary.push("the list of paired engines could not be read and is now $path; connect to your other engines again") }
     cli.output.emit(mode, doc, cli.output.typed("connect", connected))
 }

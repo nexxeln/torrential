@@ -14,9 +14,12 @@ const FOLDERS: [str; 3] = ["/etc/ssl/certs", "/etc/pki/tls/certs", "/etc/securit
 pub struct Places { pub file: Option<str>, pub folders: Vec<str> }
 
 /// What `SSL_CERT_FILE` and `SSL_CERT_DIR` say, and None when they say nothing. A file that is set counts even when it is
-/// empty, and then there is no certificate in it. The folders are apart with colons, and empty ones are left out.
-pub fn Places.named(file: Option<str>, folders: Option<str>) -> Option<Places> {
-    let some = [f.clone() for f in (folders ?? "").split(":") if !f.is_empty()]
+/// empty, and then there is no certificate in it. The folders are apart with colons, or with semicolons on Windows, where a colon
+/// follows a drive's letter. Empty ones are left out.
+pub fn Places.named(file: Option<str>, folders: Option<str>) -> Option<Places> { named_apart(file, folders, if std.os.target() is .Windows { ";" } else { ":" }) }
+
+fn named_apart(file: Option<str>, folders: Option<str>, by: str) -> Option<Places> {
+    let some = [f.clone() for f in (folders ?? "").split(by) if !f.is_empty()]
     if file.is_none() && some.is_empty() { .None } else { .Some(Places { file: file.clone(), folders: some }) }
 }
 

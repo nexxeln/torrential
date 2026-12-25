@@ -402,7 +402,7 @@ const SWITCH_WITHIN: i64 = 60
 
 pub fn leave_switching(paths: daemon.Paths, at: i64) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     let text: [u8] = core.json.encode(Switching { pid: std.sys.Process.pid(), at })
-    let _: Option<()> = try daemon.files.write_atomic(paths.switching(), text)
+    let _: Option<()> = try daemon.files.write_note(paths.switching(), text)
 }
 
 /// Whether an engine exited for the login service under a minute before `now`, and no engine has started since.

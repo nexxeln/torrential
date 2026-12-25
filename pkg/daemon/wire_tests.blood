@@ -117,7 +117,7 @@ test "a request is a POST with the token, and its reply is one frame" {
         assert answered == core.json.encode(reply)
         let lines = core.text.split(heard, "\r\n")
         assert lines[0] == "POST /engine?version=0.8.1%2B%C3%A9&wire=12 HTTP/1.0"
-        assert lines[1].starts_with("Host: 127.0.0.1:") && lines[2].starts_with("User-Agent: torrential/0.9.0 (")
+        assert lines[1].starts_with("Host: 127.0.0.1:") && lines[2].starts_with("User-Agent: torrential/0.9.1 (")
         assert [line.clone() for line in lines[3..lines.len()]] == ["Authorization: Bearer abc", "Content-Type: application/json", "Content-Length: 14", "", "{\"op\":\"hello\"}"]
     }
 }

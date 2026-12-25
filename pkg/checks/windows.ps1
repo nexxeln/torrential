@@ -54,7 +54,10 @@ Remove-Item Env:TORRENTIAL_HOME
 
 Say 'install.ps1 installs this build over a running one'
 $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', 'dist' -PassThru
-Start-Sleep 2
+foreach ($try in 1..150) {
+  $probe = New-Object Net.Sockets.TcpClient
+  try { $probe.Connect('127.0.0.1', 8765); break } catch { Start-Sleep -Milliseconds 200 } finally { $probe.Dispose() }
+}
 $dir = "$env:LOCALAPPDATA\Programs\torrential"
 try {
   $env:TORRENTIAL_DOWNLOAD_URL = 'http://127.0.0.1:8765'
@@ -72,8 +75,13 @@ if ($Service) {
   Must 'engine install'
   & schtasks /Query /TN "torrential engine"
   Must 'schtasks /Query'
-  & "$dir\torrential.exe" engine status
-  Must 'engine status'
+  # The task starts it by itself, a little later.
+  $until = (Get-Date).AddSeconds(30)
+  do {
+    Start-Sleep -Milliseconds 200
+    $status = & "$dir\torrential.exe" engine status --json | ConvertFrom-Json
+  } until ($status.engine -eq 'running' -or (Get-Date) -gt $until)
+  if ($status.engine -ne 'running') { throw "30 s after the task started, the engine is $($status.engine)" }
   & "$dir\torrential.exe" engine uninstall
   Must 'engine uninstall'
   & schtasks /Query /TN "torrential engine" 2>$null

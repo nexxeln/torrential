@@ -1,0 +1,219 @@
+/// Pulls whose machine loses its power, on a simulated disk. The cases are those of the report in issue 139.
+namespace cli.client
+
+fn cut_film() -> Vec<u8> { [(n % 251).to_u8() + 1 for n in 0..9000u64] }
+
+/// Serves `cut_film()` until it is asked for /stop.
+fn serve_cut_film(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = cut_film()
+    loop {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let heard = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(heard.view_of()).contains("\r\n\r\n") { if std.sys.Net.recv_upto(fd, mut heard, 65536)? == 0 { break } }
+        let head = std.text.from_utf8_lossy(heard.view_of())
+        let start: u64 = 0
+        for line in core.text.split(head, "\r\n") { if core.text.after(line, "Range: bytes=") is .Some(r) { start = core.text.parse_u64(core.text.split(r, "-")[0]) ?? 0 } }
+        let (status, extra) = if start > 0 { ("206 Partial Content", "Content-Range: bytes $start-${bytes.len() - 1}/${bytes.len()}\r\n") } else { ("200 OK", "") }
+        let out = std.bytes.Bytes.new()
+        out.push_str("HTTP/1.1 $status\r\nContent-Length: ${bytes.len() - start}\r\n${extra}Connection: close\r\n\r\n")
+        out.push_bytes(bytes[start..bytes.len()])
+        let sent: u64 = 0
+        while sent < out.len() { sent += std.sys.Net.send_from(fd, out, sent)? }
+        if head.starts_with("GET /stop") { return }
+    }
+}
+
+/// The power goes off. Each choice is what the disk does with one thing that was never flushed: 0 loses it, 1 keeps it,
+/// and 4 keeps a file's new length but with zeros in it.
+fn power_off(choices: Vec<u64>) needs { std.sim.Disk } {
+    let t = std.Tape.replaying_strict(choices)
+    std.sim.Disk.crash_from(mut t)
+}
+
+fn film_there() -> str needs { std.sys.Fs } {
+    match (try std.sys.Fs.read("/dl/film.mkv")) { .Ok(got) => if got == cut_film() { "whole" } else { "${got.len()} bytes, damaged" }, .Err(_) => "missing" }
+}
+
+fn pull_film(from: Remote) -> str needs { std.sys.Host, std.os.Libc } {
+    let bar = cli.output.Transfer.new(false, 9000)
+    match (try copy(from, "/f", 9000, "/dl/film.mkv", mut bar)) { .Ok(_) => "ok", .Err(e) => e.message }
+}
+
+/// A pull that ended well, then the power cut.
+fn cut_after(from: Remote, choices: Vec<u64>) -> str needs { std.sys.Host, std.os.Libc } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/dl") ?? ()
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/")) ?? ()
+        if pull_film(from) != "ok" { return "not pulled" }
+        power_off(choices)
+        "${film_there()}, pull again: ${pull_film(from)}"
+    }
+}
+
+/// The power cut half way through a pull, then a pull that goes on from there.
+fn cut_during(from: Remote, choices: Vec<u64>) -> str needs { std.sys.Host, std.os.Libc } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/dl") ?? ()
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/")) ?? ()
+        // What `copy` has done by then.
+        let out = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/dl/film.mkv.part"), .ReadWriteCreate, 0o666) ?? return "no file"
+        std.sys.Fs.write_all(out, cut_film()[0..4500]) ?? ()
+        std.sys.Fs.close_quiet(move out)
+        power_off(choices)
+        "pull again: ${pull_film(from)}, ${film_there()}"
+    }
+}
+
+/// What `cut_during` or `cut_after` says for every way to lose or keep up to six unflushed things, and for each file filled with zeros.
+fn each(during: bool) -> Vec<str> needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
+    let from = Remote { address: daemon.wire.Address.local(std.sys.Net.local_port(listener) ?? 0), token: "ab", device: "d" }
+    let seen: Vec<str> = []
+    scope {
+        let server = fork { try serve_cut_film(listener) }
+        for n in 0..70u64 {
+            let choices: Vec<u64> = [if n >= 64 { if i == n - 64 { 4 } else { 1 } } else if i < 6 { (n >> i) & 1 } else { 1 } for i in 0..80u64]
+            let text = if during { cut_during(from, choices) } else { cut_after(from, choices) }
+            if !seen.contains(text) { seen.push(text) }
+        }
+        match (try daemon.wire.exchange(from.address, "GET", "/stop", [], [], READ_WITHIN)) { .Ok(x) => { let (_, reader) = move x; reader.close() }, .Err(_) => {} }
+        let _ = server.join_ok()
+    }
+    std.sys.Net.close(move listener)?
+    seen.sort()
+    seen
+}
+
+test "a pulled file is whole after a power cut" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert each(false)? == ["whole, pull again: ok"] }
+}
+
+test "a pull that goes on after a power cut ends with a whole file" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert each(true)? == ["pull again: ok, whole"] }
+}
+
+/// The same, when the disk had the first `flushed` of 4,500 bytes and kept the file's length without the rest.
+fn cut_after_flush(from: Remote, flushed: u64) -> str needs { std.sys.Host, std.os.Libc } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/dl") ?? ()
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/")) ?? ()
+        let out = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/dl/film.mkv.part"), .ReadWriteCreate, 0o666) ?? return "no file"
+        std.sys.Fs.write_all(out, cut_film()[0..flushed]) ?? ()
+        std.sys.Fs.sync(out, .Stable) ?? ()
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/dl")) ?? ()
+        std.sys.Fs.write_all(out, cut_film()[flushed..4500]) ?? ()
+        std.sys.Fs.close_quiet(move out)
+        power_off([4 for _ in 0..80u64])
+        "${(std.sys.Fs.read("/dl/film.mkv.part") ?? []).len()} left, pull again: ${pull_film(from)}, ${film_there()}"
+    }
+}
+
+test "a pull leaves no zeros where the last flush ended inside a sector" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
+        let from = Remote { address: daemon.wire.Address.local(std.sys.Net.local_port(listener) ?? 0), token: "ab", device: "d" }
+        let said = scope {
+            let server = fork { try serve_cut_film(listener) }
+            let said = [cut_after_flush(from, n) for n in [1000u64, 1024, 1025, 4300, 4499]]
+            match (try daemon.wire.exchange(from.address, "GET", "/stop", [], [], READ_WITHIN)) { .Ok(x) => { let (_, reader) = move x; reader.close() }, .Err(_) => {} }
+            let _ = server.join_ok()
+            said
+        }
+        std.sys.Net.close(move listener)?
+        for s in said { assert s == "4500 left, pull again: ok, whole" }
+    }
+}
+
+/// The same on a real disk, which lost only the end of the `page` in which the first `flushed` bytes stop, and kept all that came
+/// after it.
+fn cut_with_a_page_lost(from: Remote, flushed: u64, page: u64) -> str needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("page")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = "${dir.path()}/film.mkv"
+    let film = cut_film()
+    let end = (flushed / page + 1) * page
+    std.sys.Fs.write("$path.part", [if i >= flushed && i < end { 0 } else { film[i] } for i in 0..8800u64])?
+    daemon.files.write_atomic("$path.part.flushed", "$flushed")?
+    let bar = cli.output.Transfer.new(false, 9000)
+    let said = match (try copy(from, "/f", 9000, path, mut bar)) { .Ok(at) => "from $at", .Err(e) => e.message }
+    "$said, ${if std.sys.Fs.read(path)? == film { "whole" } else { "damaged" }}"
+}
+
+test "a pull finds the lost end of the page in which the last flush stopped" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
+        let from = Remote { address: daemon.wire.Address.local(std.sys.Net.local_port(listener) ?? 0), token: "ab", device: "d" }
+        let cases: Vec<(u64, u64)> = [(1000, 512), (1023, 512), (1000, 4096), (4000, 4096), (4095, 4096)]
+        let said = scope {
+            let server = fork { try serve_cut_film(listener) }
+            let said: Vec<str> = [match (try cut_with_a_page_lost(from, n, page)) { .Ok(s) => s.clone(), .Err(e) => daemon.files.why(e) } for (n, page) in cases]
+            match (try daemon.wire.exchange(from.address, "GET", "/stop", [], [], READ_WITHIN)) { .Ok(x) => { let (_, reader) = move x; reader.close() }, .Err(_) => {} }
+            let _ = server.join_ok()
+            said
+        }
+        std.sys.Net.close(move listener)?
+        for i in 0..cases.len() { assert said[i] == "from ${cases[i].0}, whole" }
+    }
+}
+
+/// The same with a note from an earlier flush, on a disk that lost only the end of the `page` in which the first `flushed` bytes stop, and kept all that came
+/// after it.
+fn cut_with_an_older_note(from: Remote, noted: u64, flushed: u64, page: u64) -> str needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("page")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = "${dir.path()}/film.mkv"
+    let film = cut_film()
+    let end = (flushed / page + 1) * page
+    std.sys.Fs.write("$path.part", [if i >= flushed && i < end { 0 } else { film[i] } for i in 0..8800u64])?
+    daemon.files.write_atomic("$path.part.flushed", "$noted")?
+    let bar = cli.output.Transfer.new(false, 9000)
+    let said = match (try copy(from, "/f", 9000, path, mut bar)) { .Ok(at) => "from $at", .Err(e) => e.message }
+    "$said, ${if std.sys.Fs.read(path)? == film { "whole" } else { "damaged" }}"
+}
+
+test "a pull finds the lost end of a page after the point that its note names" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
+        let from = Remote { address: daemon.wire.Address.local(std.sys.Net.local_port(listener) ?? 0), token: "ab", device: "d" }
+        let cases: Vec<(u64, u64, u64)> = [(500, 1000, 512), (500, 4000, 4096), (1000, 4095, 4096)]
+        let said = scope {
+            let server = fork { try serve_cut_film(listener) }
+            let said: Vec<str> = [match (try cut_with_an_older_note(from, noted, n, page)) { .Ok(s) => s.clone(), .Err(e) => daemon.files.why(e) } for (noted, n, page) in cases]
+            match (try daemon.wire.exchange(from.address, "GET", "/stop", [], [], READ_WITHIN)) { .Ok(x) => { let (_, reader) = move x; reader.close() }, .Err(_) => {} }
+            let _ = server.join_ok()
+            said
+        }
+        std.sys.Net.close(move listener)?
+        for i in 0..cases.len() { assert said[i] == "from ${cases[i].0}, whole" }
+    }
+}
+
+/// A film whose first megabyte has a block of zeros of its own, as many MKV files do.
+fn film_with_zeros() -> Vec<u8> { [if i >= 5000 && i < 9096 { 0 } else { (i % 251).to_u8() + 1 } for i in 0..3_000_000u64] }
+
+test "a pull stopped in a film with zeros of its own goes on from its note, not from the start" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("noted")?
+        defer dir.close()?
+        let path = "${dir.path()}/film.mkv.part"
+        let note = "$path.flushed"
+        std.sys.Fs.write(path, film_with_zeros()[..2_000_000].to_vec())?
+        // What the note says, and where the pull goes on from.
+        let cases: Vec<(Option<str>, u64, bool)> = [(.None, 0, false), (.Some(""), 0, true), (.Some("1500000"), 1_500_000, true), (.Some("4000"), 4000, true), (.Some("2500000"), 0, true)]
+        for (said, from, noted) in cases {
+            if said is .Some(text) { daemon.files.write_atomic(note, text)? }
+            let safe = Safe.read(note, 2_000_000)
+            assert safe.noted == noted
+            assert safe.len == from
+        }
+        let safe = Safe.read(note, 2_000_000)
+        safe.lower(1000)?
+        assert std.sys.Fs.read_text(note)? == "0"
+        let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+        let settled: Result<(), std.sys.IoError> = try safe.settle(file, 2_000_000)
+        std.sys.Fs.close(move file)?
+        settled?
+        assert Safe.read(note, 2_000_000).len == 2_000_000
+    }
+}

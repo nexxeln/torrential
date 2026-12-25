@@ -82,7 +82,23 @@ test "a pull that was killed goes on from the part file it left" {
         let dir = std.r#test.TempDir.with_prefix("pull")?
         defer dir.close()?
         std.sys.Fs.write("${dir.path()}/Sintel.mkv.part", film_bytes()[..700_000].to_vec())?
+        std.sys.Fs.write("${dir.path()}/Sintel.mkv.part.flushed", std.bytes.of_str("700000"))?
         assert pulled("${dir.path()}/Sintel.mkv", .None)? == "700000 700000- true false"
+    }
+}
+
+test "a pull starts over from a small part file whose note is missing or unreadable" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        for (n, note) in [(0u64, Option<str>.None), (1, .Some("")), (2, .Some("70000x")), (3, .Some("700001"))] {
+            let path = "${dir.path()}/film-$n.mkv"
+            std.sys.Fs.write("$path.part", film_bytes()[..700_000].to_vec())?
+            if note is .Some(text) { daemon.files.write_atomic("$path.part.flushed", text)? }
+            assert pulled(path, .None)? == "0 - true false"
+            assert !std.sys.Fs.exists("$path.part.flushed")?
+        }
+        assert Safe.read("${dir.path()}/none", UNFLUSHED + 4500).len == 4500
     }
 }
 
@@ -93,6 +109,7 @@ test "a second pull of a file another pull is copying is refused, and leaves its
         let path = "${dir.path()}/Sintel.mkv"
         let begun = film_bytes()[..700_000].to_vec()
         std.sys.Fs.write("$path.part", begun.clone())?
+        std.sys.Fs.write("$path.part.flushed", std.bytes.of_str("700000"))?
         let first = std.sys.Fs.open("$path.part", .ReadWriteCreate)?
         let held: Result<(), std.sys.IoError> = try std.sys.Fs.lock(first, .ExclusiveNonBlocking)
         let from = Remote { address: daemon.wire.Address.local(1), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
