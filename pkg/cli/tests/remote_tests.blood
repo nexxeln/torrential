@@ -144,6 +144,27 @@ test "a damaged state file is described in the words of 0.8.1" {
     }
 }
 
+test "connect gets out of a damaged list of paired engines, and keeps it" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !asked_for() { return }
+        // 0.8.1 asks for this very command and refuses it.
+        for damaged in ["", "{\"using\":null}"] {
+            let home = Home.fake("")?
+            defer (move home).close()
+            let path = "${home.state()}/remotes.json"
+            assert home.say("status")?.code == 0
+            put(path, damaged)?
+            assert home.say("status")?.code == 6
+            let run = home.say("connect --local")?
+            assert run.code == 0
+            assert run.out.contains("$path.damaged")
+            assert text_at("$path.damaged") == damaged
+            assert home.say("status")?.code == 0
+            assert !home.say("connect --local")?.out.contains("damaged")
+        }
+    }
+}
+
 /// What `tailscale status --json` prints on a machine named box.
 const TAILSCALE: str = r#"{"BackendState":"Running","Self":{"DNSName":"box.tail1234.ts.net.","TailscaleIPs":["100.101.102.103"]}}"#
 
