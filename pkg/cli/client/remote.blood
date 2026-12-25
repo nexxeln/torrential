@@ -148,7 +148,9 @@ pub fn connect_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) 
             .None => paired(address, typed_code(address, mode)?, env)?,
         },
     }
-    let kept: Vec<Remote> = [p.clone() for p in remotes.paired if p.address != address]
+    // Another connect may have written the list while this one waited for a code.
+    let latest = match Remotes.saved(paths)? { .Ok(saved) => saved, .Err(_) => remotes }
+    let kept: Vec<Remote> = [p.clone() for p in latest.paired if p.address != address]
     kept.push(chosen.clone())
     let aside = Remotes { using: .Some(address), paired: kept }.write(paths)?
     shown(mode, .Remote { address: chosen.address, device: chosen.device, version: conn.engine_version }, aside)
