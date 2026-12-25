@@ -125,23 +125,67 @@ test "a pull leaves no zeros where the last flush ended inside a sector" {
     }
 }
 
-test "a part file with a sign of a power cut does not count from where it was last flushed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let dir = std.r#test.TempDir.with_prefix("sound")?
-        defer dir.close()?
-        let cases: Vec<(u64, u64, u64, u64)> = [
-            // The bytes there, where the zeros start and end, and what a pull keeps.
-            (4500, 0, 0, 4500), (4500, 0, 4500, 0), (4500, 1024, 1536, 0), (4500, 1000, 1600, 0), (4500, 1025, 4500, 0), (4500, 4300, 4500, 0),
-            (4500, 1100, 1500, 4500), (0, 0, 0, 0), (UNFLUSHED + 4500, 0, 4500, UNFLUSHED + 4500), (UNFLUSHED + 4500, 9000, 10000, 4500),
-        ]
-        for (len, from, to, kept) in cases {
-            let path = "${dir.path()}/film.mkv.part"
-            std.sys.Fs.write(path, [if i >= from && i < to { 0 } else { 7 } for i in 0..len])?
-            let file = std.sys.Fs.open(path, .ReadWriteCreate)?
-            let said = try sound(file, len - std.num.min<u64>(len, UNFLUSHED), len)
-            std.sys.Fs.close(move file)?
-            assert said? == kept
+/// The same on a real disk, which lost only the end of the `page` in which the first `flushed` bytes stop, and kept all that came
+/// after it.
+fn cut_with_a_page_lost(from: Remote, flushed: u64, page: u64) -> str needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("page")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = "${dir.path()}/film.mkv"
+    let film = cut_film()
+    let end = (flushed / page + 1) * page
+    std.sys.Fs.write("$path.part", [if i >= flushed && i < end { 0 } else { film[i] } for i in 0..8800u64])?
+    daemon.files.write_atomic("$path.part.flushed", "$flushed")?
+    let bar = cli.output.Transfer.new(false, 9000)
+    let said = match (try copy(from, "/f", 9000, path, mut bar)) { .Ok(at) => "from $at", .Err(e) => e.message }
+    "$said, ${if std.sys.Fs.read(path)? == film { "whole" } else { "damaged" }}"
+}
+
+test "a pull finds the lost end of the page in which the last flush stopped" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
+        let from = Remote { address: daemon.wire.Address.local(std.sys.Net.local_port(listener) ?? 0), token: "ab", device: "d" }
+        let cases: Vec<(u64, u64)> = [(1000, 512), (1023, 512), (1000, 4096), (4000, 4096), (4095, 4096)]
+        let said = scope {
+            let server = fork { try serve_cut_film(listener) }
+            let said: Vec<str> = [match (try cut_with_a_page_lost(from, n, page)) { .Ok(s) => s.clone(), .Err(e) => daemon.files.why(e) } for (n, page) in cases]
+            match (try daemon.wire.exchange(from.address, "GET", "/stop", [], [], READ_WITHIN)) { .Ok(x) => { let (_, reader) = move x; reader.close() }, .Err(_) => {} }
+            let _ = server.join_ok()
+            said
         }
+        std.sys.Net.close(move listener)?
+        for i in 0..cases.len() { assert said[i] == "from ${cases[i].0}, whole" }
+    }
+}
+
+/// The same with a note from an earlier flush, on a disk that lost only the end of the `page` in which the first `flushed` bytes stop, and kept all that came
+/// after it.
+fn cut_with_an_older_note(from: Remote, noted: u64, flushed: u64, page: u64) -> str needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("page")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = "${dir.path()}/film.mkv"
+    let film = cut_film()
+    let end = (flushed / page + 1) * page
+    std.sys.Fs.write("$path.part", [if i >= flushed && i < end { 0 } else { film[i] } for i in 0..8800u64])?
+    daemon.files.write_atomic("$path.part.flushed", "$noted")?
+    let bar = cli.output.Transfer.new(false, 9000)
+    let said = match (try copy(from, "/f", 9000, path, mut bar)) { .Ok(at) => "from $at", .Err(e) => e.message }
+    "$said, ${if std.sys.Fs.read(path)? == film { "whole" } else { "damaged" }}"
+}
+
+test "a pull finds the lost end of a page after the point that its note names" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
+        let from = Remote { address: daemon.wire.Address.local(std.sys.Net.local_port(listener) ?? 0), token: "ab", device: "d" }
+        let cases: Vec<(u64, u64, u64)> = [(500, 1000, 512), (500, 4000, 4096), (1000, 4095, 4096)]
+        let said = scope {
+            let server = fork { try serve_cut_film(listener) }
+            let said: Vec<str> = [match (try cut_with_an_older_note(from, noted, n, page)) { .Ok(s) => s.clone(), .Err(e) => daemon.files.why(e) } for (noted, n, page) in cases]
+            match (try daemon.wire.exchange(from.address, "GET", "/stop", [], [], READ_WITHIN)) { .Ok(x) => { let (_, reader) = move x; reader.close() }, .Err(_) => {} }
+            let _ = server.join_ok()
+            said
+        }
+        std.sys.Net.close(move listener)?
+        for i in 0..cases.len() { assert said[i] == "from ${cases[i].0}, whole" }
     }
 }
 
@@ -156,15 +200,12 @@ test "a pull stopped in a film with zeros of its own goes on from its note, not 
         let note = "$path.flushed"
         std.sys.Fs.write(path, film_with_zeros()[..2_000_000].to_vec())?
         // What the note says, and where the pull goes on from.
-        let cases: Vec<(Option<str>, u64, bool)> = [(.None, 0, false), (.Some(""), 0, true), (.Some("1500000"), 2_000_000, true), (.Some("4000"), 4000, true), (.Some("2500000"), 0, true)]
+        let cases: Vec<(Option<str>, u64, bool)> = [(.None, 0, false), (.Some(""), 0, true), (.Some("1500000"), 1_500_000, true), (.Some("4000"), 4000, true), (.Some("2500000"), 0, true)]
         for (said, from, noted) in cases {
             if said is .Some(text) { daemon.files.write_atomic(note, text)? }
             let safe = Safe.read(note, 2_000_000)
             assert safe.noted == noted
-            let file = std.sys.Fs.open(path, .ReadWriteCreate)?
-            let went = try sound(file, safe.len, 2_000_000)
-            std.sys.Fs.close(move file)?
-            assert went? == from
+            assert safe.len == from
         }
         let safe = Safe.read(note, 2_000_000)
         safe.lower(1000)?
