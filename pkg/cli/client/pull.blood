@@ -133,7 +133,7 @@ fn copy(from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Tran
     }
     // Renamed while still locked, so a pull that opens `path.part` just before never finds it whole and unlocked.
     try {
-        daemon.files.flush(out)?
+        settle(out, size, unflushed)?
         std.sys.Fs.rename(part, path)?
         daemon.files.flush_folder(path)?
     } catch { e => fail unwritten(e, path) }
@@ -141,25 +141,35 @@ fn copy(from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Tran
 }
 
 /// How many of the `left` bytes of the part file `out` a pull can go on from. When the power went off during an earlier pull, a
-/// file system may have kept the file's length but not the bytes `UNFLUSHED` allows to be missing, which then read as zeros. So
-/// this ends before the first sector of zeros there. A film may have such a sector of its own, and copying from there again does
-/// no harm.
+/// file system may have kept the file's length but not all of the last `UNFLUSHED` bytes, and what it lost reads as zeros. A
+/// sector of zeros there, or a zero at the very end, is a sign of that, and then none of those bytes count. A film may have such
+/// zeros of its own, and copying the bytes again does no harm.
 fn sound(out: std.os.Fd, left: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let at = (if left > UNFLUSHED { left - UNFLUSHED } else { 0 }) / SECTOR * SECTOR
+    let flushed = left - std.num.min<u64>(left, UNFLUSHED)
+    let at = flushed / SECTOR * SECTOR
     let bytes = std.bytes.Bytes.new()
     while at < left {
         bytes.clear()
-        if std.sys.Fs.read_at(out, at, std.num.min<u64>(left - at, 1 << 20), mut bytes)? == 0 { return at }
+        if std.sys.Fs.read_at(out, at, std.num.min<u64>(left - at, 1 << 20), mut bytes)? == 0 { return flushed }
         let got = bytes.view_of()
         let from: u64 = 0
         while from < got.len {
             let to = std.num.min<u64>(from + SECTOR, got.len)
-            if (got[from..to].all { b => b == 0 }) { return at + from }
+            if (got[from..to].all { b => b == 0 }) || at + to == left && got[to - 1] == 0 { return flushed }
             from = to
         }
         at += got.len
     }
     left
+}
+
+/// Flushes `out`, of whose `len` bytes the last `unflushed` may not be on the disk yet. When that fails they are cut off, since
+/// the system may count them as written from then on, and the next pull would take them for good.
+fn settle(out: std.os.Fd, len: u64, unflushed: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { daemon.files.flush(out)? } catch { e => {
+        let _: Option<()> = try std.sys.Fs.truncate(out, len - std.num.min<u64>(len, unflushed))
+        fail e
+    } }
 }
 
 fn length(out: std.os.Fd, part: str) -> u64 needs { std.sys.Fs } fails { core.Error } { try { std.sys.Fs.size(out)? } catch { e => fail unwritten(e, part) } }
@@ -205,7 +215,7 @@ fn receive(address: daemon.wire.Address, head: daemon.wire.Head, mut body: daemo
         let more: Option<bool> = try body.read(mut bytes)
         if more != Option.Some(true) { break }
         if unflushed + bytes.len() > UNFLUSHED {
-            try { daemon.files.flush(out)? } catch { e => fail unwritten(e, "the file") }
+            try { settle(out, at, unflushed)? } catch { e => fail unwritten(e, "the file") }
             unflushed = 0
         }
         unflushed += bytes.len()

@@ -93,13 +93,46 @@ test "a pull that goes on after a power cut ends with a whole file" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert each(true)? == ["pull again: ok, whole"] }
 }
 
-test "a pull goes on before the first sector of zeros a power cut may have left" {
+/// The same, when the disk had the first `flushed` of 4,500 bytes and kept the file's length without the rest.
+fn cut_after_flush(from: Remote, flushed: u64) -> str needs { std.sys.Host, std.os.Libc } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/dl") ?? ()
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/")) ?? ()
+        let out = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/dl/film.mkv.part"), .ReadWriteCreate, 0o666) ?? return "no file"
+        std.sys.Fs.write_all(out, cut_film()[0..flushed]) ?? ()
+        std.sys.Fs.sync(out, .Stable) ?? ()
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/dl")) ?? ()
+        std.sys.Fs.write_all(out, cut_film()[flushed..4500]) ?? ()
+        std.sys.Fs.close_quiet(move out)
+        power_off([4 for _ in 0..80u64])
+        "${(std.sys.Fs.read("/dl/film.mkv.part") ?? []).len()} left, pull again: ${pull_film(from)}, ${film_there()}"
+    }
+}
+
+test "a pull leaves no zeros where the last flush ended inside a sector" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
+        let from = Remote { address: daemon.wire.Address.local(std.sys.Net.local_port(listener) ?? 0), token: "ab", device: "d" }
+        let said = scope {
+            let server = fork { try serve_cut_film(listener) }
+            let said = [cut_after_flush(from, n) for n in [1000u64, 1024, 1025, 4300, 4499]]
+            match (try daemon.wire.exchange(from.address, "GET", "/stop", [], [], READ_WITHIN)) { .Ok(x) => { let (_, reader) = move x; reader.close() }, .Err(_) => {} }
+            let _ = server.join_ok()
+            said
+        }
+        std.sys.Net.close(move listener)?
+        for s in said { assert s == "4500 left, pull again: ok, whole" }
+    }
+}
+
+test "a part file with a sign of a power cut does not count from where it was last flushed" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.with_prefix("sound")?
         defer dir.close()?
         let cases: Vec<(u64, u64, u64, u64)> = [
             // The bytes there, where the zeros start and end, and what a pull keeps.
-            (4500, 0, 0, 4500), (4500, 0, 4500, 0), (4500, 1024, 1536, 1024), (4500, 1000, 1600, 1024), (4500, 1100, 1500, 4500), (4500, 4096, 4500, 4096), (0, 0, 0, 0),
+            (4500, 0, 0, 4500), (4500, 0, 4500, 0), (4500, 1024, 1536, 0), (4500, 1000, 1600, 0), (4500, 1025, 4500, 0), (4500, 4300, 4500, 0),
+            (4500, 1100, 1500, 4500), (0, 0, 0, 0), (UNFLUSHED + 4500, 0, 4500, UNFLUSHED + 4500), (UNFLUSHED + 4500, 9000, 10000, 4500),
         ]
         for (len, from, to, kept) in cases {
             let path = "${dir.path()}/film.mkv.part"
