@@ -101,17 +101,35 @@ fn unwritten(e: std.sys.IoError, what: str) -> core.Error { core.Error.new(.Stor
 /// locked until it is renamed, and another pull of the same file meanwhile is refused. Once this returns, the file outlasts a
 /// power cut.
 fn copy(from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Transfer) -> u64 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
-    let there: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
-    if there is .Some(found) {
-        if found.len == size { bar.advance(size); return size }
-        fail core.Error.new(.PathConflict, "$path is there already, at another size").hinted("move it away, then pull again")
-    }
+    if is_there(path, size)? { bar.advance(size); return size }
     let part = "$path.part"
     if daemon.files.parent(part) is .Some(up) { try { daemon.files.make_folders(up, 0o777)? } catch { e => fail unwritten(e, up) } }
     let out = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .ReadWriteCreate, 0o666)? } catch { e => fail unwritten(e, part) }
     defer std.sys.Fs.close_quiet(move out)
     try { std.sys.Fs.lock(out, .ExclusiveNonBlocking)? } catch {
         e => fail if e.kind is .WouldBlock { core.Error.new(.PathConflict, "another torrential pull is copying $path now").hinted("wait for that pull to finish") } else { unwritten(e, part) }
+    }
+    copy_locked(out, from, route, size, path, mut bar)?
+}
+
+/// Whether the whole file is at `path` already. One of another size there is refused.
+fn is_there(path: str, size: u64) -> bool needs { std.sys.Fs } fails { core.Error } {
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match there {
+        .Some(found) if found.len == size => true,
+        .Some(_) => fail core.Error.new(.PathConflict, "$path is there already, at another size").hinted("move it away, then pull again"),
+        .None => false,
+    }
+}
+
+/// Goes on with `copy` once `out`, opened as `path.part`, is locked.
+fn copy_locked(out: std.os.Fd, from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Transfer) -> u64 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    let part = "$path.part"
+    // Another pull may have finished between the open and the lock. `out` is then that finished file, or a new and empty one.
+    if is_there(path, size)? {
+        if length(out, part)? < size { let _ = try std.sys.Fs.remove(part) }
+        bar.advance(size)
+        return size
     }
     let left = length(out, part)?
     let safe = Safe.read("$part.flushed", left)

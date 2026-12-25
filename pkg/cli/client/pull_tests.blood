@@ -87,6 +87,28 @@ test "a pull that was killed goes on from the part file it left" {
     }
 }
 
+test "a pull that gets the lock only after another has finished leaves the film alone" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        let path = "${dir.path()}/Sintel.mkv"
+        // Nobody listens there, so whatever it cut off would stay away.
+        let from = Remote { address: daemon.wire.Address.local(1), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
+        for opened_before in [true, false] {
+            std.sys.Fs.write("$path.part", film_bytes())?
+            if !opened_before { std.sys.Fs.rename("$path.part", path)? }
+            let out = std.sys.Fs.open("$path.part", .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move out)
+            if opened_before { std.sys.Fs.rename("$path.part", path)? }
+            let bar = cli.output.Transfer.new(false, 3_000_000)
+            let copied: Result<u64, core.Error> = try { copy_locked(out, from, "/9b52/0/Sintel.mkv", 3_000_000, path, mut bar)? }
+            assert copied is .Ok(n) && n == 3_000_000
+            assert std.sys.Fs.read(path)? == film_bytes() && !std.sys.Fs.exists("$path.part")?
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
 test "a pull starts over from a small part file whose note is missing or unreadable" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("pull")?
