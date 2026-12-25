@@ -6,6 +6,8 @@ namespace cli.client
 const READ_WITHIN: u64 = 30 * SECOND
 /// Cut transfers in a row with nothing received, after which a pull gives up until it runs again.
 const TRIES: u32 = 4
+/// How often a pull opens a part file that is gone by the time it is locked.
+const OPENS: u32 = 5
 /// How much of a part file may wait to be written to the disk, and for how long, and so how much of its end a power cut can damage.
 const UNFLUSHED: u64 = 64 << 20
 const FLUSH_AFTER: u64 = SECOND
@@ -104,6 +106,15 @@ fn copy(from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Tran
     if is_there(path, size)? { bar.advance(size); return size }
     let part = "$path.part"
     if daemon.files.parent(part) is .Some(up) { try { daemon.files.make_folders(up, 0o777)? } catch { e => fail unwritten(e, up) } }
+    for _ in 0..OPENS {
+        if copy_opened(from, route, size, path, mut bar)? is .Some(resumed_at) { return resumed_at }
+    }
+    fail swapped(part)
+}
+
+/// `copy` through `path.part` as it is now. None when that was renamed or deleted before it was locked, so that another try is due.
+fn copy_opened(from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Transfer) -> Option<u64> needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    let part = "$path.part"
     let out = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .ReadWriteCreate, 0o666)? } catch { e => fail unwritten(e, part) }
     defer std.sys.Fs.close_quiet(move out)
     try { std.sys.Fs.lock(out, .ExclusiveNonBlocking)? } catch {
@@ -111,6 +122,14 @@ fn copy(from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Tran
     }
     copy_locked(out, from, route, size, path, mut bar)?
 }
+
+/// Whether `part` still names a file as long as `out`. Without that, `out` may be a finished film that has another name by now.
+fn is_named(out: std.os.Fd, part: str) -> bool needs { std.sys.Fs } fails { core.Error } {
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(part))
+    match there { .Some(found) => found.len == length(out, part)?, .None => false }
+}
+
+fn swapped(part: str) -> core.Error { core.Error.new(.PathConflict, "$part was moved or deleted during the pull").hinted("run torrential pull again") }
 
 /// Whether the whole file is at `path` already. One of another size there is refused.
 fn is_there(path: str, size: u64) -> bool needs { std.sys.Fs } fails { core.Error } {
@@ -122,15 +141,16 @@ fn is_there(path: str, size: u64) -> bool needs { std.sys.Fs } fails { core.Erro
     }
 }
 
-/// Goes on with `copy` once `out`, opened as `path.part`, is locked.
-fn copy_locked(out: std.os.Fd, from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Transfer) -> u64 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+/// Goes on with `copy` once `out`, opened as `path.part`, is locked. None when that is not its name any more.
+fn copy_locked(out: std.os.Fd, from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Transfer) -> Option<u64> needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     let part = "$path.part"
     // Another pull may have finished between the open and the lock. `out` is then that finished file, or a new and empty one.
     if is_there(path, size)? {
-        if length(out, part)? < size { let _ = try std.sys.Fs.remove(part) }
+        if size == 0 || length(out, part)? < size { let _ = try std.sys.Fs.remove(part) }
         bar.advance(size)
-        return size
+        return .Some(size)
     }
+    if !is_named(out, part)? { return .None }
     let left = length(out, part)?
     let safe = Safe.read("$part.flushed", left)
     let resumed_at = if left > size { size } else { safe.len }
@@ -156,10 +176,13 @@ fn copy_locked(out: std.os.Fd, from: Remote, route: str, size: u64, path: str, m
     try {
         safe.flush(out)?
         if safe.noted { daemon.files.remove(safe.note)? }
+    } catch { e => fail unwritten(e, path) }
+    if !is_named(out, part)? { fail swapped(part) }
+    try {
         std.sys.Fs.rename(part, path)?
         daemon.files.flush_folder(path)?
     } catch { e => fail unwritten(e, path) }
-    resumed_at
+    .Some(resumed_at)
 }
 
 /// How much of a part file is surely on the disk. The file `note` says so, and a pull goes on from there: what came after it may

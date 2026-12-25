@@ -101,11 +101,48 @@ test "a pull that gets the lock only after another has finished leaves the film 
             defer std.sys.Fs.close_quiet(move out)
             if opened_before { std.sys.Fs.rename("$path.part", path)? }
             let bar = cli.output.Transfer.new(false, 3_000_000)
-            let copied: Result<u64, core.Error> = try { copy_locked(out, from, "/9b52/0/Sintel.mkv", 3_000_000, path, mut bar)? }
-            assert copied is .Ok(n) && n == 3_000_000
+            let copied: Result<Option<u64>, core.Error> = try { copy_locked(out, from, "/9b52/0/Sintel.mkv", 3_000_000, path, mut bar)? }
+            assert copied is .Ok(.Some(n)) && n == 3_000_000
             assert std.sys.Fs.read(path)? == film_bytes() && !std.sys.Fs.exists("$path.part")?
             std.sys.Fs.remove(path)?
         }
+    }
+}
+
+test "a pull whose part file got another name before the lock leaves that file alone" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        let path = "${dir.path()}/Sintel.mkv"
+        let from = Remote { address: daemon.wire.Address.local(1), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
+        // Another pull finished the film and someone moved it away, and maybe a third pull has begun a new part file.
+        for begun in [false, true] {
+            std.sys.Fs.write("$path.part", film_bytes())?
+            let out = std.sys.Fs.open("$path.part", .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move out)
+            std.sys.Fs.rename("$path.part", "$path.moved")?
+            if begun { std.sys.Fs.write("$path.part", [7u8, 7])? }
+            let bar = cli.output.Transfer.new(false, 3_000_000)
+            let copied: Result<Option<u64>, core.Error> = try { copy_locked(out, from, "/9b52/0/Sintel.mkv", 3_000_000, path, mut bar)? }
+            assert copied is .Ok(.None)
+            assert std.sys.Fs.read("$path.moved")? == film_bytes() && std.sys.Fs.exists("$path.part")? == begun
+        }
+    }
+}
+
+test "a pull that comes after an empty file was finished leaves no part file" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        let path = "${dir.path()}/empty.srt"
+        let from = Remote { address: daemon.wire.Address.local(1), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
+        std.sys.Fs.write(path, [])?
+        let out = std.sys.Fs.open("$path.part", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move out)
+        let bar = cli.output.Transfer.new(false, 0)
+        let copied: Result<Option<u64>, core.Error> = try { copy_locked(out, from, "/9b52/0/empty.srt", 0, path, mut bar)? }
+        assert copied is .Ok(.Some(n)) && n == 0
+        assert !std.sys.Fs.exists("$path.part")?
     }
 }
 
