@@ -737,6 +737,8 @@ fn Keeper.add(mut k: Keeper, t: daemon.AddTorrent) needs { std.sys.Clock, std.sy
     // Set in resume data saved during such a check.
     p.flags.stop_when_ready = false
     p.file_priorities = []
+    // 0.8.1 saved those of a selection that is finished, and they would hold back a file selected later.
+    p.piece_priorities = []
     let all = files.is_some() && t.wanted is .Some(wanted) && !wanted.contains(false)
     if !all {
         // Every other file is skipped, also those that a magnet's metadata reveals later.
