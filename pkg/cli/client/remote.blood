@@ -58,25 +58,47 @@ impl daemon.record.Record for Remote {
     }
 }
 
-fn Remotes.read(paths: daemon.Paths) -> Remotes needs { std.sys.Fs } fails { core.Error } {
+/// The list as it was saved, or what is wrong with it when it is damaged.
+fn Remotes.saved(paths: daemon.Paths) -> Result<Remotes, str> needs { std.sys.Fs } fails { core.Error } {
     let file = paths.remotes()
-    let why = match (try std.sys.Fs.read(file)) {
-        .Ok(bytes) => match (try daemon.record.of<Remotes>(bytes)) { .Ok(remotes) => return remotes, .Err(e) => e.why },
-        .Err(e) => if e.kind is .NotFound { return Remotes { paired: [] } } else { daemon.files.why(e) },
+    match (try std.sys.Fs.read(file)) {
+        .Ok(bytes) => match (try daemon.record.of<Remotes>(bytes)) { .Ok(remotes) => .Ok(remotes), .Err(e) => .Err(e.why) },
+        .Err(e) => if e.kind is .NotFound { .Ok(Remotes { paired: [] }) } else {
+            fail core.Error.new(.StateCorrupt, "cannot read $file: ${daemon.files.why(e)}").hinted("make sure you may read that file, then run the command again")
+        },
     }
-    fail core.Error.new(.StateCorrupt, "cannot read $file: $why").hinted("run torrential connect --local, or connect to the engine again")
 }
 
-/// Writes the list. One that is `unread`, because it is damaged, first moves aside, and this returns where to.
-fn Remotes.write(r: Remotes, paths: daemon.Paths, unread: bool) -> Option<str> needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
+fn Remotes.read(paths: daemon.Paths) -> Remotes needs { std.sys.Fs } fails { core.Error } {
+    match Remotes.saved(paths)? {
+        .Ok(remotes) => remotes,
+        .Err(why) => fail core.Error.new(.StateCorrupt, "cannot read ${paths.remotes()}: $why").hinted("run torrential connect --local, or connect to the engine again"),
+    }
+}
+
+/// Writes the list. A damaged one that is there moves aside first, and this returns where to.
+fn Remotes.write(r: Remotes, paths: daemon.Paths) -> Option<str> needs { host.Calls, std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.Error } {
     let file = paths.remotes()
     let text: [u8] = core.json.encode_pretty(r)
+    // Read again, as pairing may have waited long for a code and another connect may have written a good one meanwhile.
+    let aside: Option<str> = if Remotes.saved(paths)? is .Err(_) { .Some(free_name("$file.damaged")) } else { .None }
     try {
         daemon.files.make_folders(paths.state, 0o777)?
-        if unread { std.sys.Fs.rename(file, "$file.damaged")? }
+        if aside is .Some(to) { std.sys.Fs.rename(file, to)? }
         daemon.files.write_private(file, text)?
     } catch { e => fail core.Error.new(.StateCorrupt, "cannot write $file: ${daemon.files.why(e)}") }
-    if unread { .Some("$file.damaged") } else { .None }
+    aside
+}
+
+/// `path`, or `path-2` and so on when that is there already.
+fn free_name(path: str) -> str needs { std.sys.Fs } {
+    let name = path.clone()
+    let n: u64 = 2
+    while (try std.sys.Fs.lstat(name)) is .Ok(_) {
+        name = "$path-$n"
+        n += 1
+    }
+    name
 }
 
 /// The engine on another machine every command drives, or None for this machine's.
@@ -101,15 +123,13 @@ enum Connected { Local, Remote { address: daemon.wire.Address, device: str, vers
 
 pub fn connect_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Calls } fails { core.Error } {
     let paths = daemon.Paths.from_process(env)?
-    let saved: Option<Remotes> = try Remotes.read(paths)
-    let unread = saved.is_none()
-    let remotes = move saved ?? Remotes { paired: [] }
+    let remotes = match Remotes.saved(paths)? { .Ok(saved) => saved, .Err(_) => Remotes { paired: [] } }
     let typed: Option<str> = if m.has("local") { .None } else { m.text("address") }
     let typed = match typed {
         .Some(t) => t,
         .None => {
             remotes.using = .None
-            let aside = remotes.write(paths, unread)?
+            let aside = remotes.write(paths)?
             return shown(mode, .Local, aside)
         }
     }
@@ -130,7 +150,7 @@ pub fn connect_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env) 
     }
     let kept: Vec<Remote> = [p.clone() for p in remotes.paired if p.address != address]
     kept.push(chosen.clone())
-    let aside = Remotes { using: .Some(address), paired: kept }.write(paths, unread)?
+    let aside = Remotes { using: .Some(address), paired: kept }.write(paths)?
     shown(mode, .Remote { address: chosen.address, device: chosen.device, version: conn.engine_version }, aside)
 }
 

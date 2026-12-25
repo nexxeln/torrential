@@ -161,6 +161,14 @@ test "connect gets out of a damaged list of paired engines, and keeps it" {
             assert text_at("$path.damaged") == damaged
             assert home.say("status")?.code == 0
             assert !home.say("connect --local")?.out.contains("damaged")
+            put(path, "again")?
+            assert home.say("connect --local")?.out.contains("$path.damaged-2")
+            assert text_at("$path.damaged") == damaged && text_at("$path.damaged-2") == "again"
+            // What the system will not read is not damaged, and stays where it is.
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            assert home.say("connect --local")?.code != 0
+            assert there(path) && !there("$path.damaged-3")
         }
     }
 }
