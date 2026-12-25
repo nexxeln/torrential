@@ -45,8 +45,17 @@ fn hex(id: core.TorrentId) -> bsqlite.OwnedVal { text(id.hex()) }
 
 /// A failed ownership lookup must never turn a claimed play into free space.
 fn Store.unclaimed(s: Store, id: core.TorrentId) -> bool needs { std.sys.Fs } {
-    let found = rows(s.path, s.conn, "SELECT 1 FROM user_downloads WHERE job=?1 LIMIT 1", [hex(id)]) ?? return false
-    found.is_empty()
+    let found = rows(s.path, s.conn, "SELECT 1 FROM media_requests WHERE job=?1 AND intent<>'stream' LIMIT 1", [hex(id)]) ?? return false
+    if !found.is_empty() { return false }
+    let waiting = rows(s.path,s.conn,"SELECT 1 FROM managed_jobs WHERE job=?1 AND (abandoned IS NULL OR abandoned>0)",[hex(id)]) ?? return false
+    waiting.is_empty()
+}
+
+fn Store.disposable(s: Store) -> Vec<core.TorrentId> needs { std.sys.Fs } {
+    let list = rows(s.path,s.conn,"SELECT job FROM managed_jobs WHERE abandoned=0 AND job NOT IN (SELECT job FROM user_downloads) AND job NOT IN (SELECT job FROM media_links)",[]) ?? return []
+    let out: Vec<core.TorrentId> = []
+    for row in list { if core.TorrentId.of_hex(row.text(0) ?? "") is .Some(id) { out.push(id) } }
+    out
 }
 fn text_or_null(s: Option<str>) -> bsqlite.OwnedVal { match s { .Some(s) => text(s), .None => .Null } }
 

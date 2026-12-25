@@ -1,0 +1,208 @@
+/// Administrator operations are serialized. No SQLite lock is held during a
+/// Jellyfin call; a retry discovers completed steps by immutable ID and path.
+namespace daemon.devices
+
+@derive(core.Wire)
+struct Managed {
+    id: str
+    username: str
+    remote: str
+    stage: str
+    role: str
+    enabled: bool
+    sessions: i64
+    movies: str
+    tv: str
+}
+
+@derive(core.Wire)
+struct Directory { users: Vec<Managed>, health: str }
+
+@derive(core.Wire)
+struct Operation {
+    action: str
+    quota: Option<u64> = .None
+    downloads: Option<bool> = .None
+    id: str = ""
+    username: str = ""
+    password: str = ""
+}
+
+fn Devices.directory(d: Devices) -> Vec<Managed> needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let result = d.rows("SELECT p.local_id,p.username,p.remote,p.stage,u.role,u.enabled,u.username,p.movies,p.tv FROM provisioning p LEFT JOIN users u ON u.jellyfin_id=p.remote ORDER BY p.username", [])?
+    let active = d.rows("SELECT user_id,count(*) FROM sessions WHERE expires>?1 GROUP BY user_id", [.Int(daemon.log.now())])?
+    let out: Vec<Managed> = []
+    for r in result.rows {
+        let count: i64 = 0
+        for s in active.rows { if s.vals[0].as_str() == r.vals[2].as_str() { count = s.vals[1].as_i64() ?? 0 } }
+        out.push(Managed {
+            id: r.vals[0].as_str() ?? fail denied(), username: r.vals[6].as_str() ?? r.vals[1].as_str() ?? fail denied(),
+            remote: r.vals[2].as_str() ?? "", stage: r.vals[3].as_str() ?? "", role: r.vals[4].as_str() ?? "user",
+            enabled: r.vals[5].as_i64() == .Some(1), sessions: count,
+            movies: r.vals[7].as_str() ?? "", tv: r.vals[8].as_str() ?? "",
+        })
+    }
+    out
+}
+
+fn blocked(message: str) -> core.Error { core.Error.new(.JobConflict, message) }
+
+fn preflight(c: jellyfin.Client) needs { jellyfin.Network } fails { core.Error } {
+    for user in c.users()? {
+        if !user.policy.admin && user.policy.all_folders {
+            fail blocked("Jellyfin account ${user.name} has access to all folders. Restrict it in Jellyfin before creating private libraries.")
+        }
+    }
+}
+
+fn directory(path: str) needs { std.sys.Fs } fails { core.Error } {
+    try { std.sys.Fs.create_dir_mode(path, 0o750)? } catch {
+        e => if !(e.kind is .Exists) { fail blocked("Cannot create a private media directory.") }
+    }
+    let stat = std.sys.Fs.lstat(path) ?? fail blocked("Cannot inspect a private media directory.")
+    if stat.kind != std.sys.FileKind.Dir { fail blocked("Expected a directory without symbolic links.") }
+}
+
+fn Accounts.media_root(a: Accounts) -> str fails { core.Error } {
+    if a is .Required { media, .. } && media.starts_with("/") && !media.contains("..") { return media.clone() }
+    fail blocked("Invalid Jellyfin media root.")
+}
+
+fn ensure_library(c: jellyfin.Client, name: str, path: str, kind: str) -> str needs { jellyfin.Network } fails { core.Error } {
+    for create in [true,false] {
+        for lib in c.libraries()? {
+            if lib.name == name || lib.paths.contains(path) {
+                if lib.name == name && lib.paths.len() == 1 && lib.paths[0] == path { return lib.id.clone() }
+                fail blocked("Conflicting Jellyfin library: $name")
+            }
+        }
+        if create {
+            preflight(c)?
+            c.create_library(name, path, kind)?
+        }
+    }
+    fail blocked("Waiting for Jellyfin to register $name. Retry setup.")
+}
+
+fn Devices.setup(d: Devices, a: Accounts, c: jellyfin.Client, member: Managed, password: str) needs { AccountServices } fails { core.Error } {
+    let local = member.id.clone()
+    let user = member.remote.clone()
+    if user.is_empty() {
+        if password.len() < 12 { fail blocked("Enter a fresh password of at least 12 bytes to complete setup.") }
+        preflight(c)?
+        for existing in c.users()? {
+            if core.text.lower(existing.name) == core.text.lower(member.username) {
+                fail blocked("Username already exists in Jellyfin. Resolve the conflict there before retrying.")
+            }
+        }
+        user = c.create_user(member.username, password)?.id
+        d.execute("UPDATE provisioning SET remote=?1,stage='restricted' WHERE local_id=?2", [val(user),val(local)])?
+    }
+    let actual = c.user(user)?
+    if actual.policy.admin != (member.role == "admin") { fail blocked("Unexpected administrator role. Review Jellyfin permissions.") }
+    if !actual.policy.admin && actual.policy.all_folders { preflight(c)? }
+    let root = "/data/libraries/$local"
+    directory(root)?
+    directory("$root/movies")?
+    directory("$root/tv")?
+    let base = "${a.media_root()?}/$local"
+    let movies = ensure_library(c, "${member.username} Movies", "$base/movies", "movies")?
+    d.execute("UPDATE provisioning SET movies=?1 WHERE local_id=?2", [val(movies),val(local)])?
+    let tv = ensure_library(c, "${member.username} TV", "$base/tv", "tvshows")?
+    d.execute("UPDATE provisioning SET tv=?1 WHERE local_id=?2", [val(tv),val(local)])?
+    if !actual.policy.admin {
+        c.restrict_libraries(user, [movies.clone(),tv.clone()],d.limits.jellyfin_video,d.limits.user_streams)?
+        let p = c.user(user)?.policy
+        if p.video != d.limits.jellyfin_video || p.sessions != d.limits.user_streams || p.admin || p.all_folders || p.deletion || !p.deletable.is_empty() || p.folders.len() != 2 || !p.folders.contains(movies) || !p.folders.contains(tv) {
+            fail blocked("Jellyfin did not confirm private access.")
+        }
+    }
+    d.execute("INSERT OR IGNORE INTO users VALUES (?1,?2,'user',?3,?4)", [val(user),val(actual.name),.Int(if actual.policy.disabled { 0 } else { 1 }),.Int(daemon.log.now())])?
+    d.execute("UPDATE provisioning SET stage='ready' WHERE local_id=?1", [val(local)])?
+}
+
+fn Devices.delete_member(d: Devices, c: jellyfin.Client, m: Managed, confirm: str) needs { AccountServices } fails { core.Error } {
+    if m.enabled || m.username != confirm { fail blocked("Disable first and confirm the username.") }
+    if m.remote.is_empty() {
+        d.execute("DELETE FROM provisioning WHERE local_id=?1 AND remote IS NULL", [val(m.id)])?
+        return
+    }
+    d.execute("UPDATE provisioning SET stage='deleting' WHERE local_id=?1", [val(m.id)])?
+    for u in c.users()? {
+        if u.id == m.remote {
+            if u.policy.admin || !u.policy.disabled { fail blocked("Disable the Jellyfin member before deletion.") }
+            c.delete_user(u.id)?
+        }
+    }
+    for lib in c.libraries()? {
+        if lib.id == m.movies || lib.id == m.tv { c.remove_library(lib.name)? }
+    }
+    d.execute("DELETE FROM personal_watched WHERE owner=?1", [val(m.remote)])?
+    d.execute("DELETE FROM personal_library WHERE owner=?1", [val(m.remote)])?
+    d.execute("DELETE FROM users WHERE jellyfin_id=?1 AND role='user'", [val(m.remote)])?
+    d.execute("DELETE FROM provisioning WHERE local_id=?1", [val(m.id)])?
+}
+
+fn Devices.operate(d: Devices, a: Accounts, actor: SignedIn, op: Operation) needs { AccountServices } fails { core.Error } {
+    if !actor.user.admin() { fail denied() }
+    let c = a.client()?
+    defer c.close()
+    let name = core.text.trim(op.username)
+    let creating = op.action == "create"
+    if creating {
+        if name.is_empty() || name.len() > 48 || op.password.len() < 12 { fail blocked("Enter a username and a password of at least 12 bytes.") }
+        for letter in name.chars() {
+            if !core.text.is_alphanumeric(letter) && letter != '-' && letter != '_' { fail blocked("Use letters, numbers, underscores or hyphens.") }
+        }
+        d.execute("INSERT OR IGNORE INTO provisioning(local_id,username,stage) VALUES (?1,?2,'pending')", [val(auth.random()?),val(name)])?
+    }
+    let members = d.directory()?
+    let at = members.find_index({ m => if creating { m.username == name } else { m.id == op.id } }) ?? fail blocked("Unknown account or conflicting username.")
+    let m = members[at]
+    if creating && m.stage != "pending" { fail blocked("Account already registered. Use Repair to retry setup.") }
+    if m.stage == "deleting" && op.action != "delete" { fail blocked("Complete the pending deletion.") }
+    let actions: Vec<str> = ["create","repair","delete","disable","enable","revoke","password","limits","defaults"]
+    if !actions.contains(op.action) { fail blocked("Unknown account action.") }
+    d.audit("admin:${actor.user.id}:${op.action}", m.id)?
+    if creating || op.action == "repair" { return d.setup(a, c, m, op.password)? }
+    if m.role == "admin" { fail blocked("The administrator is protected. Use your account page.") }
+    if op.action == "delete" { return d.delete_member(c, m, name)? }
+    let id = m.remote.clone()
+    if id.is_empty() { fail blocked("Finish account setup first.") }
+    match op.action {
+        "limits" => {
+            let quota = op.quota ?? fail blocked("Specify a quota in bytes.")
+            if quota > 9007199254740991 { fail blocked("Quota too large.") }
+            let downloads = op.downloads ?? fail blocked("Specify download access.")
+            d.execute("INSERT OR REPLACE INTO account_limits VALUES (?1,?2,?3)",[val(id),.Int(quota.to_i64()),.Int(if downloads { 1 } else { 0 })])?
+        }
+        "defaults" => d.execute("DELETE FROM account_limits WHERE user_id=?1",[val(id)])?,
+        "disable" | "revoke" | "password" => {
+            if op.action == "disable" { d.execute("UPDATE users SET enabled=0 WHERE jellyfin_id=?1", [val(id)])? }
+            d.execute("DELETE FROM sessions WHERE user_id=?1", [val(id)])?
+            if op.action == "disable" { c.set_disabled(id,true)? }
+            if op.action == "password" { c.reset_password(id,op.password)? }
+            c.revoke_sessions(id)?
+        }
+        "enable" => {
+            d.setup(a,c,m,"")?
+            c.set_disabled(id,false)?
+            if c.user(id)?.policy.disabled { fail blocked("Jellyfin still reports the account disabled.") }
+            d.execute("UPDATE users SET enabled=1,checked_at=?1 WHERE jellyfin_id=?2", [.Int(daemon.log.now()),val(id)])?
+        }
+        _ => fail blocked("Unknown account action."),
+    }
+}
+
+pub fn Devices.manage(d: Devices, a: Accounts, actor: SignedIn, request: daemon.http.Request) -> str needs { AccountServices } fails { core.Error } {
+    if !actor.user.admin() { fail denied() }
+    if request.method == .Post {
+        let op = core.json.decode_bytes<Operation>(request.body) ?? fail blocked("Invalid account request.")
+        let done: Result<(),core.Error> = d.managing.with { mut _one => try d.operate(a,actor,op) }
+        done?
+    }
+    let c = a.client()?
+    defer c.close()
+    let health = match (try c.status()) { .Ok(s) => "Jellyfin ${s.version} connected", .Err(e) => e.message.clone() }
+    core.json.encode(Directory { users: d.directory()?, health })
+}

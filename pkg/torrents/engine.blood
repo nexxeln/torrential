@@ -109,11 +109,12 @@ enum Check {
 
 /// Starts the engine, which keeps its port and the DHT's nodes in the folder `state`. With `interface`, torrents reach peers
 /// only through that network interface. `plain_names` is `daemon.plain_names`.
-pub fn start(state: str, network: Network, interface: Option<str>, plain_names: bool) -> Engine needs { Running } fails { core.Error } {
+pub fn start(state: str, network: Network, interface: Option<str>, plain_names: bool, bandwidth: u64 = 0) -> Engine needs { Running } fails { core.Error } {
     let ip: std.sys.Ipv4Addr = match network { .Public => std.sys.Ipv4Addr.UNSPECIFIED, .Loopback { .. } => std.sys.Ipv4Addr.LOCALHOST }
     let port = listen_port(daemon.files.join(state, LISTEN_PORT_FILE), .V4(ip))?
     let settings = settings_for(network, port, interface)
     settings.ascii_names = plain_names
+    settings.download_rate_limit = bandwidth.to_i64()
     let dht_state: Option<str> = if network == Network.Public { .Some(daemon.files.join(state, DHT_STATE_FILE)) } else { .None }
     open(settings, dht_state, match network { .Public => [], .Loopback { peers } => peers.clone() }, interface)?
 }

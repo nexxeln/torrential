@@ -87,7 +87,7 @@ def exercise(compose, data):
     print("Passed: anonymous access, bootstrap, account isolation, CSRF, restart, revocation, password, logout and outage")
 
 
-def isolated(test):
+def isolated(test, *, media=False):
     os.chdir(dev.ROOT)
     os.environ.update(DEV_UID=str(os.getuid()), DEV_GID=str(os.getgid()), COMPOSE_PROFILES="")
     if not dev.DATA.is_dir() or dev.DATA.is_symlink():
@@ -98,12 +98,42 @@ def isolated(test):
         data = root / ".dev"
         spec = root / "compose.yaml"
         source = (dev.ROOT / "compose.yaml").read_text()
+        if media:
+            source = source.replace("${DREWH_RETAIN_SECONDS:-300}", "5")
+            source += """
+  fixture:
+    image: python:3.13-alpine
+    user: "${DEV_UID}:${DEV_GID}"
+    command: ["python", "-B", "/fixture/fixture_peer.py"]
+    volumes:
+      - ./fixture:/fixture:ro
+"""
         image = dev.PROJECT + "-movies"
         spec.write_text(source.replace("${COMPOSE_PROJECT_NAME}-movies", image)
                         .replace("  movies:\n", f"  movies:\n    image: {image}\n    pull_policy: never\n"))
         for directory in ("data/config", "data/libraries", "data/downloads", "jellyfin/config", "jellyfin/cache"):
             (data / directory).mkdir(parents=True)
         (data / "data/config/config.yaml").write_text("updates: off\njellyfin:\n  url: http://jellyfin:8096\n")
+        if media:
+            fixture = root / "fixture"
+            fixture.mkdir()
+            (fixture / "fixture_peer.py").write_bytes((dev.ROOT / "scripts/fixture_peer.py").read_bytes())
+            with (data / "data/config/config.yaml").open("a") as config:
+                config.write("""sources:
+  disabled: [archlinux, ubuntu, debian, archive.org, academictorrents, knaben, apibay, nyaa]
+  torznab:
+    - name: fixture
+      url: http://fixture:8123/api
+""")
+            dev.run("docker", "run", "--rm", "--network=none", "--user", f"{os.getuid()}:{os.getgid()}",
+                    "-v", f"{fixture}:/fixture", "--entrypoint", "/usr/lib/jellyfin-ffmpeg/ffmpeg",
+                    "jellyfin/jellyfin:10.11.8", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "testsrc2=size=640x360:duration=12:rate=24", "-c:v", "libx264",
+                    "-movflags", "+faststart", "/fixture/sample.mp4")
+            dev.run("docker", "run", "--rm", "--network=none", "--user", f"{os.getuid()}:{os.getgid()}",
+                    "-v", f"{fixture}:/fixture", "--entrypoint", "/usr/lib/jellyfin-ffmpeg/ffmpeg",
+                    "jellyfin/jellyfin:10.11.8", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "testsrc2=size=320x180:duration=4:rate=15", "-c:v", "libx264", "/fixture/second.mp4")
 
         def compose(*args, **kwargs):
             return dev.run("docker", "compose", "-f", str(spec), "-p", project, *args, **kwargs)

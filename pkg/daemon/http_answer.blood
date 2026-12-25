@@ -44,6 +44,7 @@ fn Connection.go(mut c: Connection, ctx: daemon.Ctx) -> Pause needs { Serving } 
             c.session_hash = .None
             c.viewer = .None
             c.reading = .None
+            if c.slot is .Some(slot) { ctx.devices.release_slot(slot); c.slot = .None }
             if !c.keep { return .Over }
             c.by = std.sys.Clock.now() + REQUEST_WAIT
         }

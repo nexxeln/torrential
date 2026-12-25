@@ -6,7 +6,9 @@ pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_00
 
 /// Writes `message` to the log after the time.
 pub fn say(message: str) needs { std.sys.Clock, std.sys.Stdio } {
-    std.sys.Stdio.eprintln("${core.units.timestamp(now())} $message")
+    let lower = core.text.ascii_lower(message)
+    let safe = if lower.contains("://") || lower.contains("magnet:") || lower.contains("password") || lower.contains("token") || lower.contains("api_key") || lower.contains("apikey") || lower.contains("authorization:") || lower.contains("cookie:") { "[sensitive event redacted]" } else { message.clone() }
+    std.sys.Stdio.eprintln("{\"at\":${now()},\"service\":\"movies\",\"message\":${core.json.encode(safe)}}")
 }
 
 /// Logs a write the engine can go on without. `what` reads after "cannot", such as "save the progress".

@@ -85,6 +85,10 @@ pub struct TitlePlay { pub link: core.TitleLink, pub hold: u64 }
 pub enum Finish {
     /// Watches it as it arrives, so it downloads in playing order and takes no download slot.
     Stream,
+    /// Complete a web library request using the normal download queue.
+    /// Its lifetime is controlled by the per-user request rows.
+    Library,
+    Both,
     /// Keeps it, so it downloads as `get` downloads.
     Keep,
 }
@@ -112,6 +116,8 @@ pub linear enum Command {
     Played { id: core.TorrentId, reply: Reply<()> },
     /// The person switched from the download to another source.
     LetGo { id: core.TorrentId },
+    /// An ownership change outside the engine made a managed play eligible for cleanup.
+    Reap,
     Release { hold: u64, reply: Reply<()> },
     /// `deadline` is a reading of `std.sys.Clock.now`.
     Metadata { target: MetaTarget, deadline: u64, reply: Reply<FilesInfo> },
@@ -163,7 +169,7 @@ pub fn Command.refuse(move c: Command, e: core.Error) {
         .Library { reply, .. } => { let _ = reply.send(.Err(e.clone())) },
         .Shutdown { reply } => { let _ = reply.send(.Err(e.clone())) },
         .Restart { reply } => { let _ = reply.send(.Err(e.clone())) },
-        .LetGo { .. } => {},
+        .LetGo { .. } | .Reap => {},
         .Cache { .. } => {},
         .RecordResults(_) => {},
     }

@@ -48,6 +48,14 @@ fn Connection.account_gate(mut c: Connection, ctx: daemon.Ctx, r: Request) -> bo
         if key == reader_key(ctx, file.0, file.1) { return c.file(ctx, r, file.0, file.1, .None)? }
     }
     if !post && path == "/healthz" { return c.empty(ctx, "200 OK", "", false)? }
+    if !post && path == "/healthz/imports" && c.peer == .Loopback {
+        let failed = ctx.devices.failed_imports() ?? return c.empty(ctx,"503 Service Unavailable","",false)?
+        return c.json(ctx,"200 OK","{\"failed\":$failed}",r)?
+    }
+    // Never issue an insecure cookie through an alternate Host on an HTTPS deployment.
+    if ctx.devices.addressing().exposure.public_address is .Some(public) && public.https && r.host() != .Some(public.host.clone()) {
+        return c.empty(ctx,"403 Forbidden","",false)?
+    }
     if !post && (path == "/account.css" || path == "/account.js") { return c.auth_page(ctx, r, path)? }
     if !post && path == "/login" { return c.auth_page(ctx, r, "/account.html")? }
     // In addition to the JSON-only parser and Fetch Metadata checks, require
@@ -72,7 +80,10 @@ fn Connection.account_gate(mut c: Connection, ctx: daemon.Ctx, r: Request) -> bo
         let result: Result<str, core.Error> = try ctx.devices.login(ctx.accounts, input.username, input.password)
         return match result {
             .Ok(token) => c.signed(ctx, r, token)?,
-            .Err(e) => { let _ = try ctx.devices.audit("login_failed", ""); c.auth_failure(ctx, r, e)? },
+            .Err(e) => {
+                if (try ctx.devices.audit("login_failed", "")) is .Err(_) { daemon.log.say("Could not record a sign-in failure") }
+                c.auth_failure(ctx, r, e)?
+            },
         }
     }
     if post && path == "/api/auth/logout" {
@@ -89,6 +100,24 @@ fn Connection.account_gate(mut c: Connection, ctx: daemon.Ctx, r: Request) -> bo
         },
     }
     if !post && path == "/account" { return c.auth_page(ctx, r, "/account.html")? }
+    if !post && path == "/library" { return c.auth_page(ctx, r, "/library.html")? }
+    if !post && path == "/library.js" { return c.auth_page(ctx, r, path)? }
+    if !post && path == "/api/usage" {
+        let usage = ctx.devices.usage(who,ctx) ?? return c.empty(ctx,"503 Service Unavailable","",false)?
+        return c.json(ctx,"200 OK",usage,r)?
+    }
+    if !post && path == "/api/admin/cleanup" {
+        if !who.user.admin() { return c.auth_error(ctx,r,"403 Forbidden","Administrator access required.")? }
+        let summary = ctx.devices.preview(who,r.param("id") ?? "") ?? return c.empty(ctx,"404 Not Found","",false)?
+        return c.json(ctx,"200 OK",summary,r)?
+    }
+    if path == "/api/admin/users" {
+        if !who.user.admin() { return c.auth_error(ctx,r,"403 Forbidden","Administrator access required.")? }
+        return match (try ctx.devices.manage(ctx.accounts,who,r)) {
+            .Ok(body) => c.json(ctx,"200 OK",body,r)?,
+            .Err(e) => c.auth_error(ctx,r,"409 Conflict",if e.code == .JobConflict || e.code == .FetchFailed || e.code == .NetworkUnavailable { e.message.clone() } else { "Account update failed. Check integration health and retry." })?,
+        }
+    }
     if path.starts_with("/api/auth/") {
         if !post && path == "/api/auth/me" { return c.json(ctx, "200 OK", core.json.encode(who.user), r)? }
         if !post && path == "/api/auth/sessions" {
@@ -123,6 +152,15 @@ fn Connection.account_gate(mut c: Connection, ctx: daemon.Ctx, r: Request) -> bo
     } else { c.reading = route(path) }
     if c.reading is .Some(file) {
         if !ctx.devices.can_read(who, file.0, file.1) { return c.empty(ctx, "404 Not Found", "", false)? }
+        let converting = path == "/api/stream" || path == "/api/subtitles" || path == "/api/thumbnail"
+        if path == "/api/stream" && ctx.devices.limits.jellyfin_video {
+            return c.auth_error(ctx,r,"429 Too Many Requests","Video conversion is assigned to Jellyfin. Use direct play or open in Jellyfin.")?
+        }
+        if converting || !path.starts_with("/api/") {
+            let slot = (who.user.id.clone(),converting)
+            if !ctx.devices.acquire_slot(slot) { return c.auth_error(ctx,r,"429 Too Many Requests","Playback capacity reached. Try direct play or retry later.")? }
+            c.slot = .Some(slot)
+        }
     }
     if c.stranger is .Some(id) {
         c.stranger = .None

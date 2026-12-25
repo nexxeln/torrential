@@ -1,0 +1,77 @@
+namespace daemon.devices
+
+fn recorded(device: str, inode: str) -> host.Identity fails { core.Error } {
+    host.Identity { device: core.text.parse_u64(device) ?? fail inaccessible(), inode: core.text.parse_u64(inode) ?? fail inaccessible() }
+}
+
+/// Retain the journal until Jellyfin accepts the refresh. If a person has
+/// replaced a path, leave the new file untouched and report the conflict.
+fn Devices.cleanup(d: Devices, a: Accounts) needs { Importing } fails { core.Error } {
+    let rows = d.rows("SELECT l.target,l.device,l.inode FROM media_links l LEFT JOIN media_requests r ON r.user_id=l.user_id AND r.job=l.job AND r.video=l.video WHERE r.user_id IS NULL OR r.intent='stream'",[])?
+    let removed: Vec<str> = []
+    for row in rows.rows {
+        let target = row.vals[0].as_str() ?? fail inaccessible()
+        let expected = recorded(row.vals[1].as_str() ?? "",row.vals[2].as_str() ?? "")?
+        match (try library.remove(target,expected)) {
+            .Ok(_) => {},
+            .Err(e) => if e.kind != std.sys.IoKind.NotFound {
+                daemon.log.say("Library cleanup retained an inaccessible or changed file")
+                continue
+            },
+        }
+        removed.push(target)
+    }
+    if removed.is_empty() { return }
+    let c = a.client()?
+    defer c.close()
+    c.refresh()?
+    for target in removed { d.execute("DELETE FROM media_links WHERE target=?1",[val(target)])? }
+}
+
+fn Devices.reconcile(d: Devices, ctx: daemon.Ctx, m: Managed, r: MediaRequest) needs { Importing } fails { core.Error } {
+    let rows = d.rows("SELECT source,target,device,inode,size,file_index FROM media_links WHERE user_id=?1 AND job=?2 AND video=?3",
+        [val(m.remote),val(r.id),.Int(r.file.to_i64())])?
+    let movie = ""
+    for row in rows.rows {
+        let source = row.vals[0].as_str() ?? fail inaccessible()
+        let target = row.vals[1].as_str() ?? fail inaccessible()
+        let expected = recorded(row.vals[2].as_str() ?? "",row.vals[3].as_str() ?? "")?
+        let size = (row.vals[4].as_i64() ?? fail inaccessible()).to_u64()
+        if (library.inspect(target,size) ?? fail inaccessible()) != expected { fail inaccessible() }
+        if (try library.inspect(source,size)) is .Err(e) && e.kind == std.sys.IoKind.NotFound {
+            library.publish(target,source,size,expected) ?? fail inaccessible()
+        }
+        if (library.inspect(source,size) ?? fail inaccessible()) != expected { fail inaccessible() }
+        if row.vals[5].as_i64() == .Some(r.file.to_i64()) {
+            let relative = core.text.after(target,"/data/libraries/") ?? fail inaccessible()
+            movie = "${ctx.accounts.media_root()?}/$relative"
+        }
+    }
+    if movie.is_empty() { fail inaccessible() }
+    let c = ctx.accounts.client()?
+    defer c.close()
+    if c.movie(m.remote,m.movies,movie)? != .Some(r.item.clone()) {
+        if !c.libraries()?.any({ lib => lib.id == m.movies }) { d.setup(ctx.accounts,c,m,"")? }
+        fail inaccessible()
+    }
+}
+
+@derive(core.Wire)
+struct Preview { username: str, requests: u64, links: u64, shared: u64, pending: u64 }
+
+pub fn Devices.preview(d: Devices, who: SignedIn, id: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    if !who.user.admin() { fail denied() }
+    for m in d.directory()? {
+        if m.id != id || m.role == "admin" { continue }
+        let owned = d.rows("SELECT DISTINCT job FROM user_downloads WHERE user_id=?1",[val(m.remote)])?
+        let links = d.rows("SELECT target FROM media_links WHERE user_id=?1",[val(m.remote)])?
+        let shared: u64 = 0
+        for row in owned.rows {
+            let job = row.vals[0].as_str() ?? fail inaccessible()
+            if !d.rows("SELECT 1 FROM user_downloads WHERE job=?1 AND user_id<>?2 LIMIT 1",[val(job),val(m.remote)])?.rows.is_empty() { shared += 1 }
+        }
+        let pending = d.rows("SELECT l.target FROM media_links l LEFT JOIN media_requests r ON r.user_id=l.user_id AND r.job=l.job AND r.video=l.video WHERE r.user_id IS NULL OR r.intent='stream'",[])?
+        return core.json.encode(Preview { username:m.username.clone(),requests:d.requests(m.remote)?.len(),links:links.rows.len(),shared,pending:pending.rows.len() })
+    }
+    fail inaccessible()
+}

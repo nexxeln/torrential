@@ -3,8 +3,9 @@
 A self-hosted fork of [Torrential](https://github.com/nexxeln/torrential) for a
 Linux seedbox. The development stack runs the existing player alongside Jellyfin.
 Web access requires an enabled local account linked by Jellyfin ID. Only the
-initial administrator is provisioned automatically. User administration and
-automatic library imports are [planned](PLAN.md).
+initial administrator is provisioned automatically. Use **Account** to create
+members and set [resource limits](docs/auth-testing.md#resource-limits).
+**Library** manages private Jellyfin imports and shared downloads.
 
 ## Local development
 
@@ -20,6 +21,15 @@ make status
 `make dev` initializes `vendor/btorrent`, builds the current checkout, waits for
 Drewh Movies and Jellyfin to be healthy, and prints their local URLs.
 Open Drewh Movies and sign in with the linked Jellyfin account.
+
+Local builds use Blood's unoptimized development profile. BuildKit keeps
+separate WebAssembly and native compiler caches for each workspace. The
+first build after Docker evicts a cache will take longer. Use a release
+build for runtime performance measurements.
+
+`make test` reuses compiled objects in a workspace-specific Docker volume
+and runs the tests every time. `make reset CONFIRM=1` also removes this
+volume, along with **all local data** listed below.
 
 On first startup, `make dev` completes Jellyfin's setup wizard and creates the
 administrator **`drew`**. Read the random initial password with
@@ -41,6 +51,7 @@ See the [manual authentication test guide](docs/auth-testing.md).
 | `make status` | Print the current URLs and storage path |
 | `make auth-test` | Test sign-in and session management in an isolated stack using the image built by `make dev` |
 | `make isolation-test` | Test two users sharing a download in a disposable stack using the image built by `make dev` |
+| `make phase-test PHASE=9` | Exercise provisioning, local torrents, playback, cleanup and resource limits with Chrome and `uv` |
 | `make logs` | Follow the service logs |
 | `make test` | Check the Blood packages and run application tests in Linux |
 | `make jellyfin-test` | Test authentication, permissions, media and revocation against a disposable Jellyfin |
@@ -91,11 +102,19 @@ single mount permits hardlinks. Jellyfin sees only `libraries/` at `/media`
 read-only and writes to its own `.dev/jellyfin/` directories. The containers
 use Docker's private project network. Keep these development services local.
 
+## Local release rehearsal
+
+See [Deploy and recover Drewh Movies](docs/deployment.md). Run `make phase-test
+PHASE=10` for the cumulative media and browser tests followed by the optimized
+release rehearsal. `make release-test` runs just the HTTPS and recovery checks.
+Both use disposable stacks. The release build creates a versioned local image.
+
 ## Upstream documentation
 
-The remaining instructions describe the original Torrential project. Its
-installers and published images install upstream Torrential. Use `make dev`
-above to run Drewh Movies.
+The remaining instructions are historical reference for Torrential. Use
+`make dev` for this fork or `make release-image` for the deployment above.
+The original pairing, installers, published images, and update service do
+not apply to Drewh Movies.
 
 <h1 align="center">torrential</h1>
 

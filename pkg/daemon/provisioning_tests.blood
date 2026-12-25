@@ -1,0 +1,36 @@
+namespace daemon.devices
+
+test "web playback obeys per-account, server and conversion limits and releases slots" {
+    provide { std.sys.Host, host.NetworkCalls } {
+        let dir = std.r#test.TempDir.with_prefix("streams")?
+        defer dir.close()?
+        let d = Devices.open(daemon.Db.connect("${dir.path()}/state.db")?, daemon.Exposure {})?
+        defer d.close()
+        for user in ["one","two"] { assert d.acquire_slot((user.clone(),true)) }
+        assert !d.acquire_slot(("three",true))
+        assert d.acquire_slot(("one",false)) && !d.acquire_slot(("one",false))
+        for user in ["three","four","five"] { assert d.acquire_slot((user.clone(),false)) }
+        assert !d.acquire_slot(("six",false))
+        d.release_slot(("one",true))
+        assert d.acquire_slot(("six",true))
+    }
+}
+
+test "administration lists linked and pending accounts with active session counts" {
+    provide { std.sys.Host, host.NetworkCalls } {
+        let dir = std.r#test.TempDir.with_prefix("accounts")?
+        defer dir.close()?
+        let d = Devices.open(daemon.Db.connect("${dir.path()}/state.db")?, daemon.Exposure {})?
+        defer d.close()
+        d.execute("INSERT INTO users VALUES ('one','drew','admin',1,0)", [])?
+        d.execute("INSERT INTO provisioning(local_id,username,remote,stage) VALUES ('a','drew','one','linked')", [])?
+        d.execute("INSERT OR IGNORE INTO provisioning(local_id,username,stage) VALUES ('b','alice','pending')", [])?
+        d.execute("INSERT INTO sessions VALUES ('s','one','hash',0,?1)", [.Int(daemon.log.now()+120)])?
+        let list = d.directory()?
+        assert list.len() == 2 && list[0].stage == "pending" && list[1].sessions == 1
+        let actor = SignedIn { user: auth.Identity { id: "one", username: "drew", role: "admin" }, session: "s" }
+        let preview = d.preview(actor,"b")?
+        assert preview.contains("\"pending\":0") && preview.contains("\"username\":\"alice\"")
+        assert (try d.preview(actor,"a")) is .Err(_)
+    }
+}

@@ -200,6 +200,8 @@ pub fn Ctx.give_up(c: Ctx, hold: u64) { let _: Option<()> = try c.ask<()>({ move
 /// The person switched from download `id` to another source.
 pub fn Ctx.let_go(c: Ctx, id: core.TorrentId) { c.hub.with { h => h.tell(.LetGo { id }) } }
 
+pub fn Ctx.reap(c: Ctx) { c.hub.with { h => h.tell(.Reap) } }
+
 pub fn Ctx.shelve(c: Ctx, shelving: Shelving) fails { core.Error } { c.ask<()>({ move reply => .Library { shelving: shelving.clone(), reply: move reply } })? }
 
 /// How much of file `index` of download `id` is verified, as the engine says.
@@ -340,12 +342,12 @@ pub fn Ctx.begin(c: Ctx, source: Source, playable: daemon.playback.Playable, dea
     c.begin_for(source, playable, deadline, .None)?
 }
 
-pub fn Ctx.begin_for(c: Ctx, source: Source, playable: daemon.playback.Playable, deadline: u64, viewer: Option<daemon.devices.SignedIn>) -> (core.Job, FilesInfo) needs { Working } fails { core.Error } {
+pub fn Ctx.begin_for(c: Ctx, source: Source, playable: daemon.playback.Playable, deadline: u64, viewer: Option<daemon.devices.SignedIn>, intent: str = "stream") -> (core.Job, FilesInfo) needs { Working } fails { core.Error } {
     let files: Vec<u32> = [playable.video]
     for s in playable.subtitles { files.push(s) }
-    let (job, _) = c.start(PlayCommand { viewer: viewer.clone(), source: source.clone(), to: .Plays, files, setup_max_size: c.for_viewer(viewer).max_size, finish: .Stream })?
+    let (job, _) = c.start(PlayCommand { viewer: viewer.clone(), source: source.clone(), to: .Plays, files, setup_max_size: c.for_viewer(viewer).max_size, finish: if intent == "library" { .Library } else if intent == "both" { .Both } else { .Stream } })?
     let info = c.metadata(.Job(job.id), deadline)?
-    c.fetch_end(job.id, playable.video, info.metainfo.files[playable.video.to_u64()].size)
+    if intent != "library" { c.fetch_end(job.id, playable.video, info.metainfo.files[playable.video.to_u64()].size) }
     (job, info)
 }
 

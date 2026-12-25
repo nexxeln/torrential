@@ -13,6 +13,10 @@ pub struct Policy {
     @core.Wire(rename: "IsDisabled") pub disabled: bool
     @core.Wire(rename: "EnableAllFolders") pub all_folders: bool
     @core.Wire(rename: "EnabledFolders") pub folders: Vec<str>
+    @core.Wire(rename: "EnableContentDeletion") pub deletion: bool = false
+    @core.Wire(rename: "EnableContentDeletionFromFolders") pub deletable: Vec<str> = []
+    @core.Wire(rename: "EnableVideoPlaybackTranscoding") pub video: bool = false
+    @core.Wire(rename: "MaxActiveSessions") pub sessions: u64 = 0
 }
 
 pub fn Client.users(c: Client) -> Vec<User> needs { Network } fails { core.Error } {
@@ -45,6 +49,11 @@ pub fn Client.delete_user(c: Client, user: str) needs { Network } fails { core.E
     let _ = c.admin("DELETE", "/Users/${id(user)?}", "")?
 }
 
+pub fn Client.reset_password(c: Client, user: str, password: str) needs { Network } fails { core.Error } {
+    if password.len() < 12 { fail core.Error.new(.Usage, "Use at least 12 bytes for the password.") }
+    let _ = c.admin("POST", "/Users/Password?userId=${id(user)?}", "{\"NewPw\":${std.json.encode(password)}}")?
+}
+
 /// Jellyfin replaces the entire policy. Carry unknown and version-specific fields through.
 fn policy_body(text: str, changes: Vec<(str, str)>) -> str fails { core.Error } {
     let user = std.json.decode<std.json.Value>(text) ?? fail malformed()
@@ -72,10 +81,11 @@ pub fn Client.set_disabled(c: Client, user: str, disabled: bool) needs { Network
     c.policy(user, [("IsDisabled", std.json.encode(disabled))])?
 }
 
-pub fn Client.restrict_libraries(c: Client, user: str, libraries: Vec<str>) needs { Network } fails { core.Error } {
+pub fn Client.restrict_libraries(c: Client, user: str, libraries: Vec<str>, video: bool = false, sessions: u64 = 2) needs { Network } fails { core.Error } {
     let folders: Vec<str> = []
     for library in libraries { folders.push(id(library)?) }
     c.policy(user, [("IsAdministrator", "false"), ("EnableAllFolders", "false"),
+        ("EnableVideoPlaybackTranscoding", std.json.encode(video)), ("MaxActiveSessions", "$sessions"),
         ("EnabledFolders", std.json.encode(folders)), ("EnableContentDeletion", "false"),
         ("EnableContentDeletionFromFolders", "[]")])?
 }

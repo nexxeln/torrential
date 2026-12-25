@@ -237,7 +237,8 @@ pub fn result_part(a: App, i: u64) -> web.dom.Node needs { Page } {
     let r = a.releases(.Torrents)[i]
     let id = r.id.text()
     let selected = match a.selected() { .Some(s) => s.id == r.id, .None => false }
-    result_row(r, Row { href: web.route.watch(id, .None), listed: true, selected, copied: id == a.torrents.copied, tv: a.tv }, none())
+    let download = if web.release.is_video(r) { el("a", button_class(.Quiet,.Medium), [set("href", "/library?ref=${web.text.encoded(id)}")], [txt("Download")]) } else { none() }
+    result_row(r, Row { href: web.route.watch(id, .None), listed: true, selected, copied: id == a.torrents.copied, tv: a.tv }, download)
 }
 
 pub fn codec_name(c: core.Codec) -> str { match c { .H264 => "H.264", .Hevc => "HEVC", .Av1 => "AV1" } }

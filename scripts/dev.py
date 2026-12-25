@@ -18,6 +18,7 @@ from jellyfin import Jellyfin
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / ".dev"
 PROJECT = "drewh-" + hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:12]
+TEST_CACHE = PROJECT + "_blood-tests"
 COMPOSE = ["docker", "compose", "-p", PROJECT, "-f", "compose.yaml"]
 SERVICES = {"movies": ("Drewh Movies", 47919), "jellyfin": ("Jellyfin", 8096),
             "prowlarr": ("Prowlarr", 9696)}
@@ -160,6 +161,7 @@ def main(command):
         try:
             compose("up", "--wait", "--wait-timeout", "150", "jellyfin")
             Jellyfin(address("jellyfin")).setup(DATA, PROJECT)
+            os.environ["JELLYFIN_PUBLIC_URL"] = url("jellyfin")
             compose("up", "--build", "--wait", "--wait-timeout", "150")
         except subprocess.CalledProcessError:
             print("Startup failed. Run make logs to inspect this workspace's services.", file=sys.stderr)
@@ -172,7 +174,8 @@ def main(command):
         bootstrap()
         run(sys.executable, "-B", "scripts/test_jellyfin.py")
         image = PROJECT + "-tests"
-        run("docker", "build", "-f", "docker/dev.Dockerfile", "--target", "build", "-t", image, ".")
+        run("docker", "build", "-f", "docker/dev.Dockerfile", "--target", "build",
+            "--build-arg", f"CACHE_SCOPE={PROJECT}", "-t", image, ".")
         if command == "jellyfin-test":
             DATA.mkdir(mode=0o700, exist_ok=True)
             return integration(image)
@@ -183,11 +186,13 @@ def main(command):
             fixtures.extend(["-v", f"{ROOT}/{path}:/src/{path}:ro"])
         # Permission tests must observe mode 000 even inside the build container.
         # Bound peak compiler memory when the dev services share a small Docker VM.
+        # Reuse compiled test objects, but never reuse test results.
         run("docker", "run", "--rm", "--cap-drop=DAC_OVERRIDE", "--cap-drop=DAC_READ_SEARCH",
-            "-e", "BLOOD_JOBS=3", *fixtures, image, "sh", "-ec",
+            "-v", f"{TEST_CACHE}:/src/.blood/store-main",
+            "-e", "BLOOD_NO_VERDICT_CACHE=1", "-e", "BLOOD_JOBS=3", *fixtures, image, "sh", "-ec",
             "pkg/check.sh\n"
             "blood test pkg/daemon\n"
-            "blood test pkg/core pkg/web pkg/search pkg/torrents pkg/host pkg/tui pkg/fetch pkg/jellyfin pkg/auth")
+            "blood test pkg/core pkg/web pkg/search pkg/torrents pkg/host pkg/tui pkg/fetch pkg/jellyfin pkg/auth pkg/library")
     elif command in ("jellyfin-status", "jellyfin-users", "jellyfin-libraries"):
         compose("exec", "-T", "movies", "torrential", "jellyfin", command.split("-")[1])
     elif command == "status":
@@ -201,8 +206,11 @@ def main(command):
             sys.exit(f"To delete {PROJECT}'s state and {DATA} including all downloads, run make reset CONFIRM=1")
         flags = ["--volumes"] if command == "reset" else []
         compose("--profile", "prowlarr", "down", *flags)
-        if command == "reset" and DATA.exists():
-            shutil.rmtree(DATA)
+        if command == "reset":
+            if TEST_CACHE in run("docker", "volume", "ls", "-q", capture=True).splitlines():
+                run("docker", "volume", "rm", TEST_CACHE)
+            if DATA.exists():
+                shutil.rmtree(DATA)
     else:
         sys.exit(f"Unknown command: {command}")
 

@@ -209,6 +209,7 @@ const SHEET: str = "max-sm:fixed max-sm:inset-x-4 max-sm:top-auto max-sm:bottom-
 /// "Play on TV": opens a list of the TVs on the home network, and plays on the one chosen. `key` tells the
 /// button from the others on the page, and `label` is what a screen reader calls it.
 pub fn cast_button(a: App, look: Place, key: str, label: [u8], move start: web.api.CastStart) -> web.dom.Node needs { Page } {
+    if a.casts.list.tvs.is_empty() { return none() }
     let open = a.picker.key == key
     let toggle: Msg = .Cast(.Toggle { key: key.clone(), look, start })
     let popup: Vec<web.dom.Attr> = [set("aria-haspopup", "dialog"), set("aria-expanded", word(open))]

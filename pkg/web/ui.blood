@@ -142,6 +142,7 @@ pub fn header(a: App, current: Tab) -> web.dom.Node needs { Page } {
                 txt("Downloads"),
                 if active > 0 { say("span", "text-action tabular-nums", web.text.glue([" ", web.text.whole(active)])) } else { none() },
             ]),
+            el("a", item, [set("href", "/library")], [txt("Library")]),
             el("a", item, [set("href", "/account")], [txt("Account")]),
         ]),
     ])

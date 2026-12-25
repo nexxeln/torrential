@@ -20,6 +20,8 @@ services:
     build:
       context: .
       dockerfile: docker/dev.Dockerfile
+      args:
+        CACHE_SCOPE: "${COMPOSE_PROJECT_NAME}"
     user: "${DEV_UID:?use make dev}:${DEV_GID:?use make dev}"
     ports:
       - "127.0.0.1::47919"
@@ -29,7 +31,22 @@ services:
       - ./.dev/secrets:/run/secrets:ro
     environment:
       DREWH_DISABLE_SSDP: "1"
+      DREWH_RETAIN_SECONDS: "${DREWH_RETAIN_SECONDS:-300}"
+      DREWH_QUOTA_BYTES: "${DREWH_QUOTA_BYTES:-107374182400}"
+      DREWH_MAX_BYTES: "${DREWH_MAX_BYTES:-53687091200}"
+      DREWH_RESERVE_BYTES: "${DREWH_RESERVE_BYTES:-10737418240}"
+      DREWH_CACHE_BYTES: "${DREWH_CACHE_BYTES:-21474836480}"
+      DREWH_DOWNLOADS: "${DREWH_DOWNLOADS:-3}"
+      DREWH_USER_DOWNLOADS: "${DREWH_USER_DOWNLOADS:-2}"
+      DREWH_DOWNLOAD_BPS: "${DREWH_DOWNLOAD_BPS:-0}"
+      DREWH_STREAMS: "${DREWH_STREAMS:-6}"
+      DREWH_USER_STREAMS: "${DREWH_USER_STREAMS:-2}"
+      DREWH_CONVERSIONS: "${DREWH_CONVERSIONS:-2}"
+      DREWH_JELLYFIN_VIDEO_TRANSCODING: "${DREWH_JELLYFIN_VIDEO_TRANSCODING:-0}"
+      DREWH_MAGNETS: "${DREWH_MAGNETS:-0}"
+      DREWH_ALLOW_DOWNLOADS: "${DREWH_ALLOW_DOWNLOADS:-1}"
       JELLYFIN_API_KEY_FILE: /run/secrets/jellyfin-key
+      JELLYFIN_PUBLIC_URL: "${JELLYFIN_PUBLIC_URL:-}"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:47919/healthz"]
       interval: 3s

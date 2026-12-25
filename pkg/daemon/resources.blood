@@ -1,0 +1,113 @@
+namespace daemon.devices
+
+/// Count long-running HTTP responses until they drain or the socket closes.
+/// Internal ffmpeg readers share the originating request's slot.
+pub fn Devices.acquire_slot(d: Devices, slot: (str,bool)) -> bool {
+    d.state.with { mut s =>
+        let own: u64 = 0
+        let converting: u64 = 0
+        for w in s.watching {
+            if w.0 == slot.0 { own += 1 }
+            if w.1 { converting += 1 }
+        }
+        if own >= d.limits.user_streams || s.watching.len() >= d.limits.streams { return false }
+        if slot.1 && converting >= d.limits.conversions { return false }
+        s.watching.push(slot.clone())
+        true
+    }
+}
+
+pub fn Devices.release_slot(d: Devices, slot: (str,bool)) {
+    d.state.with { mut s => s.finished(slot) }
+}
+
+fn State.finished(mut s: State, slot: (str,bool)) {
+    for i in 0..s.watching.len() {
+        if s.watching[i] != slot { continue }
+        s.watching.remove(i) ?? return
+        return
+    }
+}
+
+@derive(core.Wire)
+struct Usage {
+    username: str
+    logical: u64
+    quota: u64
+    downloads: bool
+    streams: u64
+    requests: u64
+}
+
+@derive(core.Wire)
+struct Resources {
+    limits: daemon.Limits
+    users: Vec<Usage>
+    physical: u64 = 0
+    allocated: u64 = 0
+    free: u64
+    total: u64
+    reserve: u64
+    pending: u64 = 0
+    queued: u64 = 0
+    active: u64 = 0
+    rate: u64 = 0
+    streams: u64
+    converting: u64 = 0
+    failed: u64 = 0
+}
+
+pub fn Devices.usage(d: Devices, who: SignedIn, ctx: daemon.Ctx) -> str needs { daemon.Disk, std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let watching = d.state.with { mut s => s.watching.clone() }
+    let users: Vec<Usage> = []
+    for member in d.directory()? {
+        let id = member.remote.clone()
+        if id.is_empty() || (!who.user.admin() && who.user.id != id) { continue }
+        let usage = Usage { username:member.username.clone(), logical:0, quota:d.limits.quota, downloads:d.limits.downloads_allowed || member.role == "admin",
+            streams:0, requests:d.requests(id)?.len() }
+        let charged: Result<Vec<daemon.Row>,core.Error> = d.conn.with { mut conn => try daemon.charged(d.db.path,conn,id) }
+        for row in charged? { usage.logical += (row.int(2) ?? fail inaccessible()).to_u64() }
+        for r in d.rows("SELECT quota,downloads FROM account_limits WHERE user_id=?1",[val(id)])?.rows {
+            usage.quota = (r.vals[0].as_i64() ?? fail inaccessible()).to_u64()
+            usage.downloads = r.vals[1].as_i64() == .Some(1)
+        }
+        for w in watching { if w.0 == id { usage.streams += 1 } }
+        if !who.user.admin() { return core.json.encode(usage) }
+        users.push(usage)
+    }
+    if !who.user.admin() { fail denied() }
+    let space = daemon.Disk.space("/data") ?? fail inaccessible()
+    let out = Resources { limits:d.limits.clone(), users, free:space.free, total:space.total,
+        reserve:std.num.max<u64>(daemon.reserve(space.total),d.limits.reserve), streams:watching.len() }
+    for w in watching { if w.1 { out.converting += 1 } }
+    for job in ctx.jobs([])? {
+        out.rate += job.progress.down_rate
+        if job.status.is_stopped() { continue }
+        if job.status is .Queued { out.queued += 1 } else { out.active += 1 }
+        let size = job.progress.size ?? 0
+        if size > job.progress.verified { out.pending += size - job.progress.verified }
+    }
+    // A journal entry can precede publication. Count only identities still
+    // present on disk, once even if both users hold a link.
+    let seen: Vec<host.Identity> = []
+    for r in d.rows("SELECT device,inode,size,source,target FROM media_links",[])?.rows {
+        let id = recorded(r.vals[0].as_str() ?? "",r.vals[1].as_str() ?? "")?
+        if seen.contains(id) { continue }
+        let size = (r.vals[2].as_i64() ?? fail inaccessible()).to_u64()
+        for i in 3..5 {
+            let found: Option<host.Entry> = daemon.Disk.entry(r.vals[i].as_str() ?? "") ?? .None
+            if found is .Some(file) && file.identity == id && file.kind == .File && file.len == size {
+                seen.push(id)
+                out.physical += size
+                out.allocated += file.bytes
+                break
+            }
+        }
+    }
+    out.failed = d.failed_imports()?
+    core.json.encode(out)
+}
+
+pub fn Devices.failed_imports(d: Devices) -> u64 needs { std.sys.Fs } fails { core.Error } {
+    d.rows("SELECT 1 FROM media_requests WHERE stage='failed'",[])?.rows.len()
+}

@@ -164,6 +164,7 @@ fn player(viewer: Option<core.Viewer>, playback: Option<core.Playback>, asker: d
 /// What `POST /api/title/play` takes.
 @derive(core.Wire)
 struct TitleStart {
+    intent: str = "stream"
     /// `tt0063350`, `tt0903747:3:5`, or a series for its next episode.
     video: core.VideoRef
     /// The screen that pressed play and what its browser decodes.
@@ -191,8 +192,11 @@ fn title_play(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.ht
 
 fn asked_to_play(request: daemon.http.Request, asker: daemon.devices.Asker) -> daemon.titles.PlayTitle fails { core.Error } {
     let asked = body<TitleStart>(request)?
+    if asked.intent != "stream" && asked.intent != "library" && asked.intent != "both" { fail usage("Unknown intent.") }
     let viewer: Option<core.Viewer> = match asked.viewer { .Some(m) => .Some(m.viewer()?), .None => .None }
     daemon.titles.PlayTitle {
+        library: asked.intent == "library",
+        both: asked.intent == "both",
         viewer: request.viewer.clone(),
         video: asked.video.clone(), pin: asked.source, replace: asked.replace, leaving: asked.leaving, player: player(viewer, asked.playback, asker), plays: core.Plays.browser(),
     }
@@ -201,6 +205,7 @@ fn asked_to_play(request: daemon.http.Request, asker: daemon.devices.Asker) -> d
 fn title_lines(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, asker: daemon.devices.Asker) -> bool
     needs { daemon.http.Serving } fails { daemon.http.Gone } {
     let ask = match (try asked_to_play(request, asker)) { .Ok(ask) => ask, .Err(error) => return c.failure(ctx, request, error)? }
+    let intent = match (try body<TitleStart>(request)) { .Ok(start) => start.intent.clone(), .Err(_) => fail daemon.http.Gone {} }
     if request.viewer is .Some(who) && !who.user.admin() {
         for previous in [ask.replace, ask.leaving] {
             if previous is .Some(id) {
@@ -211,7 +216,7 @@ fn title_lines(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.h
     }
     c.begin(ctx, NDJSON, request)?
     let feed: std.sync.Shared<daemon.Feed<core.AttemptEvent>> = std.sync.Shared.new(daemon.Feed.new<core.AttemptEvent>())
-    let played: Result<Vec<u8>, daemon.http.Gone> = try c.steps<core.AttemptEvent, Vec<u8>>(ctx, feed, { => last_for(ctx, play_into(ctx, ask, feed), request.viewer) }, { step => line(step) })
+    let played: Result<Vec<u8>, daemon.http.Gone> = try c.steps<core.AttemptEvent, Vec<u8>>(ctx, feed, { => last_for(ctx, play_into(ctx, ask, feed), request.viewer, intent) }, { step => line(step) })
     std.sync.Shared.release_with(move feed, { move f => f.close() })
     c.chunk(ctx, played?)?
     c.end(ctx)?
@@ -224,9 +229,9 @@ fn play_into(ctx: daemon.Ctx, ask: daemon.titles.PlayTitle, feed: std.sync.Share
 
 /// The last line of a title play as the web app reads it. Once a source plays, the player gets where the video is served in place
 /// of the download and file that play.
-fn last_for(ctx: daemon.Ctx, outcome: daemon.titles.Outcome, viewer: Option<daemon.devices.SignedIn>) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs } {
+fn last_for(ctx: daemon.Ctx, outcome: daemon.titles.Outcome, viewer: Option<daemon.devices.SignedIn>, intent: str = "stream") -> Vec<u8> needs { std.sys.Clock, std.sys.Fs } {
     match outcome {
-        .Played(p) => match (try { scoped_play(ctx, viewer, playing_file(ctx, p.job, p.file)?, true)? }) {
+        .Played(p) => match (try { scoped_play(ctx, viewer, playing_file(ctx, p.job, p.file)?, true, intent)? }) {
             .Ok(play) => line(PlayingLine.Playing { video: p.video.clone(), release: p.release.clone(), play, resume_at: p.resume_at, hears: p.hears.clone() }),
             .Err(error) => line(core.AttemptEvent.Failed { error, tried: p.tried.clone() }),
         },

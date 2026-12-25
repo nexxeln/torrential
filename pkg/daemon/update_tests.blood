@@ -82,7 +82,8 @@ test "a damaged check is described in the words of 0.8.1" {
         for i in 0..cases.len() {
             std.sys.Fs.write("${paths.state}/update.json", std.bytes.of_str(cases[i].0))?
             assert Checked.read(paths) == Checked {}
-            assert std.sys.Stdio.Capture.stderr_text()?.ends_with(" cannot read ${paths.state}/update.json: ${cases[i].1}\n")
+            let expected = core.json.encode("cannot read ${paths.state}/update.json: ${cases[i].1}")
+            assert std.sys.Stdio.Capture.stderr_text()?.ends_with("\"message\":$expected}\n")
         }
         std.sys.Fs.write("${paths.state}/update.json", std.bytes.of_str("[\"0.1.1\",7]"))?
         assert Checked.read(paths) == Checked { latest: .Some("0.1.1"), checked_at: .Some(7) }

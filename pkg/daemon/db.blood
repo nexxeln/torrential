@@ -3,7 +3,9 @@ namespace daemon
 
 /// The schema, one step for each version. A step that shipped never changes.
 fn migrations() -> Vec<str> {
-    [
+    // Upstream stops at schema 9. Port later upstream changes as new fork
+    // steps, so a merge can never renumber an already-deployed migration.
+    let steps: Vec<str> = [
         "CREATE TABLE jobs ( id TEXT PRIMARY KEY, info_hash TEXT NOT NULL, name TEXT, dir BLOB NOT NULL, selection TEXT NOT NULL, max_size INTEGER NOT NULL, magnet TEXT, intent TEXT NOT NULL CHECK (intent IN ('running', 'paused', 'done', 'failed')), finished_at INTEGER, error TEXT, added_at INTEGER NOT NULL, verified INTEGER NOT NULL DEFAULT 0, CHECK ((intent = 'done') = (finished_at IS NOT NULL)), CHECK ((intent = 'failed') = (error IS NOT NULL)) ) STRICT;\nCREATE TABLE aliases ( hash TEXT PRIMARY KEY, job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE ) STRICT;\nCREATE TABLE metainfo ( id TEXT PRIMARY KEY, bytes BLOB NOT NULL, saved_at INTEGER NOT NULL ) STRICT;\nCREATE TABLE resume ( job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, bytes BLOB NOT NULL, saved_at INTEGER NOT NULL ) STRICT;\nCREATE TABLE tombstones ( id TEXT PRIMARY KEY, name TEXT, path BLOB, removed_at INTEGER NOT NULL ) STRICT;\nCREATE TABLE results ( id TEXT PRIMARY KEY, release TEXT NOT NULL, seen_at INTEGER NOT NULL ) STRICT;",
         "ALTER TABLE jobs ADD COLUMN piece_map TEXT;",
         "ALTER TABLE jobs ADD COLUMN files_verified TEXT;",
@@ -13,9 +15,20 @@ fn migrations() -> Vec<str> {
         "CREATE TABLE devices ( id TEXT PRIMARY KEY, token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32), name TEXT NOT NULL, added_at INTEGER NOT NULL, seen_at INTEGER NOT NULL ) STRICT;",
         "CREATE TABLE plays ( job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, watched_at INTEGER NOT NULL, by_hand INTEGER NOT NULL DEFAULT 0 CHECK (by_hand IN (0, 1)), device INTEGER NOT NULL, inode INTEGER NOT NULL ) STRICT;\nCREATE TABLE plays_folder ( one INTEGER PRIMARY KEY CHECK (one = 1), device INTEGER NOT NULL, inode INTEGER NOT NULL ) STRICT;\nCREATE TABLE deletions ( job TEXT NOT NULL, play TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, bytes INTEGER NOT NULL ) STRICT;",
         "ALTER TABLE devices ADD COLUMN seen_from TEXT;",
+    ]
+    for step in movies_migrations() { steps.push(step.clone()) }
+    steps
+}
+
+fn movies_migrations() -> Vec<str> {
+    [
         "DELETE FROM devices;\nCREATE TABLE users (jellyfin_id TEXT PRIMARY KEY, username TEXT NOT NULL, role TEXT NOT NULL, enabled INTEGER NOT NULL, checked_at INTEGER NOT NULL) STRICT;\nCREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(jellyfin_id) ON DELETE CASCADE, token_hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, expires INTEGER NOT NULL) STRICT;\nCREATE INDEX sessions_user ON sessions(user_id);\nCREATE TABLE audit_log (at INTEGER NOT NULL, event TEXT NOT NULL, user_id TEXT NOT NULL) STRICT;",
         "CREATE TABLE user_downloads (user_id TEXT NOT NULL REFERENCES users(jellyfin_id) ON DELETE CASCADE, job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, file_index INTEGER NOT NULL, PRIMARY KEY(user_id,job,file_index)) STRICT;\nCREATE INDEX downloads_job ON user_downloads(job);\nCREATE TABLE user_preferences (user_id TEXT PRIMARY KEY REFERENCES users(jellyfin_id) ON DELETE CASCADE, settings TEXT NOT NULL) STRICT;\nCREATE TABLE search_access (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, release_id TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(session_id,release_id)) STRICT;\nCREATE TABLE personal_watched (owner TEXT NOT NULL, video TEXT NOT NULL, title TEXT NOT NULL, position REAL NOT NULL, duration REAL, release TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY(owner,video)) STRICT;\nCREATE INDEX personal_by_title ON personal_watched(owner,title);\nCREATE TABLE personal_library (owner TEXT NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, year INTEGER, rating REAL, saved_at INTEGER NOT NULL, PRIMARY KEY(owner,title)) STRICT;",
         "CREATE TABLE original_admin (slot INTEGER PRIMARY KEY, user_id TEXT NOT NULL) STRICT;\nINSERT INTO original_admin SELECT 1,jellyfin_id FROM users WHERE role='admin' ORDER BY rowid LIMIT 1;",
+        "CREATE TABLE provisioning (local_id TEXT PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE, remote TEXT UNIQUE, stage TEXT NOT NULL, movies TEXT NOT NULL DEFAULT '', tv TEXT NOT NULL DEFAULT '') STRICT;\nINSERT INTO provisioning(local_id,username,remote,stage) SELECT lower(hex(randomblob(16))),username,jellyfin_id,'linked' FROM users;",
+        "CREATE TABLE media_requests (user_id TEXT NOT NULL, job TEXT NOT NULL, video INTEGER NOT NULL, intent TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL, stage TEXT NOT NULL DEFAULT 'requested', error TEXT NOT NULL DEFAULT '', item TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', PRIMARY KEY(user_id,job,video), FOREIGN KEY(user_id,job,video) REFERENCES user_downloads(user_id,job,file_index) ON DELETE CASCADE) STRICT;\nCREATE INDEX request_job ON media_requests(job);\nCREATE TABLE request_files (user_id TEXT NOT NULL, job TEXT NOT NULL, video INTEGER NOT NULL, file_index INTEGER NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(user_id,job,video,file_index), FOREIGN KEY(user_id,job,video) REFERENCES media_requests(user_id,job,video) ON DELETE CASCADE) STRICT;",
+        "CREATE TABLE media_links (user_id TEXT NOT NULL, job TEXT NOT NULL, video INTEGER NOT NULL, file_index INTEGER NOT NULL, target TEXT NOT NULL UNIQUE, source TEXT NOT NULL, device TEXT NOT NULL, inode TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(user_id,job,video,file_index)) STRICT;\nCREATE TABLE managed_jobs (job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, completed INTEGER, abandoned INTEGER) STRICT;",
+        "CREATE TABLE account_limits (user_id TEXT PRIMARY KEY REFERENCES users(jellyfin_id) ON DELETE CASCADE, quota INTEGER NOT NULL, downloads INTEGER NOT NULL) STRICT;\nCREATE TABLE download_queue (job TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, owner TEXT NOT NULL) STRICT;\nINSERT OR IGNORE INTO download_queue(job,owner) SELECT job,user_id FROM media_requests ORDER BY created;",
     ]
 }
 

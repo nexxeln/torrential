@@ -14,7 +14,7 @@ pub bundle Running = { std.sys.Host, std.os.Libc, host.Calls, host.NetworkCalls,
 /// The real torrents.
 pub shareable service Swarm {
     /// Downloads and answers the orders in `hub` until those end. Says in `up` once it has started.
-    fn download(hub: Hub, up: std.sync.Channel<()>, state: str, peers: Option<Vec<std.sys.SocketAddr>>, interface: Option<str>, plain: bool) fails { core.Error };
+    fn download(hub: Hub, up: std.sync.Channel<()>, state: str, peers: Option<Vec<std.sys.SocketAddr>>, interface: Option<str>, plain: bool, bandwidth: u64) fails { core.Error };
 }
 
 /// Why an engine did not start, or that another one serves this home.
@@ -159,7 +159,7 @@ fn serve_owned(env: Env, paths: Paths, settings: daemon.config.Config, service: 
     let ports: Vec<u16> = match last { .Some(port) => [port], .None => [] }
     ports.push(http_port ?? env.http_port() ?? daemon.wire.PORT)
     let plan = Plan {
-        env: env.clone(), paths: paths.clone(), db, read: std.sync.Mutex.new<Option<Vec<JobEntry>>>(read), settings: settings.clone(), service, ports, last, config: owner_config(env, paths, settings, downloads),
+        env: env.clone(), paths: paths.clone(), db, read: std.sync.Mutex.new<Option<Vec<JobEntry>>>(read), settings: settings.clone(), service, ports, last, config: owner_config(env, paths, settings, downloads)?,
         find: if env.get("DREWH_DISABLE_SSDP") == .Some("1") { .Disabled }
             else { match env.ssdp()? { .Some(to) => .At { to }, .None => .Multicast } },
         proxies: fetch.Proxies.from_env(), lock,
@@ -201,12 +201,13 @@ fn is_certificate(der: Vec<u8>) -> bool {
     read.is_some()
 }
 
-fn owner_config(env: Env, paths: Paths, settings: daemon.config.Config, downloads: str) -> OwnerConfig {
+fn owner_config(env: Env, paths: Paths, settings: daemon.config.Config, downloads: str) -> OwnerConfig fails { core.Error } {
+    let policy = if settings.jellyfin.is_some() { limits(env)? } else { Limits {} }
     OwnerConfig {
-        default_dir: downloads.clone(), probe_dir: daemon.files.join(paths.cache, "probes"), max_active: MAX_ACTIVE,
+        default_dir: downloads.clone(), probe_dir: daemon.files.join(paths.cache, "probes"), max_active: policy.downloads, limits:policy,
         save_resume_every: env.hook_duration(daemon.hooks.SAVE_RESUME_EVERY) ?? SAVE_RESUME_EVERY, stall_after: env.hook_duration(daemon.hooks.STALL_AFTER) ?? STALL_AFTER,
         writes_stop_within: core.WRITES_STOP_WITHIN_MS * 1_000_000,
-        plays: Plays { root: paths.plays(), max: settings.plays_max, idle_after: env.hook_duration(daemon.hooks.PLAYS_IDLE) ?? IDLE_AFTER },
+        plays: Plays { root: paths.plays(), max: number(env,"CACHE_BYTES",settings.plays_max,9007199254740991)?, idle_after: env.hook_duration(daemon.hooks.PLAYS_IDLE) ?? IDLE_AFTER },
         trash: trash_of(env, paths), deletion_pause: env.pause(daemon.hooks.DELETION_PAUSE),
     }
 }
@@ -236,7 +237,7 @@ fn with_real(plan: Plan, signals: std.sys.SignalWatcher) -> u8 needs { Running, 
                 defer later.cancel()
                 let seekers = fork { searches.with { s => find_seeds(hub, s) } }
                 defer seekers.cancel()
-                let ran: Result<(), core.Error> = try Swarm.download(hub, up, plan.paths.state, peers, plan.settings.torrent_interface, plain_names(plan.env))
+                let ran: Result<(), core.Error> = try Swarm.download(hub, up, plan.paths.state, peers, plan.settings.torrent_interface, plain_names(plan.env),plan.config.limits.bandwidth)
                 if ran is .Err(e) { std.sys.Process.exit(fail_start(.Some(plan.paths.clone()), e)) }
                 searches.with { s => s.stop() }
                 hub.seeds.close()
@@ -313,7 +314,7 @@ fn engine(plan: Plan, signals: std.sys.SignalWatcher, torrents: |Hub, std.sync.C
 
 fn engine_on(plan: Plan, signals: std.sys.SignalWatcher, conns: Connections, hub: std.sync.Shared<Hub>, torrents: |Hub, std.sync.Channel<()>| -> () from {}) -> u8
     needs { Running, Disk, Finder, Subtitles, Torrents, search.Web, daemon.titles.Catalog } fails { core.Error } {
-    let devices = daemon.devices.Devices.on(conns.open(), conns.db, plan.settings.exposure)?
+    let devices = daemon.devices.Devices.on(conns.open(), conns.db, plan.settings.exposure,plan.config.limits)?
     errdefer devices.close()
     let bound: Result<daemon.http.Listener, std.sys.IoError> = try daemon.http.bind(plan.ports, devices.reach().0)
     let listener: daemon.http.Listener = match move bound { .Ok(l) => l, .Err(e) => fail core.Error.internal("cannot listen for players and the web app: ${daemon.files.why(e)}") }
@@ -389,6 +390,8 @@ fn parts(plan: Plan, signals: std.sys.SignalWatcher, ctx: Ctx, conns: Connection
         } }
         // One that cannot start ends the process before anyone hears of it.
         let _: Option<()> = try up.recv()
+        let importing = fork { daemon.devices.imports(ctx,plan.paths.plays(),plan.env) }
+        defer importing.cancel()
         let web = fork { serve_first(ctx, doors) }
         let naming = fork { ctx.devices.learn_names() }
         defer naming.cancel()

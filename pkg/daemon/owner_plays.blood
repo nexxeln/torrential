@@ -213,6 +213,18 @@ fn Owner.in_use(mut o: Owner) -> Result<InUse, str> needs { Disk, std.sys.Clock 
     .Ok(used)
 }
 
+/// An idle owner can sleep indefinitely. The library worker sends Reap
+/// after the grace period expires, including after restart. Check ownership
+/// again here, in the same task that manages playback leases and eviction.
+fn Owner.reap(mut o: Owner) needs { host.FolderCalls, Owning } {
+    if o.stop.on { return }
+    let expired: Vec<core.TorrentId> = []
+    for id in o.store.disposable() {
+        if o.at(id) is .Some(i) && o.tended(o.jobs[i]) && !o.is_playing(id) { expired.push(id) }
+    }
+    if !expired.is_empty() && o.deleter.refusal().is_none() { o.evict(expired) }
+}
+
 /// Pauses the plays no one has streamed for a while, sooner when the person switched away from them, and takes the plays
 /// watched longest ago out of the plays folder while it is over its limit. A play the person started by hand, or whose title is
 /// in the library, is the person's: it does neither, and does not count.

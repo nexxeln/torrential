@@ -14,6 +14,40 @@ fn b(text: str) -> Vec<u8> { let bytes: [u8] = text; bytes.to_vec() }
 
 fn open_at(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Store.open(Db.connect(path)?)? }
 
+test "only persistent requests retain the physical job after playback" {
+    provide { std.sys.Host, host.NetworkCalls } {
+        with_db({ path =>
+            let db = Db.connect(path)?
+            let store = Store.open(db)?
+            defer store.close()
+            let devices = daemon.devices.Devices.open(db, Exposure {})?
+            defer devices.close()
+            let job = id_of(1)
+            store.insert(stored_job(1), .None, 100)?
+            let alice = daemon.devices.SignedIn { user: auth.Identity { id: "a", username: "alice", role: "user" }, session: "s" }
+            let _ = run(path,"INSERT INTO users VALUES ('a','alice','user',1,0)")?
+            for index in [0u32,1] {
+                let _ = run(path,"INSERT INTO user_downloads VALUES ('a','${job.hex()}',$index)")?
+                let _ = run(path,"INSERT INTO media_requests(user_id,job,video,intent,name,size,created) VALUES ('a','${job.hex()}',$index,'stream','Orchard',20,10)")?
+                let _ = run(path,"INSERT INTO request_files VALUES ('a','${job.hex()}',$index,$index,20)")?
+            }
+            expect(store.unclaimed(job))
+            let _ = run(path,"UPDATE media_requests SET intent='both' WHERE video=1")?
+            expect(!store.unclaimed(job))
+            devices.cancel_file(alice,job.hex(),1)?
+            expect(store.unclaimed(job) && devices.indices(alice,job)? == [0])
+            devices.release_job(alice,job)?
+            expect(devices.requests("a")?.is_empty())
+            let _ = run(path,"INSERT INTO managed_jobs(job) VALUES ('${job.hex()}')")?
+            expect(!store.unclaimed(job) && store.disposable().is_empty())
+            let _ = run(path,"UPDATE managed_jobs SET abandoned=0")?
+            expect(store.disposable() == [job])
+            let _ = run(path,"INSERT INTO media_links VALUES ('a','${job.hex()}',1,1,'destination','source','1','2',20)")?
+            expect(store.disposable().is_empty())
+        })?
+    }
+}
+
 /// An `assert` where a database is open, which has to be closed on every way out.
 fn expect(ok: bool) { assert ok }
 
@@ -210,7 +244,7 @@ fn from_0_4_0(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error 
     }
     let store = open_at(path)?
     defer Store.close(move store)
-    expect(run(path, "PRAGMA user_version")? == 12)
+    expect(run(path, "PRAGMA user_version")? == migrations().len().to_i64())
     expect(store.jobs()?[0].metainfo == Option.Some(b("torrent")))
     let kept = stored_job(1)
     kept.magnet = .None

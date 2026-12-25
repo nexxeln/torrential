@@ -1,0 +1,60 @@
+{
+	admin off
+	auto_https off
+	servers {
+		protocols h1 h2
+	}
+}
+
+(tls_site) {
+	tls /certs/fullchain.pem /certs/key.pem
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+}
+
+(movies) {
+	import tls_site
+	@internal path /engine* /healthz* /api/cast* /api/ffmpeg /api/devices* /api/pair*
+	respond @internal 404
+	reverse_proxy 127.0.0.1:47919 {
+		header_up -Forwarded
+		header_up -X-Real-IP
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto https
+	}
+}
+
+https://{$MOVIES_HOST}:8443 {
+	respond /api/admin* 404
+	import movies
+}
+
+# Private HTTPS listener for a loopback or SSH tunnel using the same origin.
+https://{$MOVIES_HOST}:8444 {
+	import movies
+}
+
+https://{$TV_HOST}:8443 {
+	import tls_site
+	@internal path_regexp private (?i)^/(startup|auth/keys|system/configuration|system/logs|system/restart|system/shutdown|library/virtualfolders|scheduledtasks|plugins|packages|repositories)(/|$)
+	respond @internal 404
+	reverse_proxy jellyfin:8096 {
+		header_up -Forwarded
+		header_up -X-Real-IP
+		header_up X-Forwarded-For {remote_host}
+	}
+}
+
+https://{$TV_HOST}:8444 {
+	import tls_site
+	reverse_proxy jellyfin:8096
+}
+
+http://127.0.0.1:8081 {
+	bind 127.0.0.1
+	respond /ready 200
+}

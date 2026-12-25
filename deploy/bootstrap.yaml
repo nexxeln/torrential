@@ -1,0 +1,5 @@
+# Only while completing initial Jellyfin setup. Never combine with the proxy.
+services:
+  jellyfin:
+    ports:
+      - "127.0.0.1::8096"

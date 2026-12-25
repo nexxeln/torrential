@@ -22,27 +22,102 @@ pub fn Devices.can_read(d: Devices, who: SignedIn, job: core.TorrentId, index: u
 
 /// Grant only the video that actually started and its matching subtitles.
 /// Hold the SQLite write lock while checking the session and recording the files.
-pub fn Devices.claim(d: Devices, who: SignedIn, job: core.TorrentId, files: Vec<u32>) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+pub fn Devices.claim(d: Devices, who: SignedIn, play: daemon.web.PlayInfo, intent: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let done: Result<(),core.Error> = d.managing.with { mut _one => try d.record_claim(who,play,intent) }
+    done?
+}
+
+fn Devices.record_claim(d: Devices, who: SignedIn, play: daemon.web.PlayInfo, intent: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let job = play.job.id
+    let files: Vec<daemon.StreamedFile> = [play.video.clone()]
+    for sub in play.subtitles { files.push(sub.clone()) }
+    let title = match play.job.title { .Some(link) => link.title.text(), .None => "" }
+    let done: Result<(), core.Error> = d.conn.with { mut conn => try record_files(conn,d.db.path,who,job,files,title,intent) }
+    done?
+}
+
+pub fn record_files(conn: daemon.Conn, path: str, who: SignedIn, job: core.TorrentId, files: Vec<daemon.StreamedFile>, title: str, intent: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let video = files[0].index.to_i64()
     let now = daemon.log.now()
-    let done: Result<(), bsqlite.Error> = d.conn.with { mut conn =>
-        try { conn.transaction<()>({ mut tx =>
-            for index in files {
-                tx.run("INSERT OR IGNORE INTO user_downloads SELECT users.jellyfin_id,?1,?2 FROM users JOIN sessions ON sessions.user_id=users.jellyfin_id WHERE sessions.id=?3 AND users.jellyfin_id=?4 AND users.enabled=1 AND sessions.expires>?5 AND users.role=?6",
-                    [val(job.hex()),.Int(index.to_i64()),val(who.session),val(who.user.id),.Int(now),val(who.user.role)])?
+    let done: Result<bool, bsqlite.Error> = try { conn.transaction<bool>({ mut tx =>
+            if tx.value("SELECT 1 FROM users JOIN sessions ON sessions.user_id=users.jellyfin_id WHERE sessions.id=?1 AND users.jellyfin_id=?2 AND users.enabled=1 AND sessions.expires>?3 AND users.role=?4",
+                [val(who.session),val(who.user.id),.Int(now),val(who.user.role)])?.is_none() { return false }
+            for file in files {
+                tx.run("INSERT OR IGNORE INTO user_downloads VALUES (?1,?2,?3)", [val(who.user.id),val(job.hex()),.Int(file.index.to_i64())])?
             }
+            tx.run("INSERT OR IGNORE INTO media_requests(user_id,job,video,intent,name,size,created,title) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                [val(who.user.id),val(job.hex()),.Int(video),val(intent),val(files[0].path),.Int(files[0].size.to_i64()),.Int(now),val(title)])?
+            if intent != "stream" {
+                tx.run("INSERT OR IGNORE INTO managed_jobs(job) VALUES (?1)",[val(job.hex())])?
+                tx.run("UPDATE managed_jobs SET abandoned=NULL WHERE job=?1",[val(job.hex())])?
+                tx.run("UPDATE media_requests SET intent=?4 WHERE user_id=?1 AND job=?2 AND video=?3 AND intent='stream'", [val(who.user.id),val(job.hex()),.Int(video),val(intent)])?
+            }
+            for file in files {
+                tx.run("INSERT OR IGNORE INTO request_files VALUES (?1,?2,?3,?4,?5)", [val(who.user.id),val(job.hex()),.Int(video),.Int(file.index.to_i64()),.Int(file.size.to_i64())])?
+            }
+            true
         })? }
-    }
-    if done is .Err(e) { fail d.db.fault(e) }
-    let granted = d.indices(who, job)?
-    for file in files { if !granted.contains(file) { fail inaccessible() } }
+    match done { .Ok(true) => {}, .Ok(false) => fail inaccessible(), .Err(e) => fail daemon.sql_error(path,e) }
 }
 
 pub fn Devices.release_job(d: Devices, who: SignedIn, job: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
+    let done: Result<(),core.Error> = d.managing.with { mut _one => try d.release_all(who,job) }
+    done?
+}
+
+fn Devices.release_all(d: Devices, who: SignedIn, job: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
     let done: Result<(), bsqlite.Error> = d.conn.with { mut conn =>
         try { conn.transaction<()>({ mut tx =>
             let params = [val(who.user.id),val(job.hex())]
             tx.run("DELETE FROM search_access WHERE session_id IN (SELECT id FROM sessions WHERE user_id=?1) AND release_id=?2", params)?
             tx.run("DELETE FROM user_downloads WHERE user_id=?1 AND job=?2", params)?
+        })? }
+    }
+    if done is .Err(e) { fail d.db.fault(e) }
+}
+
+@derive(core.Wire)
+pub struct MediaRequest {
+    pub id: str
+    pub file: u32
+    pub name: str
+    pub intent: str
+    pub size: u64
+    pub verified: u64 = 0
+    pub stage: str
+    pub error: str
+    pub item: str
+    pub url: str = ""
+    pub title: str
+}
+
+pub fn Devices.requests(d: Devices, user: str) -> Vec<MediaRequest> needs { std.sys.Fs } fails { core.Error } {
+    let result = d.rows("SELECT job,video,name,intent,size,stage,error,item,title FROM media_requests WHERE user_id=?1 ORDER BY created DESC", [val(user)])?
+    let out: Vec<MediaRequest> = []
+    for r in result.rows {
+        out.push(MediaRequest { id: r.vals[0].as_str() ?? fail inaccessible(), file: (r.vals[1].as_i64() ?? fail inaccessible()).to_u32(),
+            name: r.vals[2].as_str() ?? "", intent: r.vals[3].as_str() ?? "", size: (r.vals[4].as_i64() ?? 0).to_u64(),
+            stage: r.vals[5].as_str() ?? "", error: r.vals[6].as_str() ?? "", item: r.vals[7].as_str() ?? "", title: r.vals[8].as_str() ?? "" })
+    }
+    out
+}
+
+pub fn Devices.cancel_file(d: Devices, who: SignedIn, job: str, file: u32, replacement: str = "", index: u32 = 0) needs { std.sys.Fs } fails { core.Error } {
+    let done: Result<(),core.Error> = d.managing.with { mut _one => try d.release_file(who,job,file,replacement,index) }
+    done?
+}
+
+fn Devices.release_file(d: Devices, who: SignedIn, job: str, file: u32, replacement: str, index: u32) needs { std.sys.Fs } fails { core.Error } {
+    let current = d.requests(who.user.id)?
+    if !current.any({ r => r.id == job && r.file == file }) { fail inaccessible() }
+    if !replacement.is_empty() && !current.any({ r => r.id == replacement && r.file == index && (r.id != job || r.file != file) && r.stage == "available" }) {
+        fail blocked("Download the replacement and wait until it is available in Jellyfin.")
+    }
+    let done: Result<(), bsqlite.Error> = d.conn.with { mut conn =>
+        try { conn.transaction<()>({ mut tx =>
+            let params = [val(who.user.id),val(job)]
+            tx.run("DELETE FROM media_requests WHERE user_id=?1 AND job=?2 AND video=?3", [val(who.user.id),val(job),.Int(file.to_i64())])?
+            tx.run("DELETE FROM user_downloads WHERE user_id=?1 AND job=?2 AND file_index NOT IN (SELECT file_index FROM request_files WHERE user_id=?1 AND job=?2)", params)?
         })? }
     }
     if done is .Err(e) { fail d.db.fault(e) }

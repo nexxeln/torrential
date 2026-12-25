@@ -180,9 +180,9 @@ pub fn check_free(paths: Vec<str>, id: core.TorrentId) needs { daemon.Disk } fai
         .hinted("move it away, or run torrential get ${short(id)} to download this torrent yourself")
 }
 
-pub fn check_disk(space: daemon.Space, needed: u64, others_remaining: u64) fails { core.Error } {
-    let keep = daemon.reserve(space.total)
-    let required = needed + others_remaining + keep
+pub fn check_disk(space: daemon.Space, needed: u64, others_remaining: u64, floor: u64 = 0) fails { core.Error } {
+    let keep = std.num.max<u64>(floor,daemon.reserve(space.total))
+    let required = needed.saturating_add(others_remaining).saturating_add(keep)
     if required <= space.free { return }
     let others = if others_remaining > 0 { " plus ${core.units.size(others_remaining)} for other downloads" } else { "" }
     let message = "needs ${core.units.size(needed)} more on this disk$others, but only ${core.units.size(space.free)} is free and ${core.units.size(keep)} is kept in reserve"

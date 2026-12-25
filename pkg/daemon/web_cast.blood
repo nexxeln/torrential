@@ -42,7 +42,7 @@ struct CastSwitch {
 /// `POST /api/cast`: starts a cast and answers with it at once. `GET /api/tvs` follows it.
 fn cast_start(ctx: daemon.Ctx, ask: CastStart) -> str needs { daemon.http.Serving } fails { core.Error } {
     let (to, video): (core.Target, Option<core.VideoRef>) = match (ask.reference, ask.video) {
-        (.Some(reference), video) => (target(reference)?, video.clone()),
+        (.Some(reference), video) => (web_target(ctx,reference)?, video.clone()),
         (.None, .Some(video)) => (.Title(video.clone()), .None),
         (.None, .None) => fail core.Error.new(.Usage, "the cast names nothing to play: give video or ref"),
     }

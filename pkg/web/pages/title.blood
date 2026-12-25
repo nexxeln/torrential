@@ -241,6 +241,9 @@ pub fn details_view(a: App) -> web.dom.Node needs { Page } {
         txt(if page.saved { "Saved" } else { "Save" }),
     ]))
     let series = d.card.kind == core.TitleKind.Series
+    if !series {
+        play.push(el("a", button_class(.Secondary, .Large), [set("href", "/library?video=$id")], [txt("Download")]))
+    }
     box("main", "flex flex-col gap-12 pt-[min(24vh,--spacing(52))]", [
         box("section", "flex max-w-xl flex-col gap-5", [
             box("h1", "flex min-h-24 items-end sm:min-h-32", [if d.art.logo { logo(a, web.api.art_url(id, .Logo), d.card.name, named) } else { named }]),

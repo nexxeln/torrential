@@ -1,0 +1,109 @@
+volumes:
+  state:
+
+x-service: &service
+  user: "${SERVICE_UID:?}:${SERVICE_GID:?}"
+  restart: unless-stopped
+  stop_grace_period: 60s
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=256m
+  logging:
+    driver: local
+    options: {max-size: "10m", max-file: "4"}
+
+services:
+  movies:
+    <<: *service
+    image: "${MOVIES_IMAGE:?}"
+    depends_on:
+      jellyfin: {condition: service_healthy}
+    # Only the TLS listeners in the shared namespace have published ports.
+    ports:
+      - "${HTTPS_BIND:-127.0.0.1}:${HTTPS_PORT:?}:8443"
+      - "127.0.0.1:${ADMIN_PORT:?}:8444"
+    volumes:
+      - ${ROOT:?}/data:/data
+      - state:/data/state
+      - ${ROOT}/secrets:/run/secrets:ro
+    env_file: ${ROOT}/limits.env
+    environment:
+      DREWH_DISABLE_SSDP: "1"
+      JELLYFIN_API_KEY_FILE: /run/secrets/jellyfin-key
+    healthcheck:
+      test: ["CMD","curl","-fsS","http://127.0.0.1:47919/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  jellyfin:
+    <<: *service
+    image: jellyfin/jellyfin:10.11.8
+    cpus: "${JELLYFIN_CPUS:-2}"
+    volumes:
+      - ${ROOT}/jellyfin:/config
+      - ${ROOT}/cache:/cache
+      - ${ROOT}/data/libraries:/media:ro
+    healthcheck:
+      test: ["CMD","curl","-fsS","http://127.0.0.1:8096/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  proxy:
+    <<: *service
+    # The official binary carries this file capability and cannot exec if
+    # it is absent from the bounding set, even on high ports.
+    cap_add: [NET_BIND_SERVICE]
+    image: caddy:2.10.2-alpine
+    network_mode: service:movies
+    depends_on:
+      movies: {condition: service_healthy}
+    environment:
+      MOVIES_HOST: "${MOVIES_HOST:?}"
+      TV_HOST: "${TV_HOST:?}"
+      XDG_CONFIG_HOME: /tmp
+      XDG_DATA_HOME: /tmp
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${ROOT}/tls:/certs:ro
+    healthcheck:
+      test: ["CMD","wget","-qO-","http://127.0.0.1:8081/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  monitor:
+    <<: *service
+    image: python:3.13-alpine
+    init: true
+    network_mode: service:movies
+    depends_on:
+      movies: {condition: service_healthy}
+    env_file: ${ROOT}/limits.env
+    command: ["python","-Bu","/ops.py","monitor"]
+    volumes:
+      - ./ops.py:/ops.py:ro
+      - ${ROOT}/data/libraries:/media:ro
+    healthcheck:
+      test: ["CMD","test","-f","/tmp/ok"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  maintenance:
+    <<: *service
+    profiles: [maintenance]
+    restart: "no"
+    image: python:3.13-alpine
+    network_mode: none
+    entrypoint: ["python","-B","/ops.py"]
+    volumes:
+      - ./ops.py:/ops.py:ro
+      - state:/state
+      - ${ROOT}/data/config:/config
+      - ${ROOT}/jellyfin:/jellyfin
+      - ${ROOT}/secrets:/secrets
+      - ${ROOT}/backups:/backups

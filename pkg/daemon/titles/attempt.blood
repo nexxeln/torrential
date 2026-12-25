@@ -16,6 +16,8 @@ const STRONG_AFTER: u64 = 2500 * daemon.SECOND / 1000
 /// What a caller asks a title play for.
 @derive(Eq, Show)
 pub struct PlayTitle {
+    pub library: bool = false
+    pub both: bool = false
     pub viewer: Option<daemon.devices.SignedIn> = .None
     pub video: core.VideoRef
     /// Play only this release, with no fallback.
@@ -345,12 +347,13 @@ fn test_source(ctx: daemon.Ctx, a: Trying, release: core.Release, asked: u64, ho
     let play = daemon.PlayCommand {
         viewer: a.ask.viewer.clone(), source, to: a.ask.to.clone(), files, setup_max_size: ctx.for_viewer(a.ask.viewer).max_size,
         title: .Some(daemon.TitlePlay { link: core.TitleLink { title: a.title.video.title.clone(), span, release: .Some(release.id) }, hold }),
-        finish: match a.ask.to { .Plays => .Stream, .Folder(_) => .Keep },
+        finish: if a.ask.library { .Library } else if a.ask.both { .Both } else { match a.ask.to { .Plays => .Stream, .Folder(_) => .Keep } },
     }
     let job = match (try ctx.start(play)) {
         .Ok(started) => started.0.clone(),
         .Err(error) => match error.code { .TooLarge | .DiskFull => fail .TooLarge { error }, _ => fail .Failed { error } },
     }
+    if a.ask.library || a.ask.both { return (job, playable.video) }
     ctx.fetch_end(job.id, playable.video, video.size)
 
     report(.Check { check: .FirstBytes })

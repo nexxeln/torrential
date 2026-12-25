@@ -134,6 +134,7 @@ struct Offer {
 struct Grant { id: core.TorrentId, index: u32, path: str }
 
 struct State {
+    watching: Vec<(str,bool)> = []
     paired: Vec<Paired>
     offer: Option<Offer> = .None
     grants: Map<Key, Grant>
@@ -241,11 +242,13 @@ fn Tries.spent(t: Tries, from: std.sys.IpAddr, now: i64, most: u32) -> bool {
 /// table, on a connection of their own to the engine's database. Many tasks may use one at once: its state and its
 /// connection each have a lock, taken in that order.
 pub struct Devices {
+    pub limits: daemon.Limits
     conn: std.sync.Mutex<daemon.Conn>
     db: daemon.Db
     state: std.sync.Mutex<State>
     /// Held by who reads this machine's names.
     naming: std.sync.Mutex<()>
+    managing: std.sync.Mutex<()>
     /// Rings when the engine should listen elsewhere, when a device or a grant is gone, and when a code opens.
     bell: daemon.Bell
     /// The token this user's torrential sends, new each time the engine starts.
@@ -261,7 +264,7 @@ pub fn Devices.open(db: daemon.Db, exposure: daemon.Exposure) -> Devices
 }
 
 /// The devices paired before, on the connection `conn` to `db`, reached as `exposure` says. It has yet to learn this machine's names.
-pub fn Devices.on(move conn: daemon.Conn, db: daemon.Db, exposure: daemon.Exposure) -> Devices
+pub fn Devices.on(move conn: daemon.Conn, db: daemon.Db, exposure: daemon.Exposure, limits: daemon.Limits = daemon.Limits {}) -> Devices
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, host.NetworkCalls } fails { core.Error } {
     errdefer conn.close()
     let local = Token.new()?
@@ -271,7 +274,7 @@ pub fn Devices.on(move conn: daemon.Conn, db: daemon.Db, exposure: daemon.Exposu
     }
     state.paired = load(db, conn)?
     state.told = state.reach(std.sys.Clock.now())
-    Devices { conn: std.sync.Mutex.new<daemon.Conn>(move conn), db: db.clone(), state: std.sync.Mutex.new<State>(state), naming: std.sync.Mutex.new<()>(()), bell: daemon.Bell.new(), local }
+    Devices { limits:limits.clone(), conn: std.sync.Mutex.new<daemon.Conn>(move conn), db: db.clone(), state: std.sync.Mutex.new<State>(state), naming: std.sync.Mutex.new<()>(()), managing: std.sync.Mutex.new<()>(()), bell: daemon.Bell.new(), local }
 }
 
 /// Reads this machine's names, unless that is done. The engine starts without them, since `tailscale` can take its time, and who
@@ -296,7 +299,8 @@ fn State.name(mut s: State, names: daemon.names.Names, tailnet: Option<daemon.na
 }
 
 pub fn Devices.close(move d: Devices) needs { std.sys.Fs } {
-    let Devices { conn, state, naming, bell, .. } = d
+    let Devices { conn, state, naming, managing, bell, .. } = d
+    std.sync.Mutex.into_inner(move managing)
     std.sync.Mutex.into_inner(move naming)
     daemon.Conn.close(std.sync.Mutex.into_inner(move conn))
     let _ = std.sync.Mutex.into_inner(move state)

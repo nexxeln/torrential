@@ -7,6 +7,7 @@ struct Play {
     @core.Wire(rename: "ref") reference: str
     /// The index of the file to watch. Without it, the engine picks the main video.
     file: Option<u32> = .None
+    intent: str = "stream"
 }
 
 @derive(core.Wire)
@@ -20,8 +21,24 @@ pub struct PlayInfo {
     pub subtitles: Vec<daemon.StreamedFile>
 }
 
+/// External URLs are only fetched from configured indexes. Optional direct
+/// magnets are reduced to the infohash; ignore trackers and web seeds.
+fn web_target(ctx: daemon.Ctx, reference: str) -> core.Target needs { std.sys.Fs } fails { core.Error } {
+    let t = target(reference)?
+    if ctx.accounts is .LegacyFixture { return t }
+    if t is .TorrentUrl(_) { fail core.Error.new(.LocalOnly,"Use a configured index for torrent URLs.") }
+    if t is .Magnet(uri) {
+        let hash = core.text.after(uri,"magnet:?xt=urn:btih:") ?? fail daemon.devices.inaccessible()
+        if !ctx.devices.limits.magnets || hash.len() != 40 || core.TorrentId.of_hex(hash).is_none() {
+            fail core.Error.new(.LocalOnly,"This server requires an approved release or an enabled hash-only magnet.")
+        }
+        return target(hash)?
+    }
+    t
+}
+
 fn visible_files(ctx: daemon.Ctx, viewer: Option<daemon.devices.SignedIn>, reference: str) -> core.FilesReply needs { daemon.Working } fails { core.Error } {
-    if !daemon.devices.regular(viewer) { return ctx.files(target(reference)?, daemon.METADATA_WAIT)? }
+    if !daemon.devices.regular(viewer) { return ctx.files(web_target(ctx,reference)?, daemon.METADATA_WAIT)? }
     let who = viewer ?? fail daemon.devices.inaccessible()
     let id = core.TorrentId.of_hex(reference) ?? fail daemon.devices.inaccessible()
     let allowed = ctx.devices.indices(who, id)?
@@ -34,10 +51,12 @@ fn visible_files(ctx: daemon.Ctx, viewer: Option<daemon.devices.SignedIn>, refer
 }
 
 fn play(ctx: daemon.Ctx, request: Play, viewer: Option<daemon.devices.SignedIn>) -> PlayInfo needs { daemon.Working } fails { core.Error } {
+    if request.intent != "stream" && request.intent != "library" && request.intent != "both" { fail core.Error.new(.Usage,"Invalid download intent.") }
     let deadline = std.sys.Clock.now() + daemon.METADATA_WAIT
     if daemon.devices.regular(viewer) {
         let who = viewer ?? fail daemon.devices.inaccessible()
-        if !ctx.devices.offered(who, request.reference)? {
+        let direct = ctx.devices.limits.magnets && request.reference.starts_with("magnet:?xt=urn:btih:")
+        if !direct && !ctx.devices.offered(who, request.reference)? {
             let id = core.TorrentId.of_hex(request.reference) ?? fail daemon.devices.inaccessible()
             let allowed = ctx.devices.indices(who, id)?
             if allowed.is_empty() { fail daemon.devices.inaccessible() }
@@ -48,20 +67,29 @@ fn play(ctx: daemon.Ctx, request: Play, viewer: Option<daemon.devices.SignedIn>)
                 video.video
             }
             if !allowed.contains(file) { fail daemon.devices.inaccessible() }
-            return scoped_play(ctx, viewer, playing_file(ctx, id, file)?, false)?
+            let playing = playing_file(ctx, id, file)?
+            if request.intent == "stream" { return scoped_play(ctx, viewer, playing, false)? }
+            // Promotion must not expand access to another video or subtitle.
+            let visible = scoped_play(ctx, viewer, playing, false)?
+            if visible.job.status.is_stopped() && !(visible.job.status is .Done { .. }) {
+                fail core.Error.new(.JobConflict,"An administrator must resume this download.")
+            }
+            let _ = library.extension(visible.video.path,false)?
+            let playable = daemon.playback.Playable { video:file, subtitles:[s.index for s in visible.subtitles] }
+            let _ = ctx.begin_for(.Download(id), playable, deadline, viewer, request.intent)?
+            return visible
         }
     }
-    let (source, _, playable) = ctx.prepare(target(request.reference)?, request.file, deadline)?
-    let (job, info) = ctx.begin_for(source, playable, deadline, viewer)?
-    scoped_play(ctx, viewer, playing(ctx, job, info, playable), true)?
+    let (source, metadata, playable) = ctx.prepare(web_target(ctx,request.reference)?, request.file, deadline)?
+    if request.intent != "stream" { let _ = library.extension(metadata.files[playable.video.to_u64()].path,false)? }
+    let (job, info) = ctx.begin_for(source, playable, deadline, viewer, request.intent)?
+    scoped_play(ctx, viewer, playing(ctx, job, info, playable), true, request.intent)?
 }
 
-fn scoped_play(ctx: daemon.Ctx, viewer: Option<daemon.devices.SignedIn>, play: PlayInfo, claim: bool) -> PlayInfo needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+fn scoped_play(ctx: daemon.Ctx, viewer: Option<daemon.devices.SignedIn>, play: PlayInfo, claim: bool, intent: str = "stream") -> PlayInfo needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let who = viewer ?? return play.clone()
-    if claim {
-        let files = [play.video.index].to_vec()
-        for sub in play.subtitles { files.push(sub.index) }
-        ctx.devices.claim(who, play.job.id, files)?
+    if claim && intent == "stream" {
+        ctx.devices.claim(who, play, intent)?
     }
     if who.user.admin() { return play.clone() }
     let allowed = ctx.devices.indices(who, play.job.id)?

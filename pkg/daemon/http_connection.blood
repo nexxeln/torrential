@@ -49,6 +49,7 @@ pub struct Connection {
     session_hash: Option<str> = .None
     viewer: Option<daemon.devices.SignedIn> = .None
     reading: Option<(core.TorrentId, u32)> = .None
+    slot: Option<(str,bool)> = .None
     subscriptions: Vec<core.TorrentId> = []
     recheck: i64 = 0
     /// When the whole of the next request must be there.
@@ -100,6 +101,7 @@ fn Connection.new(move fd: std.os.Fd, peer: Peer, stranger: Option<u64>, by: u64
 }
 
 fn Connection.close(move c: Connection, ctx: daemon.Ctx) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    if c.slot is .Some(slot) { ctx.devices.release_slot(slot) }
     c.rise()
     let Connection { fd, desk, stranger, sending, follows, .. } = c
     match move desk { .Some(desk) => desk.close(), .None => {} }

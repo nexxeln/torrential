@@ -48,22 +48,23 @@ until authentication and isolation have been verified.
 **Goal:** Run a reproducible build of the fork alongside Jellyfin.
 
 - [x] Set up the upstream Git remote.
-- [ ] Document how to incorporate upstream changes.
+- [x] Document how to [incorporate upstream changes](docs/deployment.md#upstream-updates).
 - [x] Choose the product name: **Drewh Movies**.
 - [x] Apply initial Drewh Movies branding to the UI and documentation.
 - [x] Disable upstream automatic updates.
-- [ ] Replace upstream production image, release, and installer references.
+- [x] Provide a fork-specific release image, setup and deployment commands.
+      Keep the original installer documentation labeled as historical reference.
 - [x] Establish a baseline with the existing Blood tests. Use `blood guide` for the
       language and `pkg/README.md` for project build and test instructions.
 - [x] Build the Blood binary and embedded web assets from source using
-      `docker/dev.Dockerfile`. The release Dockerfile expects a prebuilt binary.
+      `docker/dev.Dockerfile`. Its `release` target builds the optimized image.
 - [x] Create a development Compose stack with persistent configuration, private
       networking, Jellyfin, and optional Prowlarr using existing Torznab support.
 - [x] Give Drewh Movies one parent mount for downloads and libraries. Separate bind
       mounts can prevent hardlinks even on the same host filesystem.
 - [x] Disable SSDP discovery in the development stack and avoid host networking.
-- [ ] Hide LAN casting controls in seedbox mode.
-- [ ] Establish a separate migration history for fork-specific schema changes.
+- [x] Hide LAN casting controls when discovery has no TVs in seedbox mode.
+- [x] Establish a separate migration history for fork-specific schema changes.
       Upstream currently uses an ordered migration list and SQLite `user_version`.
 
 ### Parallel development with JJ workspaces
@@ -250,14 +251,16 @@ Persist provisioning progress so interrupted steps can resume safely:
    user's library IDs. Disable media deletion in Jellyfin.
 6. Verify permissions and activate the account.
 
-- [ ] Verify that new accounts cannot access existing libraries during provisioning
+- [x] Verify that new accounts cannot access existing libraries during provisioning
       and that existing users do not gain access when a new library is created.
-- [ ] Make retries safe after partial failures. Never persist a password for retry;
+- [x] Make retries safe after partial failures. Never persist a password for retry;
       request fresh credentials if an unfinished step needs them.
-- [ ] Build admin pages for users, roles, passwords, sessions, and integration health.
-- [ ] Support disabling and enabling accounts across both services, revoking
+- [x] Build admin pages for users, role display, passwords, sessions, and integration health.
+      Promotion is out of scope. Block and report non-admin Jellyfin accounts
+      with access to all folders before creating any private library.
+- [x] Support disabling and enabling accounts across both services, revoking
       sessions, and reconciling missing resources.
-- [ ] Protect the last administrator. Separate disabling an account from permanent
+- [x] Protect the last administrator. Separate disabling an account from permanent
       deletion, and preserve shared media during deletion.
 - [ ] Optionally support expiring, single-use invitations so users can choose their
       own initial passwords.
@@ -276,15 +279,15 @@ credentials, see only their own libraries, and be independently disabled.
 | Library | Download selected files to completion | Persistent |
 | Stream and save | Prioritize playback, then finish | Persistent |
 
-- [ ] Persist download intent and restore active requests after restart.
-- [ ] Exempt persistent requests from playback inactivity pauses and cache eviction.
+- [x] Persist download intent and restore active requests after restart.
+- [x] Exempt persistent requests from playback inactivity pauses and cache eviction.
       Existing behavior is in `pkg/daemon/owner_plays.blood`.
-- [ ] Promote a temporary stream to a library download without fetching it again.
-- [ ] Reuse active or completed torrent jobs. Combine required file selections
+- [x] Promote a temporary stream to a library download without fetching it again.
+- [x] Reuse active or completed torrent jobs. Combine required file selections
       across users and track verification and completion per file.
-- [ ] Allow independent cancellations and removal. Keep jobs running while other
+- [x] Allow independent cancellations and removal. Keep jobs running while other
       users need them. Reserve physical job controls for administrators.
-- [ ] Distinguish **Play** (stream), **Download** (add to Jellyfin), and **Save**
+- [x] Distinguish **Play** (stream), **Download** (add to Jellyfin), and **Save**
       (bookmark) in the UI.
 
 **Starting points:** `pkg/daemon/owner_engine.blood`, `downloads.blood`,
@@ -312,18 +315,18 @@ Add `pkg/library/` for imports, naming, paths, hardlinks, metadata, and reconcil
 All three filenames can refer to one inode. Jellyfin sees the library paths under
 `/media`. It has no need to read the original torrent directory.
 
-- [ ] Validate hardlink support at startup using the configured source and destination.
-- [ ] Persist import progress: requested → downloading → verified → organizing →
+- [x] Validate hardlink support at startup using the configured source and destination.
+- [x] Persist import progress: requested → downloading → verified → organizing →
       hardlinked → scanning → available. Record failures and support retries.
-- [ ] Publish only completed, verified files. Resolve title, year, and TMDB ID
-      where available using existing title metadata.
-- [ ] Generate Jellyfin-compatible names, sanitize paths, enforce directory
+- [x] Publish only completed, verified files. Resolve title, year, and provider ID
+      where available using existing title metadata (the catalog supplies IMDb IDs).
+- [x] Generate Jellyfin-compatible names, sanitize paths, enforce directory
       boundaries, and avoid overwriting unrelated files.
-- [ ] Create and track movie and subtitle hardlinks. Make retries idempotent.
-- [ ] Request a Jellyfin refresh and verify that the intended user can see the
+- [x] Create and track movie and subtitle hardlinks. Make retries idempotent.
+- [x] Request a Jellyfin refresh and verify that the intended user can see the
       recognized movie before marking it available.
-- [ ] Resume failed or interrupted imports after restart or Jellyfin downtime.
-- [ ] Display import progress, retry controls, and an **Open in Jellyfin** action.
+- [x] Resume failed or interrupted imports after restart or Jellyfin downtime.
+- [x] Display import progress, retry controls, and an **Open in Jellyfin** action.
 
 **Milestone 2 — Private testing MVP:** Alice downloads a movie and plays it on
 her TV through Jellyfin. Bob cannot see it until he requests it himself. Both
@@ -333,15 +336,19 @@ accounts can then play it, and the video occupies disk space only once.
 
 **Goal:** Keep files, ownership records, and Jellyfin libraries consistent.
 
-- [ ] Build a downloaded library view with status, usage, removal, cancellation,
+- [x] Build a downloaded library view with status, usage, removal, cancellation,
       failed import retries, and release replacement.
-- [ ] Remove only the requesting user's links and ownership records. Preserve
+- [x] Remove only the requesting user's links and ownership records. Preserve
       other users' media and active playback.
-- [ ] Retain the source while required by another request or seeding policy.
+- [x] Retain the source while required by another request or seeding policy.
       Delete eligible unreferenced files and account for filesystem Trash behavior.
-- [ ] Reconcile missing source files, broken or missing imports, orphaned links,
+- [x] Reconcile missing source files, broken or missing imports, orphaned links,
       database records, and Jellyfin resources.
-- [ ] Make account deletion and cleanup resumable. Add an administrative dry run.
+- [x] Make account deletion and cleanup resumable. Add an administrative dry run.
+
+`make phase-test PHASE=8` exercises removal and recovery with generated
+media. See [removal and recovery](docs/auth-testing.md#removal-and-recovery)
+for the retention period and the handling of files that have changed identity.
 
 **Acceptance:** For a shared 10 GB movie, deleting Alice's library entry leaves
 Bob's copy playable. After Bob removes his entry and seeding requirements are
@@ -351,17 +358,20 @@ met, cleanup releases the space. Interrupting cleanup and restarting is safe.
 
 **Goal:** Keep multiple users within the seedbox's storage, bandwidth, and CPU limits.
 
-- [ ] Track logical storage per user and actual physical storage globally. Charge
+- [x] Track logical storage per user and actual physical storage globally. Charge
       each user the full size of their library so another user's removal cannot
       unexpectedly increase their quota usage.
-- [ ] Reserve space for pending downloads. Enforce user quotas, maximum download
+- [x] Reserve space for pending downloads. Enforce user quotas, maximum download
       sizes, and a minimum free disk reserve before admission.
-- [ ] Add per-user and global download concurrency limits, queueing, bandwidth
+- [x] Add per-user and global download concurrency limits, queueing, bandwidth
       controls, stream limits, and a temporary playback cache budget.
-- [ ] Coordinate transcoding limits across Torrential and Jellyfin.
-- [ ] Configure seeding and cleanup policies, download permissions, and whether
-      users may submit magnets or external torrent URLs.
-- [ ] Add admin dashboards for storage, downloads, activity, and per-user usage.
+- [x] Assign video conversion to Movies or Jellyfin for managed accounts.
+- [x] Configure cleanup, download permissions, and hash-only magnet access.
+      Keep uploads disabled and reject user-supplied torrent URLs.
+- [x] Add admin dashboards for storage, downloads, activity, and per-user usage.
+
+`make phase-test PHASE=9` checks [resource limits](docs/auth-testing.md#resource-limits)
+with small generated files, including concurrent requests and restart recovery.
 
 **Acceptance:** Two users sharing one 10 GB video each see 10 GB of logical
 usage while the server counts 10 GB of physical media. Concurrent requests
@@ -371,43 +381,50 @@ cannot exhaust reserved disk capacity or bypass configured limits.
 
 **Goal:** Operate the stack securely and recoverably on the remote seedbox.
 
+The current scope is a [local release rehearsal](docs/deployment.md).
+`make phase-test PHASE=10` runs all media scenarios, builds a versioned
+image and exercises the HTTPS deployment with temporary certificates.
+Registry publication, remote rollout and physical TV playback await hosting.
+
 ### Security
 
-- [ ] Put Torrential and Jellyfin behind HTTPS using a reverse proxy. Keep
+- [x] Put Torrential and Jellyfin behind HTTPS using a reverse proxy. Keep
       Prowlarr, internal administration, and service traffic private.
-- [ ] Verify trusted proxy handling, cookie settings, authorization, session
+- [x] Verify trusted proxy handling, cookie settings, authorization, session
       revocation, and credential redaction in the deployed configuration.
-- [ ] Restrict user-supplied network destinations and validate filesystem boundaries.
-- [ ] Run containers as non-root users, verify read-only Jellyfin media access,
+- [x] Restrict user-supplied network destinations and validate filesystem boundaries.
+- [x] Run containers as non-root users, verify read-only Jellyfin media access,
       and audit administrative operations.
 
 ### Reliability and release
 
-- [ ] Automate consistent SQLite and Jellyfin configuration backups. Test restores.
-- [ ] Add health checks, graceful shutdown, structured logs, disk monitoring,
+- [x] Automate consistent SQLite and Jellyfin configuration backups. Test restores.
+- [x] Add health checks, graceful shutdown, structured logs, disk monitoring,
       and alerts for failed imports.
-- [ ] Test upgrades, migration failures, and recovery from backups.
+- [x] Test upgrades, migration failures, and recovery from backups.
+- [x] Build and verify a versioned local image.
 - [ ] Publish versioned Docker images for the fork.
-- [ ] Document environment variables, initial setup, upgrades, and admin recovery.
+- [x] Document environment variables, initial setup, upgrades, and admin recovery.
 - [ ] Deploy to the seedbox and verify remote playback on a physical TV client.
 
 ### End-to-end test matrix
 
 Use a repeatable environment with two users and controlled test media.
 
-- [ ] Both users request the same file, then one removes it.
-- [ ] Jellyfin goes offline during import or restarts during provisioning.
-- [ ] Torrential restarts during a download or cleanup.
-- [ ] Available disk space falls below the configured reserve.
-- [ ] An account is disabled during playback or deleted during a download.
-- [ ] A user changes their password directly through Jellyfin.
-- [ ] A migration fails and the previous working state is restored.
+- [x] Both users request the same file, then one removes it.
+- [x] Jellyfin goes offline during import or restarts during provisioning.
+- [x] Torrential restarts during a download or cleanup.
+- [x] Available disk space falls below the configured reserve.
+- [x] An account is disabled during playback or deleted during a download.
+- [x] A user changes their password directly through Jellyfin.
+- [x] A migration fails and the previous working state is restored.
 
 **Milestone 3 — Production release:** Verify the full flow from account creation
 through TV playback, removal, and recovery on the deployed stack.
 
 ## Deferred enhancements
 
+- Optional peer uploads and configurable seeding requirements after seedbox selection.
 - TV season packs, episode mapping, specials, and automated episode acquisition.
 - Bidirectional watch history synchronization. Keep playback histories independent
   for the initial release.

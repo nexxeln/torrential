@@ -9,7 +9,7 @@ h1 { margin:2rem 0 .25rem; font-size:1.8rem; overflow-wrap:anywhere }
 h2 { margin:2rem 0 .25rem; font-size:1.15rem }
 p,small { color:#bdb5a6; margin:0 }
 form { display:grid; gap:1rem; margin-top:1.5rem }
-input,button { font:inherit; color:inherit; background:#211e19; border:1px solid #474138; border-radius:.65rem; padding:.65rem .9rem }
+input,button,select { font:inherit; color:inherit; background:#211e19; border:1px solid #474138; border-radius:.65rem; padding:.65rem .9rem }
 input { display:block; margin-top:.4rem; width:100%; box-sizing:border-box }
 button { cursor:pointer; font-weight:550 }
 .primary { margin-top:.35rem; background:#a6c79a; color:#14120f; border:0; padding:.85rem }
@@ -18,6 +18,24 @@ button:disabled { opacity:.6 }
 :focus-visible { outline:2px solid #a6c79a; outline-offset:3px }
 ul { padding:0 }
 li { padding:.8rem 0; border-bottom:1px solid #3b3730 }
+li div { flex:1; min-width:0; overflow-wrap:anywhere }
+#request button { margin-top:1rem }
+#library li,#streams li { flex-wrap:wrap; justify-content:start; gap:.5rem; padding:1.25rem 0 }
+#library li div,#streams li div { flex:1 0 100% }
+#library select { max-width:100% }
+#library button,#streams button,#library select { font-size:.9rem; padding:.4rem .65rem }
+#library small,#streams small { margin:.25rem 0 }
+@media (max-width:28rem) { header { flex-wrap:wrap; gap:.5rem } }
 small { display:block }
+#members li { display:block; overflow-wrap:anywhere }
+#members button { margin:.5rem .4rem 0 0; padding:.4rem .65rem; font-size:.9rem }
+#members details { margin-top:.6rem }
+#members form { margin-top:.5rem; gap:.25rem }
+meter { width:100%; height:1rem; accent-color:#a6c79a }
+#resources { margin:1rem 0; border-left:3px solid #a6c79a; padding-left:1rem }
+#resources p { margin:.3rem 0; font-variant-numeric:tabular-nums }
+#resources .warning { color:#ffb69c }
+#members input[type=checkbox] { width:auto; display:inline; margin-right:.5rem }
+summary { cursor:pointer }
 #login { margin:12vh auto 0; max-width:24rem }
 #status:not(:empty) { position:sticky; bottom:1rem; padding:1rem; margin-top:1rem; background:#302b24; border-radius:.65rem; color:#f0e9dc }

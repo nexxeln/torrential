@@ -1,0 +1,118 @@
+namespace daemon
+
+@derive(Eq, Show, core.Wire)
+pub struct Limits {
+    pub quota: u64 = 107374182400
+    pub max_file: u64 = 53687091200
+    pub reserve: u64 = 0
+    pub downloads: u64 = 3
+    pub per_user: u64 = 2
+    pub bandwidth: u64 = 0
+    pub streams: u64 = 6
+    pub user_streams: u64 = 2
+    pub conversions: u64 = 2
+    pub jellyfin_video: bool = false
+    pub magnets: bool = false
+    pub downloads_allowed: bool = true
+}
+
+fn number(env: Env, name: str, fallback: u64, max: u64, min: u64 = 0) -> u64 fails { core.Error } {
+    let text = env.get("DREWH_$name") ?? return fallback
+    let n = core.text.parse_u64(text) ?? fail core.Error.new(.Usage,"DREWH_$name must be an integer")
+    if n < min || n > max { fail core.Error.new(.Usage,"DREWH_$name must be between $min and $max") }
+    n
+}
+
+fn limits(env: Env) -> Limits fails { core.Error } {
+    let max: u64 = 9007199254740991
+    Limits {
+        quota:number(env,"QUOTA_BYTES",100*GIB,max)?,
+        max_file:number(env,"MAX_BYTES",50*GIB,max,1)?,
+        reserve:number(env,"RESERVE_BYTES",10*GIB,max)?,
+        downloads:number(env,"DOWNLOADS",3,100,1)?,
+        per_user:number(env,"USER_DOWNLOADS",2,100,1)?,
+        bandwidth:number(env,"DOWNLOAD_BPS",0,2147483647)?,
+        streams:number(env,"STREAMS",6,1000,1)?,
+        user_streams:number(env,"USER_STREAMS",2,1000,1)?,
+        conversions:number(env,"CONVERSIONS",2,100)?,
+        jellyfin_video:number(env,"JELLYFIN_VIDEO_TRANSCODING",0,1)? == 1,
+        magnets:number(env,"MAGNETS",0,1)? == 1,
+        downloads_allowed:number(env,"ALLOW_DOWNLOADS",1,1)? == 1,
+    }
+}
+
+/// Every persistent selection enters through the single torrent owner, including
+/// stream promotion and reuse of a finished torrent. Its request is recorded
+/// before the owner answers or admits a second request.
+fn Store.admit_user(s: Store, who: daemon.devices.SignedIn, id: core.TorrentId, files: Vec<StreamedFile>, policy: Limits, keep: bool) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let user = who.user.id.clone()
+    if rows(s.path,s.conn,"SELECT 1 FROM sessions JOIN users ON users.jellyfin_id=sessions.user_id WHERE sessions.id=?1 AND users.jellyfin_id=?2 AND users.enabled=1 AND expires>?3",
+        [text(who.session),text(user),.Int(daemon.log.now())])?.is_empty() { fail daemon.devices.inaccessible() }
+    let size: u64 = 0
+    for f in files { size = size.saturating_add(f.size) }
+    if size > policy.max_file { fail core.Error.new(.TooLarge,"This selection exceeds the server download limit.") }
+    if !keep { return }
+    let quota = policy.quota
+    let allowed = policy.downloads_allowed
+    for row in rows(s.path,s.conn,"SELECT quota,downloads FROM account_limits WHERE user_id=?1",[text(user)])? {
+        quota = (row.int(0) ?? 0).to_u64()
+        allowed = row.int(1) == .Some(1)
+    }
+    if !allowed && !who.user.admin() { fail core.Error.new(.LocalOnly,"Library downloads are disabled for this account.") }
+    let total = size
+    for row in charged(s.path,s.conn,user)? {
+        if row.text(0) == .Some(id.hex()) && files.any({ f => row.int(1) == .Some(f.index.to_i64()) }) { continue }
+        total = total.saturating_add((row.int(2) ?? fail daemon.devices.inaccessible()).to_u64())
+    }
+    if total > quota { fail core.Error.new(.TooLarge,"This request would exceed your library quota. Remove a download or contact the administrator.") }
+}
+
+pub fn charged(path: str, conn: Conn, user: str) -> Vec<Row> needs { std.sys.Fs } fails { core.Error } {
+    rows(path,conn,"SELECT DISTINCT f.job,f.file_index,f.size FROM request_files f JOIN media_requests r ON r.user_id=f.user_id AND r.job=f.job AND r.video=f.video WHERE f.user_id=?1 AND r.intent<>'stream'",[text(user)])?
+}
+
+fn Store.enqueue(s: Store, who: daemon.devices.SignedIn, job: core.TorrentId, files: Vec<StreamedFile>, title: str, finish: Finish) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let _ = kept<i64>(s.path,try s.conn.execute("INSERT OR IGNORE INTO download_queue VALUES (?1,?2)",[hex(job),text(who.user.id)]))?
+    if finish is .Library | .Both {
+        daemon.devices.record_files(s.conn,s.path,who,job,files,title,if finish == .Both { "both" } else { "library" })?
+    }
+}
+
+/// Shared torrents take a single slot. The original requester pays for that
+/// slot while present; another holder takes its place after removal.
+fn Store.payers(s: Store) -> Vec<(core.TorrentId,str)> needs { std.sys.Fs } fails { core.Error } {
+    let list = rows(s.path,s.conn,"SELECT DISTINCT q.job,q.owner,u.user_id FROM download_queue q LEFT JOIN user_downloads u ON q.job=u.job ORDER BY q.job,u.user_id",[])?
+    let out: Vec<(core.TorrentId,str)> = []
+    for row in list {
+        let job = core.TorrentId.of_hex(row.text(0) ?? "") ?? fail daemon.devices.inaccessible()
+        let owner = row.text(1) ?? fail daemon.devices.inaccessible()
+        let user = row.text(2) ?? owner.clone()
+        if !out.is_empty() && out[out.len()-1].0 == job {
+            if user == owner { let index = out.len()-1; out[index].1 = user }
+        } else { out.push((job,user)) }
+    }
+    out
+}
+
+fn fair_slots(jobs: Vec<JobEntry>, candidates: Vec<core.TorrentId>, payers: Vec<(core.TorrentId,str)>, limit: u64, per_user: u64) -> Vec<core.TorrentId> {
+    let users: Vec<str> = []
+    let out: Vec<core.TorrentId> = []
+    let active: u64 = 0
+    for job in jobs {
+        if !job.observed.occupies_slot() { continue }
+        active += 1
+        for p in payers { if p.0 == job.record.id { users.push(p.1.clone()) } }
+    }
+    for id in candidates {
+        if active >= limit { break }
+        if payers.find_index({ p => p.0 == id }) is .Some(i) {
+            let user = payers[i].1.clone()
+            let used = [u.clone() for u in users if u == user]
+            if used.len() >= per_user { continue }
+            users.push(user)
+        }
+        out.push(id)
+        active += 1
+    }
+    out
+}

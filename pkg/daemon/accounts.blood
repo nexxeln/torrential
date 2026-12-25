@@ -3,7 +3,7 @@ namespace daemon.devices
 pub bundle AccountServices = { jellyfin.Network, std.sys.TlsRoots, std.sys.Fs }
 
 /// Production always requires accounts, even when the provider is unavailable.
-pub enum Accounts { Required { url: str, key: core.ApiKey }, Unavailable, LegacyFixture }
+pub enum Accounts { Required { url: str, key: core.ApiKey, media: str, public_url: Option<str> }, Unavailable, LegacyFixture }
 
 pub fn accounts(settings: Option<daemon.config.Jellyfin>, env: daemon.Env) -> Accounts needs { std.sys.Fs } {
     let cfg = settings ?? return .Unavailable
@@ -14,12 +14,13 @@ pub fn accounts(settings: Option<daemon.config.Jellyfin>, env: daemon.Env) -> Ac
             std.sys.Fs.read_text(path) ?? return .Unavailable
         },
     }
-    .Required { url: cfg.url.clone(), key: core.ApiKey.new(key) ?? return .Unavailable }
+    let public_url: Option<str> = match cfg.public_url { .Some(url) => .Some(url.clone()), .None => env.get("JELLYFIN_PUBLIC_URL") }
+    .Required { url: cfg.url.clone(), key: core.ApiKey.new(key) ?? return .Unavailable, media: cfg.library_path.clone(), public_url }
 }
 
 fn Accounts.client(a: Accounts) -> jellyfin.Client needs { std.sys.TlsRoots } fails { core.Error } {
     match a {
-        .Required { url, key } => jellyfin.Client.open(url, key.expose())?,
+        .Required { url, key, .. } => jellyfin.Client.open(url, key.expose())?,
         _ => fail core.Error.new(.NetworkUnavailable, "Jellyfin is not configured"),
     }
 }
@@ -47,6 +48,7 @@ pub fn bootstrap(path: str, provider: Accounts, username: str) needs { std.sys.H
         let rows = conn.query("SELECT jellyfin_id FROM users WHERE jellyfin_id=?1 AND role='admin' AND enabled=1", [val(u.id)]) ?? fail core.Error.internal("cannot read administrators")
         if !rows.rows.is_empty() {
             let _ = conn.execute("INSERT OR IGNORE INTO original_admin VALUES (1,?1)", [val(u.id)]) ?? fail core.Error.internal("cannot link original library")
+            let _ = conn.execute("INSERT OR IGNORE INTO provisioning(local_id,username,remote,stage) VALUES (?1,?2,?3,'linked')", [val(auth.random()?), val(u.name), val(u.id)]) ?? fail core.Error.internal("cannot register administrator")
             return
         }
         fail core.Error.new(.Usage, "another administrator was already linked")

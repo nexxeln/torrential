@@ -99,3 +99,111 @@ TEST_BROWSER=1 uv run --no-project --with playwright python -B scripts/test_isol
 
 The browser test uses a fresh profile and two tabs. It signs Alice out, signs
 Bob in and checks the downloads page, saved titles and local storage.
+
+## Account administration
+
+Sign in as `drew` and open **Account → Administration**. Create a member
+with an initial password of at least 12 bytes. The member can use the same
+credentials in Jellyfin and Drewh Movies. Administration stays with `drew`.
+
+If Movies names an account with access to all folders, open the Jellyfin
+dashboard, edit that user's library access and select only the intended
+libraries. Movies will leave those permissions alone. Use **Repair libraries**
+to continue setup. If Jellyfin has no linked ID yet, enter a fresh password.
+If an account already exists under the same name, resolve the conflict in
+Jellyfin before retrying. Movies never adopts an account by username.
+
+**Disable** blocks the local account and ends sessions. **Enable** verifies
+library permissions before restoring access. **Delete** is separate, requires
+a disabled account and prompts for the username. **Revoke sessions** signs
+the member out of both applications without changing their password.
+
+Run `make phase-test PHASE=5` with `uv` and Chrome installed to exercise
+provisioning, library isolation and administration in a disposable project.
+
+## Persistent download test
+
+`make phase-test PHASE=6` repeats the account checks, then generates a silent
+test pattern and a subtitle track. A private Torznab index, tracker and peer
+run on the disposable Compose network. The test disables all public search
+sources. The peer holds the file until the browser closes and Movies restarts.
+The test then checks verified bytes, shared ownership and cancellation.
+
+## Jellyfin imports
+
+Run `make phase-test PHASE=7` for the download and import test. It takes
+Jellyfin offline before releasing any bytes, restarts Movies, and checks
+recovery. It requests byte ranges through Jellyfin with each member's
+own session, compares them to the test video, and checks inode identity.
+
+On a TV, sign into Jellyfin as Alice. Open **alice Movies** and play a
+downloaded movie. Confirm audio, seeking and subtitles with suitable media.
+Sign out and sign in as Bob. Verify that Alice's library and movie are absent.
+Download the same release as Bob and verify playback in **bob Movies**.
+The automated test uses a silent test pattern and cannot check the TV client.
+
+The engine keeps web downloads under `/data/data/plays` and creates
+hardlinks in `/data/libraries/<local-id>/movies/`. Both must support
+hardlinks on the same filesystem. Jellyfin sees only the latter tree,
+read-only under `/media`. Set `jellyfin.public_url` to the URL the browser
+uses for Jellyfin; `make dev` supplies the local URL automatically.
+
+## Removal and recovery
+
+Use **Library** to remove a movie. To replace it, download the replacement
+first. When both entries are available, select the one to keep beside the
+old release and click **Replace**. Confirm the titles before proceeding.
+An administrator can preview the impact of deleting an account under
+**Account → Administration → Preview deletion**.
+
+After the last permanent request is released, the worker removes only the
+recorded library paths whose file identities still match. It refreshes
+Jellyfin and retries interrupted cleanup. The default retention period for
+the shared source is five minutes (`DREWH_RETAIN_SECONDS=300`). Active
+playback, other requests and manually kept jobs are protected. The engine
+does not upload to peers. It deletes managed playback folders directly
+without using desktop Trash. Files saved elsewhere by the CLI stay under
+manual control. Unrecognized or replaced files require administrator review.
+
+`make phase-test PHASE=8` adds missing-source and missing-link recovery,
+preview, replacement, account deletion during an outage, and a final check
+for both the job and its files after the last request is removed. The
+disposable stack uses a five-second retention period.
+
+## Resource limits
+
+Open **Account** for library usage. The administrator can refresh activity,
+inspect failed imports, change a member's quota, or disable new library
+downloads. **Use server defaults** clears both overrides. Lowering a quota
+keeps existing files. Pending requests count immediately. Each user pays
+for each selected file once, including subtitles. The server measures
+imported files by device and inode; the free-space figure includes the
+entire filesystem, including unimported files and the playback cache.
+
+Set these environment variables before `make dev` or in the Compose
+environment file. Byte values are integers. Changes take effect on recreation.
+
+| Variable | Default | Effect |
+| --- | ---: | --- |
+| `DREWH_QUOTA_BYTES` | 107374182400 | 100 GiB per library |
+| `DREWH_MAX_BYTES` | 53687091200 | 50 GiB per web selection |
+| `DREWH_RESERVE_BYTES` | 10737418240 | Disk floor; the engine's 2–10 GiB safety minimum also applies |
+| `DREWH_CACHE_BYTES` | 21474836480 | Temporary playback eviction target; active streams are protected |
+| `DREWH_DOWNLOADS` / `DREWH_USER_DOWNLOADS` | 3 / 2 | Concurrent jobs; a shared job uses a single slot |
+| `DREWH_DOWNLOAD_BPS` | 0 | Aggregate peer bytes per second; zero is unlimited |
+| `DREWH_STREAMS` / `DREWH_USER_STREAMS` | 6 / 2 | Simultaneous web media responses globally and per user |
+| `DREWH_CONVERSIONS` | 2 | Concurrent web conversions, including thumbnails and subtitles |
+| `DREWH_JELLYFIN_VIDEO_TRANSCODING` | 0 | 0 assigns video conversion to Movies; 1 assigns it to Jellyfin |
+| `DREWH_ALLOW_DOWNLOADS` | 1 | Default member permission for persistent requests |
+| `DREWH_MAGNETS` | 0 | 1 permits `magnet:?xt=urn:btih:` followed by a 40-character hex hash |
+
+Direct torrent URLs and magnets with arbitrary destinations are blocked.
+Configure trusted indexers for URL-based releases. Uploads remain disabled.
+Jellyfin uses its own active session policy, set to `DREWH_USER_STREAMS`.
+Use **Repair libraries** on existing members after changing the Jellyfin
+transcoding or session settings. Administrator policies remain untouched.
+Jellyfin audio conversion and direct playback are independent of Movies.
+
+`make phase-test PHASE=9` runs the earlier scenarios, races two requests
+against one remaining slot in the quota, and checks disk refusal, permissions,
+shared storage, queue recovery, and playback capacity in a disposable stack.

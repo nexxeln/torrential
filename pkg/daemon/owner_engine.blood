@@ -357,7 +357,7 @@ fn Owner.admissible(mut o: Owner, i: u64) -> daemon.admission.Plan needs { Disk,
     o.check_claims(r.id, m, r.dir, plan.wanted, .None)?
     // The engine gets the files at once, so only room the disk has now counts.
     let others = o.others_remaining(plan.space.device, r.id)
-    daemon.admission.check_disk(plan.space, plan.needed(0), others)?
+    daemon.admission.check_disk(plan.space, plan.needed(0), others,o.config.limits.reserve)?
     plan
 }
 
@@ -560,11 +560,18 @@ fn Owner.checked(mut o: Owner, id: core.TorrentId, damaged: u32, verified: u64, 
 
 /// Starts the downloads whose turn it is.
 fn Owner.schedule(mut o: Owner) needs { Owning } {
-    if o.stop.on { return }
+    if o.stop.on || o.admitting { return }
     let held = no_ids()
     for id in o.draining.to_vec_cloned() { let _ = held.insert(id) }
     for id in o.tending.leaving.keys_cloned() { let _ = held.insert(id) }
-    for id in to_start(o.jobs, held, o.config.max_active, o.streamed) { o.start(id) }
+    let candidates = to_start(o.jobs,held,o.jobs.len(),o.streamed)
+    if candidates.is_empty() { return }
+    let payers = o.store.payers() ?? return
+    if payers.is_empty() {
+        for id in to_start(o.jobs, held, o.config.max_active, o.streamed) { o.start(id) }
+    } else {
+        for id in fair_slots(o.jobs,candidates,payers,o.config.max_active,o.config.limits.per_user) { o.start(id) }
+    }
 }
 
 fn Owner.start(mut o: Owner, id: core.TorrentId) needs { Owning } {
@@ -583,7 +590,7 @@ fn Owner.start(mut o: Owner, id: core.TorrentId) needs { Owning } {
     if o.jobs[i].metainfo.is_some() && m.space is .Some(space) {
         let needed = o.jobs[i].space_needed(m.allocated)
         let others = o.others_remaining(space.device, id)
-        match (try daemon.admission.check_disk(space, needed, others)) {
+        match (try daemon.admission.check_disk(space, needed, others,o.config.limits.reserve)) {
             .Ok(_) => {},
             .Err(e) => {
                 // Plays leaving the plays folder make room: it is checked again once they are gone.

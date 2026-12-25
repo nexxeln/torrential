@@ -50,3 +50,16 @@ pub fn Client.media_added(c: Client, path: str) needs { Network } fails { core.E
     let body = "{\"Updates\":[{\"Path\":${std.json.encode(path)},\"UpdateType\":\"Created\"}]}"
     let _ = c.admin("POST", "/Library/Media/Updated", body)?
 }
+
+/// Use Jellyfin's user-scoped view, including library permissions. Matching
+/// the full path avoids accepting a different user's copy of the same title.
+pub fn Client.movie(c: Client, user: str, library: str, path: str) -> Option<str> needs { Network } fails { core.Error } {
+    let start: u64 = 0
+    loop {
+        let query = "userId=${id(user)?}&parentId=${id(library)?}&includeItemTypes=Movie&recursive=true&fields=Path&startIndex=$start&limit=200"
+        let found = decode<Items>(c.admin("GET","/Items?$query","")?)?
+        for item in found.items { if item.path == .Some(path.clone()) { return .Some(id(item.id)?) } }
+        if found.items.len() < 200 { return .None }
+        start += found.items.len()
+    }
+}

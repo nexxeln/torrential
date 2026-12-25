@@ -23,6 +23,9 @@
   <section id="account" hidden>
     <h1 id="name"></h1>
     <p><span id="role"></span> · <a href="/">Back to movies</a></p>
+    <h2>Library storage</h2>
+    <p id="usage" aria-live="polite"></p>
+    <meter id="capacity" min="0" max="1" value="0" aria-label="Quota used"></meter>
     <h2>Signed-in sessions</h2>
     <p>Sessions expire 24 hours after sign-in.</p>
     <ul id="sessions"></ul>
@@ -34,6 +37,18 @@
       <label>Confirm new password<input name="confirm" type="password" autocomplete="new-password" required></label>
       <button class="primary">Change password</button>
     </form>
+  </section>
+  <section id="admin" hidden>
+    <h2>Administration</h2>
+    <p id="health"></p>
+    <div id="resources"></div>
+    <button id="refresh">Refresh activity</button>
+    <form id="create">
+      <label>Member username<input required maxlength="48" name="username" autocomplete="off"></label>
+      <label>Initial password<input required type="password" minlength="12" name="password" autocomplete="new-password"></label>
+      <button class="primary">Create member</button>
+    </form>
+    <ul id="members"></ul>
   </section>
   <p id="status" role="status"></p>
 </main>

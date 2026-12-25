@@ -1,0 +1,10 @@
+namespace library
+
+test "movie names stay inside one directory and refuse executable extensions" {
+    assert clean(stem("../../Orchard.Test (2025).mp4")) == "Orchard Test (2025)"
+    assert clean("../../..").is_empty()
+    assert extension("film.MKV",false)? == "mkv"
+    assert (try extension("film.mp4.exe",false)) is .Err(_)
+    assert !component(".") && !component("..") && !component("folder/file") && !component("folder\\file")
+    assert !component("x\0file") && component("Orchard (2025).mp4")
+}

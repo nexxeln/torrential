@@ -35,6 +35,12 @@ test "what is done in a held folder never goes through a link" {
         defer Folder.close(move b)
         a.rename_new("file", b, "moved")?
         assert b.entry("moved")?.identity == file.identity
+        if !(std.os.target() is .Windows) {
+            b.hardlink("moved",a,"copy")?
+            assert a.entry("copy")?.identity == file.identity
+            assert (try b.hardlink("moved",a,"copy")) is .Err(e) && e.kind == std.sys.IoKind.Exists
+            a.remove_file("copy")?
+        }
         let fd = a.create_new("moved")?
         std.sys.Fs.close(move fd)?
         let taken = try { a.rename_new("moved", b, "moved")?; false } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Exists }

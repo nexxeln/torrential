@@ -1,0 +1,73 @@
+namespace library
+
+fn component(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("\\") && !name.contains("\0")
+}
+
+/// Traverse one component at a time with O_NOFOLLOW, retaining the parent
+/// directory descriptor throughout each lookup.
+fn folder(path: str, create: bool) -> host.Folder needs { host.Held } fails { std.sys.IoError } {
+    if path == "/data" { return host.Folder.open_nofollow(path)? }
+    if !path.starts_with("/data/") || path.len() > 4096 { fail std.sys.io(.Invalid,"") }
+    let (parent,name) = core.text.rsplit_once(path,"/") ?? fail std.sys.io(.Invalid,"")
+    if !component(name) { fail std.sys.io(.Invalid,"") }
+    let parent_dir = folder(parent,create)?
+    defer parent_dir.close()
+    if create {
+        try { parent_dir.make(name,0o750)? } catch { e => if !(e.kind is .Exists) { fail e } }
+    }
+    parent_dir.open_in(name)?
+}
+
+pub fn probe(source: str, token: str) needs { host.Held, std.sys.Fs } fails { std.sys.IoError } {
+    let from = folder(source,true)?
+    defer from.close()
+    let into = folder("/data/libraries",false)?
+    defer into.close()
+    let name = ".link-test-$token"
+    let fd = from.create_new(name)?
+    defer { let _ = try from.remove_file(name) }
+    std.sys.Fs.close(move fd)?
+    from.hardlink(name,into,name)?
+    into.remove_file(name)?
+}
+
+pub fn inspect(path: str, size: u64) -> host.Identity needs { host.Held } fails { std.sys.IoError } {
+    let (dir,file) = core.text.rsplit_once(path,"/") ?? fail std.sys.io(.Invalid,"")
+    if !component(file) { fail std.sys.io(.Invalid,"") }
+    let parent = folder(dir,false)?
+    defer parent.close()
+    let entry = parent.entry(file)?
+    if entry.kind != host.Kind.File || entry.len != size { fail std.sys.io(.Invalid,"") }
+    entry.identity
+}
+
+fn media(path: str) -> bool { path.starts_with("/data/data/plays/") || path.starts_with("/data/downloads/") }
+
+/// Reconnect a missing source only to its previously recorded inode.
+pub fn publish(source: str, target: str, size: u64, expected: host.Identity) needs { host.Held } fails { std.sys.IoError } {
+    if !(target.starts_with("/data/libraries/") && media(source) || source.starts_with("/data/libraries/") && media(target)) { fail std.sys.io(.Invalid,"") }
+    let (dir,file) = core.text.rsplit_once(source,"/") ?? fail std.sys.io(.Invalid,"")
+    let (to,name) = core.text.rsplit_once(target,"/") ?? fail std.sys.io(.Invalid,"")
+    if !component(file) || !component(name) { fail std.sys.io(.Invalid,"") }
+    let from = folder(dir,false)?
+    defer from.close()
+    let into = folder(to,true)?
+    defer into.close()
+    let original = from.entry(file)?
+    if original.kind != host.Kind.File || original.len != size || original.identity != expected { fail std.sys.io(.Invalid,"") }
+    try { from.hardlink(file,into,name)? } catch { e => if !(e.kind is .Exists) { fail e } }
+    let link = into.entry(name)?
+    if link.kind != host.Kind.File || link.identity != original.identity { fail std.sys.io(.Exists,"") }
+}
+
+pub fn remove(target: str, expected: host.Identity) needs { host.Held } fails { std.sys.IoError } {
+    if !target.starts_with("/data/libraries/") { fail std.sys.io(.Invalid,"") }
+    let (dir,name) = core.text.rsplit_once(target,"/") ?? fail std.sys.io(.Invalid,"")
+    if !component(name) { fail std.sys.io(.Invalid,"") }
+    let into = folder(dir,false)?
+    defer into.close()
+    let found = into.entry(name)?
+    if found.kind != host.Kind.File || found.identity != expected { fail std.sys.io(.Invalid,"") }
+    into.remove_file(name)?
+}

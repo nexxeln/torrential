@@ -32,6 +32,7 @@ pub linear struct Folder { priv fd: std.os.DirFd, priv held: u64 }
 
 /// The calls on folders that Blood's own do not cover.
 pub shareable extern service FolderCalls {
+    @target(os = "linux", os = "macos") fn linkat(dir: i32, @ptr name: [u8], into: i32, @ptr to: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat";
     // Blood's own two are calls of another kind on Windows, which keep a layer that reaches them from being provided
     // anywhere but in `main`.
     @target(os = "linux", os = "macos") fn openat(dir: i32, @ptr name: [u8], flags: i32) -> i32 fails { std.os.Errno } = "openat";
@@ -190,6 +191,16 @@ pub fn Folder.remove_file(f: Folder, name: [u8]) needs { Held } fails { std.sys.
             fail std.sys.io_of(code, "")
         },
     }
+}
+
+/// Creates a new directory entry for the same file. No symlink following,
+/// replacement or copy fallback is permitted.
+pub fn Folder.hardlink(f: Folder, name: [u8], into: Folder, to: [u8]) needs { Held } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { fail std.sys.io_of(std.os.ENOSYS,"") }
+    let from = terminated(name)?
+    let dest = terminated(to)?
+    try { let _ = FolderCalls.linkat(f.fd.raw_fd(),from,into.fd.raw_fd(),dest,0)? }
+    catch { std.os.Errno { code } => fail std.sys.io_of(code,"") }
 }
 
 /// Removes the folder `name` when it is empty.

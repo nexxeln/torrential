@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Library · Drewh Movies</title>
+  <link rel="stylesheet" href="/account.css">
+  <script defer src="/library.js"></script>
+</head>
+<body>
+<main>
+  <header><a href="/">Drewh Movies</a><a href="/downloads">Downloads</a><a href="/account">Account</a></header>
+  <section id="request" hidden>
+    <h1>Download to Jellyfin</h1>
+    <p>Keep this movie in your private library. Once the download starts, you can close this tab.</p>
+    <button class="primary" id="keep">Download</button>
+    <button id="both">Play and download</button>
+  </section>
+  <h2>My library</h2>
+  <p id="usage"></p>
+  <ul id="library"></ul>
+  <h2>Temporary streams</h2>
+  <ul id="streams"></ul>
+  <p id="status" role="status"></p>
+</main>
+</body>
+</html>

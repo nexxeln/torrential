@@ -1,0 +1,26 @@
+namespace library
+
+/// Only the final component comes from the release. Never use its directories.
+pub fn stem(path: str) -> str {
+    let name = match core.text.rsplit_once(path,"/") { .Some(p) => p.1, .None => path.clone() }
+    match core.text.rsplit_once(name,".") { .Some(p) => p.0, .None => name }
+}
+
+pub fn clean(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if out.len() >= 140 { break }
+        if core.text.is_alphanumeric(c) || c == '(' || c == ')' || c == '-' || c == '_' || c == '\'' {
+            std.text.push_scalar(mut out,c)
+        } else if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+    }
+    core.text.trim(out).clone()
+}
+
+pub fn extension(path: str, subtitle: bool) -> str fails { core.Error } {
+    let ext = match core.text.rsplit_once(path,".") { .Some(p) => core.text.ascii_lower(p.1), .None => "" }
+    let allowed = if subtitle { ["srt","vtt","ssa","ass","sub","idx"].to_vec() }
+        else { ["mp4","mkv","mov","webm","avi","m4v","mpeg","mpg","ts","m2ts"].to_vec() }
+    if !allowed.contains(ext) { fail core.Error.new(.Usage,"Unsupported media extension.") }
+    ext
+}

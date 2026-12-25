@@ -1,0 +1,9 @@
+/// Safe names and filesystem operations for private Jellyfin media.
+Package {
+    name: "library"
+    caps: [.Fs, .Net]
+    deps: [
+        Dep { name: "core" },
+        Dep { name: "host", allow_ffi: true, caps: [.Fs, .Net] },
+    ]
+}

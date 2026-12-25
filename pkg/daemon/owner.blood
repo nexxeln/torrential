@@ -3,6 +3,7 @@
 namespace daemon
 
 pub struct OwnerConfig {
+    pub limits: Limits = Limits {}
     pub default_dir: str
     pub probe_dir: str
     pub max_active: u64
@@ -69,6 +70,7 @@ linear enum Stopper {
 }
 
 pub linear struct Owner {
+    admitting: bool = false
     hub: std.sync.Shared<Hub>
     store: Store
     shelf: Shelf
@@ -329,6 +331,7 @@ fn Owner.obey(mut o: Owner, move command: Command) needs { host.FolderCalls, Own
         },
         .Played { id, reply } => { let _ = reply.send(try o.played(id)) },
         .LetGo { id } => { let _ = o.tending.left.insert(id) },
+        .Reap => o.reap(),
         .Release { hold, reply } => {
             o.release(hold)
             let _ = reply.send(.Ok(()))
@@ -616,7 +619,11 @@ fn Owner.others_remaining(mut o: Owner, device: u64, except: core.TorrentId) -> 
         let id = o.jobs[i].record.id
         if id == except || !(o.jobs[i].record.intent is .Running) || o.leaving(id) { continue }
         let m: Option<Measured> = try o.measured(i)
-        if m is .Some(m) && m.space is .Some(space) && space.device == device { sum += o.jobs[i].space_needed(m.allocated) }
+        if m is .Some(m) && m.space is .Some(space) {
+            if space.device == device { sum = sum.saturating_add(o.jobs[i].space_needed(m.allocated)) }
+        } else if o.jobs[i].record.home is .Plays(_) {
+            sum = sum.saturating_add(o.jobs[i].space_needed(0))
+        }
     }
     sum
 }
@@ -683,7 +690,7 @@ fn Owner.get(mut o: Owner, g: GetCommand, title: Option<Linked>, home: Home) -> 
             space = o.space(dir) ?? plan.space
         }
         let others = o.others_remaining(space.device, id)
-        daemon.admission.check_disk(o.reclaimable(space), plan.needed(0), others)?
+        daemon.admission.check_disk(o.reclaimable(space), plan.needed(0), others,o.config.limits.reserve)?
     }
     let record = JobRecord {
         id, info_hash: match full { .Some(m) => m.info_hash, .None => hash }, name, dir, selection, cap,
@@ -750,7 +757,7 @@ fn Owner.get_existing(mut o: Owner, id: core.TorrentId, source: Source, asked: c
     let needed = plan.needed(if recheck { 0 } else { o.jobs[i].verified() })
     // A running download gets the files at once, so only room the disk has now counts.
     let others = o.others_remaining(plan.space.device, id)
-    daemon.admission.check_disk(plan.space, needed, others)?
+    daemon.admission.check_disk(plan.space, needed, others,o.config.limits.reserve)?
     if dry_run {
         let preview = o.jobs[i].clone()
         preview.record.selection = selection
@@ -812,6 +819,8 @@ fn Owner.play(mut o: Owner, p: PlayCommand) -> (core.Job, Metainfo) needs { host
     let count = m.files.len()
     for f in p.files { if f.to_u64() >= count { fail see_files(name, "$name has $count files, so it has no file $f") } }
     if p.files.is_empty() { fail see_files(name, "play needs at least one file") }
+    let files = [served(id,m,f) for f in p.files]
+    if p.viewer is .Some(who) { o.store.admit_user(who,id,files,o.config.limits,p.finish is .Library | .Both)? }
     let patterns: Vec<str> = []
     let wanted: Vec<bool> = Vec.filled(count, false)
     if at is .Some(i) {
@@ -829,13 +838,20 @@ fn Owner.play(mut o: Owner, p: PlayCommand) -> (core.Job, Metainfo) needs { host
     let (dir, home): (Option<str>, Home) = if absent { o.destination(id, p.to)? } else { (.None, .Folder) }
     let made: Option<Linked> = if absent { match p.title { .Some(t) => .Some(Linked { link: t.link.clone(), played: false }), .None => .None } } else { .None }
     let get = GetCommand { source: p.source.clone(), dir: dir.clone(), files: patterns, setup_max_size: p.setup_max_size }
-    let id = match (try o.start_play(id, m, get, made, home)) {
+    o.admitting = p.viewer.is_some()
+    let started = try o.start_play(id, m, get, made, home)
+    o.admitting = false
+    let id = match started {
         .Ok(id) => id,
         .Err(e) => {
             // Nothing is in the folder made for a play that did not start.
             if dir is .Some(dir) && home is .Plays(_) { o.deleter.unmake_play(dir) }
             fail e
         },
+    }
+    if p.viewer is .Some(who) {
+        let title = match p.title { .Some(t) => t.link.title.text(), .None => match o.jobs[o.index(id)].record.title { .Some(t) => t.link.title.text(), .None => "" } }
+        o.store.enqueue(who,id,files,title,p.finish)?
     }
     o.pressed_play(id, p.finish)?
     match p.title {
@@ -850,7 +866,7 @@ fn Owner.play(mut o: Owner, p: PlayCommand) -> (core.Job, Metainfo) needs { host
     }
     if o.jobs[o.index(id)].record.intent is .Paused | .Failed { .. } { let _ = o.resume(.Some([id]))? }
     if p.title is .Some(t) { o.holds.test(id, t.hold, before) }
-    if p.finish == Finish.Stream {
+    if p.finish is .Stream | .Both {
         let _ = o.streamed.insert(id)
         if o.jobs[o.index(id)].observed.in_engine() { o.order(.Stream(id)) }
     }
