@@ -146,7 +146,7 @@ fn copy_locked(out: std.os.Fd, from: Remote, route: str, size: u64, path: str, m
     let part = "$path.part"
     // Another pull may have finished between the open and the lock. `out` is then that finished file, or a new and empty one.
     if is_there(path, size)? {
-        if size == 0 || length(out, part)? < size { let _ = try std.sys.Fs.remove(part) }
+        if length(out, part)? == 0 { let _ = try std.sys.Fs.remove(part) }
         bar.advance(size)
         return .Some(size)
     }

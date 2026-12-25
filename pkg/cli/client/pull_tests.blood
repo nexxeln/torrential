@@ -146,6 +146,25 @@ test "a pull that comes after an empty file was finished leaves no part file" {
     }
 }
 
+test "a pull of a file that is there leaves another file of the torrent alone that is called like its part file" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        let path = "${dir.path()}/Sintel.mkv"
+        let from = Remote { address: daemon.wire.Address.local(1), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
+        for size in [0u64, 3_000_000] {
+            std.sys.Fs.write(path, film_bytes()[..size].to_vec())?
+            std.sys.Fs.write("$path.part", [7u8, 7])?
+            let out = std.sys.Fs.open("$path.part", .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move out)
+            let bar = cli.output.Transfer.new(false, size)
+            let copied: Result<Option<u64>, core.Error> = try { copy_locked(out, from, "/9b52/0/Sintel.mkv", size, path, mut bar)? }
+            assert copied is .Ok(.Some(n)) && n == size
+            assert std.sys.Fs.read("$path.part")? == [7u8, 7]
+        }
+    }
+}
+
 test "a pull starts over from a small part file whose note is missing or unreadable" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("pull")?
