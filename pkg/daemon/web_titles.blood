@@ -25,7 +25,7 @@ fn titles_named(request: daemon.http.Request) -> str needs { daemon.titles.Catal
 
 /// `GET /api/title?id=`.
 fn title_page(ctx: daemon.Ctx, request: daemon.http.Request) -> str needs { daemon.http.Serving } fails { core.Error } {
-    core.json.encode(daemon.titles.page(ctx, core.TitleId.parse(required(request, "id")?)?)?)
+    core.json.encode(daemon.titles.page_for(ctx, core.TitleId.parse(required(request, "id")?)?, request.viewer)?)
 }
 
 /// `GET /api/title/art?id=&kind=[&season=&episode=]`: a picture, which the browser keeps.
@@ -64,6 +64,7 @@ fn thumbnail_of(request: daemon.http.Request, name: str) -> u32 fails { core.Err
 
 /// What a list of sources is made from.
 struct Listing {
+    owner: str
     query: core.SearchQuery
     video: core.VideoRef
     jobs: Vec<core.Job>
@@ -86,15 +87,17 @@ fn sources(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.
 
 fn listing(ctx: daemon.Ctx, request: daemon.http.Request, asker: daemon.devices.Asker) -> Listing needs { daemon.http.Serving } fails { core.Error } {
     let video = core.VideoRef.parse(required(request, "video")?)?
+    if daemon.devices.regular(request.viewer) && request.param("tv").is_some() { fail daemon.devices.inaccessible() }
     let tv: Option<core.Tv> = match request.param("tv") { .Some(id) => .Some(ctx.casts.tv(id)?), .None => .None }
     let player = match tv { .Some(tv) => daemon.cast.player(tv), .None => listed_for(request, asker)? }
-    let title = ctx.titles.resolve(video, daemon.log.now())?
-    let jobs = ctx.jobs([])?
-    Listing { query: daemon.titles.query(title, ctx.preferences(), player)?, video: title.video.clone(), jobs, plays: match tv { .Some(tv) => .Some(core.Plays.tv(tv)), .None => .None } }
+    let owner = daemon.devices.shelf_owner(request.viewer)
+    let title = ctx.titles.resolve_for(owner, video, daemon.log.now())?
+    let jobs = ctx.devices.visible(request.viewer, ctx.jobs([])?)?
+    Listing { owner, query: daemon.titles.query(title, ctx.for_viewer(request.viewer), player)?, video: title.video.clone(), jobs, plays: match tv { .Some(tv) => .Some(core.Plays.tv(tv)), .None => .None } }
 }
 
 fn Listing.line(l: Listing, ctx: daemon.Ctx, releases: Vec<core.Release>, ffmpeg: bool) -> Vec<core.Release> needs { std.sys.Fs, std.sys.Clock } {
-    let line = ctx.titles.line(l.jobs, l.video, releases, l.query.profile.player, ffmpeg)
+    let line = ctx.titles.line_for(l.owner, l.jobs, l.video, releases, l.query.profile.player, ffmpeg)
     match l.plays { .Some(plays) => [r.clone() for r in line if plays.takes_quality(r.quality())], .None => line }
 }
 
@@ -190,6 +193,7 @@ fn asked_to_play(request: daemon.http.Request, asker: daemon.devices.Asker) -> d
     let asked = body<TitleStart>(request)?
     let viewer: Option<core.Viewer> = match asked.viewer { .Some(m) => .Some(m.viewer()?), .None => .None }
     daemon.titles.PlayTitle {
+        viewer: request.viewer.clone(),
         video: asked.video.clone(), pin: asked.source, replace: asked.replace, leaving: asked.leaving, player: player(viewer, asked.playback, asker), plays: core.Plays.browser(),
     }
 }
@@ -197,9 +201,17 @@ fn asked_to_play(request: daemon.http.Request, asker: daemon.devices.Asker) -> d
 fn title_lines(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, asker: daemon.devices.Asker) -> bool
     needs { daemon.http.Serving } fails { daemon.http.Gone } {
     let ask = match (try asked_to_play(request, asker)) { .Ok(ask) => ask, .Err(error) => return c.failure(ctx, request, error)? }
+    if request.viewer is .Some(who) && !who.user.admin() {
+        for previous in [ask.replace, ask.leaving] {
+            if previous is .Some(id) {
+                let indices = ctx.devices.indices(who, id) ?? []
+                if indices.is_empty() { return c.failure(ctx, request, daemon.devices.inaccessible())? }
+            }
+        }
+    }
     c.begin(ctx, NDJSON, request)?
     let feed: std.sync.Shared<daemon.Feed<core.AttemptEvent>> = std.sync.Shared.new(daemon.Feed.new<core.AttemptEvent>())
-    let played: Result<Vec<u8>, daemon.http.Gone> = try c.steps<core.AttemptEvent, Vec<u8>>(ctx, feed, { => last(ctx, play_into(ctx, ask, feed)) }, { step => line(step) })
+    let played: Result<Vec<u8>, daemon.http.Gone> = try c.steps<core.AttemptEvent, Vec<u8>>(ctx, feed, { => last_for(ctx, play_into(ctx, ask, feed), request.viewer) }, { step => line(step) })
     std.sync.Shared.release_with(move feed, { move f => f.close() })
     c.chunk(ctx, played?)?
     c.end(ctx)?
@@ -212,9 +224,9 @@ fn play_into(ctx: daemon.Ctx, ask: daemon.titles.PlayTitle, feed: std.sync.Share
 
 /// The last line of a title play as the web app reads it. Once a source plays, the player gets where the video is served in place
 /// of the download and file that play.
-fn last(ctx: daemon.Ctx, outcome: daemon.titles.Outcome) -> Vec<u8> needs { std.sys.Clock } {
+fn last_for(ctx: daemon.Ctx, outcome: daemon.titles.Outcome, viewer: Option<daemon.devices.SignedIn>) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs } {
     match outcome {
-        .Played(p) => match (try playing_file(ctx, p.job, p.file)) {
+        .Played(p) => match (try { scoped_play(ctx, viewer, playing_file(ctx, p.job, p.file)?, true)? }) {
             .Ok(play) => line(PlayingLine.Playing { video: p.video.clone(), release: p.release.clone(), play, resume_at: p.resume_at, hears: p.hears.clone() }),
             .Err(error) => line(core.AttemptEvent.Failed { error, tried: p.tried.clone() }),
         },
@@ -259,13 +271,20 @@ struct Kept {
 
 /// `POST /api/watched`: where a film or episode stopped. The player sends it every few seconds, and when it starts, resumes or
 /// pauses. `kept` is false while another screen that started or resumed the video since keeps its place.
-fn watched(ctx: daemon.Ctx, asked: Position) -> str needs { daemon.titles.Catalog, std.sys.Fs, std.sys.Clock } fails { core.Error } {
+fn watched(ctx: daemon.Ctx, asked: Position, viewer: Option<daemon.devices.SignedIn>) -> str needs { daemon.titles.Catalog, std.sys.Fs, std.sys.Clock } fails { core.Error } {
     check_times(asked.position, asked.duration)?
     let now = daemon.log.now()
     let _ = daemon.titles.playable(daemon.titles.Catalog.title(asked.video.title)?, asked.video.episode, now)?
     let screen: daemon.titles.Screen = .Tab(asked.tab.clone())
-    if asked.starts { ctx.titles.start(screen, asked.video) }
     let watched = core.Watched { video: asked.video.clone(), position: asked.position, duration: asked.duration, release: asked.release, at: now }
+    let owner = daemon.devices.shelf_owner(viewer)
+    if !owner.is_empty() {
+        let shelf = ctx.titles.personal(owner)
+        defer shelf.close()
+        if watched.position > core.WORTH_SAVING { shelf.watch(watched)? }
+        return core.json.encode(Kept { kept: true, watched })
+    }
+    if asked.starts { ctx.titles.start(screen, asked.video) }
     core.json.encode(Kept { kept: ctx.titles.save(screen, watched)?, watched })
 }
 
@@ -273,8 +292,10 @@ fn watched(ctx: daemon.Ctx, asked: Position) -> str needs { daemon.titles.Catalo
 struct Forget { video: core.VideoRef }
 
 /// `POST /api/watched/forget`: forgets where a film or episode stopped, so it plays from the beginning and leaves Continue.
-fn forget(ctx: daemon.Ctx, asked: Forget) -> str needs { std.sys.Fs } fails { core.Error } {
-    ctx.titles.forget(asked.video)?
+fn forget(ctx: daemon.Ctx, asked: Forget, viewer: Option<daemon.devices.SignedIn>) -> str needs { std.sys.Fs } fails { core.Error } {
+    let shelf = ctx.titles.personal(daemon.devices.shelf_owner(viewer))
+    defer shelf.close()
+    shelf.forget(asked.video)?
     "{}"
 }
 
@@ -295,7 +316,15 @@ struct Shelve { title: core.TitleId, saved: bool }
 struct Shelved { saved: bool }
 
 /// `POST /api/library`: saves a title, or takes it out.
-fn shelve(ctx: daemon.Ctx, asked: Shelve) -> str needs { daemon.titles.Catalog } fails { core.Error } {
-    ctx.shelve(if asked.saved { .Save(daemon.titles.Catalog.title(asked.title)?.card) } else { .Unsave(asked.title.clone()) })?
+fn shelve(ctx: daemon.Ctx, asked: Shelve, viewer: Option<daemon.devices.SignedIn>) -> str needs { daemon.titles.Catalog, std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let owner = daemon.devices.shelf_owner(viewer)
+    if owner.is_empty() {
+        ctx.shelve(if asked.saved { .Save(daemon.titles.Catalog.title(asked.title)?.card) } else { .Unsave(asked.title.clone()) })?
+    } else {
+        let shelf = ctx.titles.personal(owner)
+        defer shelf.close()
+        if asked.saved { shelf.save_title(daemon.titles.Catalog.title(asked.title)?.card, daemon.log.now())? }
+        else { shelf.unsave_title(asked.title)? }
+    }
     core.json.encode(Shelved { saved: asked.saved })
 }

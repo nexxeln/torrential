@@ -1,5 +1,14 @@
 namespace web.storage
 
+test "switching accounts in one browser changes every storage key" {
+    provide { web.js.Js.Fake } {
+        web.js.GLOBAL.set("drewhOwner", web.js.text("alice"))
+        let key = scoped(POSITIONS)
+        web.js.GLOBAL.set("drewhOwner", web.js.text("bob"))
+        assert key == "drewh:alice:torrential:positions" && key != scoped(POSITIONS)
+    }
+}
+
 test "a browser that blocks site data remembers nothing, and the app goes on" {
     provide { web.js.Js.Fake, web.Browser.Fixed } {
         web.js.FakeBrowser.refuse("localStorage")

@@ -126,6 +126,7 @@ fn daemon.http.Connection.pass_through(mut c: daemon.http.Connection, ctx: daemo
     let (part, said) = (std.bytes.Bytes.with_capacity(PIPE), std.bytes.Bytes.new())
     let (written, writing, begun, open): (u64, bool, bool, bool) = (0, true, false, true)
     while open {
+        c.check_stream(ctx)?
         if writing {
             writing = match (try child.write_some(input[written..input.len()])) {
                 .Ok(n) => { written += n; written < input.len() },

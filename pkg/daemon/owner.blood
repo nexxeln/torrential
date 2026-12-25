@@ -802,6 +802,9 @@ fn Owner.play(mut o: Owner, p: PlayCommand) -> (core.Job, Metainfo) needs { host
         .None => .Absent,
         .Some(i) => match o.jobs[i].record.intent { .Paused => .Paused, .Failed { error } => .Failed(error.clone()), .Running | .Done { .. } => .Kept },
     }
+    if daemon.devices.regular(p.viewer) && before is .Paused | .Failed(_) {
+        fail core.Error.new(.LocalOnly, "An administrator must resume this download.")
+    }
     let known: Option<Metainfo> = match at { .Some(i) => o.jobs[i].metainfo.clone(), .None => .None }
     if known.is_none() { known = match p.source { .Torrent { metainfo, .. } => .Some(metainfo.slim()), _ => match o.cached(id)? { .Some(m) => .Some(m.slim()), .None => .None } } }
     let name = short(id)

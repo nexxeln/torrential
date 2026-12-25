@@ -53,6 +53,7 @@ pub struct GetCommand {
 
 @derive(Eq, Show)
 pub struct PlayCommand {
+    pub viewer: Option<daemon.devices.SignedIn> = .None
     pub source: Source
     /// Where the download goes, if the play starts one.
     pub to: Destination

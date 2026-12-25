@@ -22,6 +22,8 @@ pub struct Request {
     /// The device token in the request's cookie.
     pub cookie: Option<str> = .None
     session: Option<str> = .None
+    /// Set only by the authenticated request gate, never from request parameters.
+    pub viewer: Option<daemon.devices.SignedIn> = .None
     /// The token in an `Authorization: Bearer` header, which this user's torrential sends.
     bearer: Option<str> = .None
     /// Whether the client takes an answer packed with gzip.

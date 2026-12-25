@@ -122,6 +122,7 @@ fn Connection.file_as(mut c: Connection, ctx: daemon.Ctx, request: Request, mut 
     // A torrent's infohash fixes every byte of its files, so this tag never names other bytes, and a browser that keeps it can
     // resume a cut download.
     let tag = "ETag: \"${s.id.hex()}-${s.index}\"\r\n"
+    if request.viewer.is_some() { tag.push("Cache-Control: private, no-store\r\n") }
     let close = if keep { "" } else { "Connection: close\r\n" }
     let head: [u8] = "HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${end - start}\r\nAccept-Ranges: bytes\r\n$tag$NOSNIFF$extra$headers$close\r\n"
     c.finish(ctx, head, head[0..0])?

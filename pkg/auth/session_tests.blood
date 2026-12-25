@@ -1,9 +1,11 @@
 namespace auth
 
-test "only an enabled, linked administrator can enter" {
+test "only enabled and linked accounts with a recognized role can enter" {
     let user = Identity { id: "1", username: "drew", role: "admin" }
     assert user.allowed(true) && !user.allowed(false)
     user.role = "user"
+    assert user.allowed(true) && !user.admin() && !user.allowed(false)
+    user.role = "other"
     assert !user.allowed(true)
     assert cookie("", true).contains("Max-Age=0; HttpOnly; SameSite=Strict; Secure")
 }

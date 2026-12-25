@@ -42,6 +42,8 @@ fn Connection.go(mut c: Connection, ctx: daemon.Ctx) -> Pause needs { Serving } 
             c.answering = false
             c.asker = .None
             c.session_hash = .None
+            c.viewer = .None
+            c.reading = .None
             if !c.keep { return .Over }
             c.by = std.sys.Clock.now() + REQUEST_WAIT
         }

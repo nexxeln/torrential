@@ -42,11 +42,13 @@ pub fn bootstrap(path: str, provider: Accounts, username: str) needs { std.sys.H
             .Err(e) => fail db.fault(e),
             .Ok(n) => if n == 1 {
                 let _ = conn.execute("INSERT INTO audit_log VALUES (?1,'bootstrap',?2)", [.Int(now), val(u.id)]) ?? fail core.Error.internal("cannot audit bootstrap")
-                return
             },
         }
         let rows = conn.query("SELECT jellyfin_id FROM users WHERE jellyfin_id=?1 AND role='admin' AND enabled=1", [val(u.id)]) ?? fail core.Error.internal("cannot read administrators")
-        if !rows.rows.is_empty() { return }
+        if !rows.rows.is_empty() {
+            let _ = conn.execute("INSERT OR IGNORE INTO original_admin VALUES (1,?1)", [val(u.id)]) ?? fail core.Error.internal("cannot link original library")
+            return
+        }
         fail core.Error.new(.Usage, "another administrator was already linked")
     }
     fail core.Error.new(.Usage, "expected an enabled Jellyfin administrator")
@@ -65,16 +67,22 @@ pub fn Devices.attempt(d: Devices, ip: std.sys.IpAddr, now: i64) -> bool {
     d.state.with { mut s => s.tries.count(ip, now, 10) }
 }
 
-pub struct SignedIn { pub user: auth.Identity, pub session: str }
+@derive(Eq, Show)
+pub struct SignedIn { pub user: auth.Identity, pub session: str, pub original: bool = false }
+
+/// The initial operator shares the historical single-user shelf with the trusted CLI.
+pub fn shelf_owner(viewer: Option<SignedIn>) -> str {
+    match viewer { .Some(w) => if w.original && w.user.admin() { "" } else { w.user.id.clone() }, .None => "" }
+}
 
 fn denied() -> core.Error { core.Error.new(.NotPaired, "sign in required") }
 
 fn Devices.lookup(d: Devices, hash: str, now: i64) -> (SignedIn, i64) needs { std.sys.Fs } fails { core.Error } {
-    let rows = d.rows("SELECT users.jellyfin_id,users.username,users.role,users.enabled,sessions.id,users.checked_at FROM sessions JOIN users ON users.jellyfin_id=sessions.user_id WHERE sessions.token_hash=?1 AND sessions.expires>?2 AND sessions.created<=?2", [val(hash), .Int(now)])?
+    let rows = d.rows("SELECT users.jellyfin_id,users.username,users.role,users.enabled,sessions.id,users.checked_at,original_admin.user_id FROM sessions JOIN users ON users.jellyfin_id=sessions.user_id LEFT JOIN original_admin ON original_admin.user_id=users.jellyfin_id WHERE sessions.token_hash=?1 AND sessions.expires>?2 AND sessions.created<=?2", [val(hash), .Int(now)])?
     for row in rows.rows {
         let user = auth.Identity { id: row.vals[0].as_str() ?? "", username: row.vals[1].as_str() ?? "", role: row.vals[2].as_str() ?? "" }
         if !user.allowed(row.vals[3].as_i64() == .Some(1)) { fail denied() }
-        return (SignedIn { user, session: row.vals[4].as_str() ?? fail denied() }, row.vals[5].as_i64() ?? 0)
+        return (SignedIn { user, session: row.vals[4].as_str() ?? fail denied(), original: row.vals[6].as_str().is_some() }, row.vals[5].as_i64() ?? 0)
     }
     fail denied()
 }
@@ -97,7 +105,7 @@ pub fn Devices.identify_hash(d: Devices, provider: Accounts, hash: str) -> Signe
     if now - checked < auth.CHECK_AFTER { return signed }
     let id = signed.user.id.clone()
     match (try provider.check(id)) {
-        .Ok(u) => if u.id == id && !u.policy.disabled && u.policy.admin {
+        .Ok(u) => if u.id == id && !u.policy.disabled && (!signed.user.admin() || u.policy.admin) {
             d.execute("UPDATE users SET checked_at=?1,username=?2 WHERE jellyfin_id=?3", [.Int(now), val(u.name), val(id)])?
             return d.lookup(hash, daemon.log.now())?.0.clone()
         },
@@ -118,7 +126,7 @@ fn Accounts.verify(a: Accounts, username: str, password: str) -> jellyfin.User n
     defer c.close()
     let login = c.login(username, password)?
     c.logout(login)?
-    if login.user.policy.disabled || !login.user.policy.admin { fail denied() }
+    if login.user.policy.disabled { fail denied() }
     login.user.clone()
 }
 
@@ -128,7 +136,7 @@ pub fn Devices.login(d: Devices, provider: Accounts, username: str, password: st
     let token = auth.random()?
     let hash = auth.digest(token)
     d.execute("DELETE FROM sessions WHERE expires<=?1", [.Int(now)])?
-    d.execute("INSERT INTO sessions (id,user_id,token_hash,created,expires) SELECT ?1,jellyfin_id,?2,?3,?4 FROM users WHERE jellyfin_id=?5 AND enabled=1 AND role='admin'", [val(auth.random()?),val(hash),.Int(now),.Int(now + auth.LIFETIME),val(u.id)])?
+    d.execute("INSERT INTO sessions (id,user_id,token_hash,created,expires) SELECT ?1,jellyfin_id,?2,?3,?4 FROM users WHERE jellyfin_id=?5 AND enabled=1 AND (role='user' OR (role='admin' AND ?6=1))", [val(auth.random()?),val(hash),.Int(now),.Int(now + auth.LIFETIME),val(u.id),.Int(if u.policy.admin { 1 } else { 0 })])?
     let _ = d.lookup(hash, now)?
     d.execute("UPDATE users SET username=?1,checked_at=?2 WHERE jellyfin_id=?3", [val(u.name),.Int(now),val(u.id)])?
     d.audit("login", u.id)?
@@ -165,7 +173,7 @@ pub fn Devices.password(d: Devices, provider: Accounts, who: SignedIn, current: 
     defer c.close()
     let login = c.login(who.user.username, current)?
     defer { let _ = try c.logout(login) }
-    if login.user.id != who.user.id || !login.user.policy.admin || login.user.policy.disabled { fail denied() }
+    if login.user.id != who.user.id || (who.user.admin() && !login.user.policy.admin) || login.user.policy.disabled { fail denied() }
     c.change_password(login, current, next)?
     d.execute("DELETE FROM sessions WHERE user_id=?1 AND id<>?2", [val(who.user.id), val(who.session)])?
     d.audit("password", who.user.id)?

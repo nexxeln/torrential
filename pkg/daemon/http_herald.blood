@@ -21,11 +21,32 @@ pub fn Connection.follow(mut c: Connection, ctx: daemon.Ctx, move events: daemon
 }
 
 /// Sends `event` in the form of those that follow.
-pub fn Connection.tell(mut c: Connection, ctx: daemon.Ctx, event: core.Event) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
-    c.put(event)
+pub fn Connection.tell(mut c: Connection, ctx: daemon.Ctx, event: core.Event) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Gone } {
+    c.filtered(ctx, event)?
     let rest = std.mem.replace<std.bytes.Bytes>(mut c.rest, std.bytes.Bytes.new())
     c.finish(ctx, rest.view_of(), rest.view_range(0, 0))?
     false
+}
+
+/// A membership change ends the subscription. EventSource reconnects with
+/// a new filtered snapshot. Never disclose a foreign ID in a removal event.
+fn Connection.filtered(mut c: Connection, ctx: daemon.Ctx, event: core.Event) needs { std.sys.Fs } fails { Gone } {
+    if !daemon.devices.regular(c.viewer) { c.put(event); return }
+    match event {
+        .Snapshot { jobs } => {
+            let list = ctx.devices.visible(c.viewer, jobs) ?? fail Gone {}
+            c.subscriptions = [job.id for job in list]
+            c.put(.Snapshot { jobs: list })
+        }
+        .Job { job } => {
+            let list = ctx.devices.visible(c.viewer, [job.clone()]) ?? fail Gone {}
+            if c.subscriptions.contains(job.id) != !list.is_empty() { fail Gone {} }
+            for j in list { c.put(.Job { job: j.clone() }) }
+        }
+        .Removed { id } => { if c.subscriptions.any({ j => j.hex() == id }) { fail Gone {} } }
+        .Heartbeat { .. } => c.put(event),
+        _ => fail Gone {},
+    }
 }
 
 /// Puts `event` in what is left to send.
@@ -57,12 +78,13 @@ fn Connection.tell_all(mut c: Connection, ctx: daemon.Ctx) -> Pause needs { Serv
             }
             .Quiet(until) => {
                 if c.must_close(ctx) { fail Gone {} }
-                return .Wait { writing: false, until }
+                let wake = if c.viewer.is_some() { std.num.min<u64>(until, std.sys.Clock.now() + 5 * daemon.SECOND) } else { until }
+                return .Wait { writing: false, until: wake }
             }
             .Event(event) => {
                 // A device that is removed hears of nothing more.
                 if c.must_close(ctx) { fail Gone {} }
-                c.put(event)
+                c.filtered(ctx, event)?
             }
         }
     }

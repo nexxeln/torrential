@@ -42,6 +42,12 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
 
 fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
 fn hex(id: core.TorrentId) -> bsqlite.OwnedVal { text(id.hex()) }
+
+/// A failed ownership lookup must never turn a claimed play into free space.
+fn Store.unclaimed(s: Store, id: core.TorrentId) -> bool needs { std.sys.Fs } {
+    let found = rows(s.path, s.conn, "SELECT 1 FROM user_downloads WHERE job=?1 LIMIT 1", [hex(id)]) ?? return false
+    found.is_empty()
+}
 fn text_or_null(s: Option<str>) -> bsqlite.OwnedVal { match s { .Some(s) => text(s), .None => .Null } }
 
 /// A row of an answer, read by position. A value of another type than asked for makes the row unreadable.

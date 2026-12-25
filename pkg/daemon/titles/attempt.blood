@@ -16,6 +16,7 @@ const STRONG_AFTER: u64 = 2500 * daemon.SECOND / 1000
 /// What a caller asks a title play for.
 @derive(Eq, Show)
 pub struct PlayTitle {
+    pub viewer: Option<daemon.devices.SignedIn> = .None
     pub video: core.VideoRef
     /// Play only this release, with no fallback.
     pub pin: Option<core.ReleaseId> = .None
@@ -71,7 +72,7 @@ pub fn play(ctx: daemon.Ctx, ask: PlayTitle, report: |core.AttemptEvent| -> ()) 
     let played: Result<Played, core.Error> = try w.through(ctx, ask, report)
     let outcome: Outcome = match played { .Ok(p) => .Played(p), .Err(error) => .Failed { error, tried: w.tried.clone() } }
     report(outcome.step())
-    if outcome is .Played(p) {
+    if outcome is .Played(p) && !daemon.devices.regular(ask.viewer) {
         if ask.replace is .Some(old) { if old != p.job { let _: Option<Vec<core.Change>> = try ctx.pause([old.hex()]) } }
         if ask.leaving is .Some(old) { if old != p.job { ctx.let_go(old) } }
     }
@@ -141,8 +142,8 @@ fn Searching.close(move s: Searching) {
     let _ = std.sync.Mutex.into_inner(move ended)
 }
 
-fn Searching.run(s: Searching, ctx: daemon.Ctx, query: core.SearchQuery) needs { daemon.Working } {
-    let found: Result<core.SearchResult, core.Error> = try ctx.search_into(query, s.feed)
+fn Searching.run(s: Searching, ctx: daemon.Ctx, query: core.SearchQuery, viewer: Option<daemon.devices.SignedIn>) needs { daemon.Working } {
+    let found: Result<core.SearchResult, core.Error> = try ctx.ranked_search(query, s.feed, viewer)
     s.ended.with { mut e => e = .Some(found.clone()) }
     s.feed.with { f => f.over() }
 }
@@ -190,26 +191,27 @@ struct Walk {
 
 fn Walk.through(mut w: Walk, ctx: daemon.Ctx, ask: PlayTitle, report: |core.AttemptEvent| -> ()) -> Played needs { Finding } fails { core.Error } {
     let end = std.sys.Clock.now() + ctx.titles.timing.budget
-    if ask.replace is .Some(id) { ctx.titles.fail_release(.Torrent(id), .Stalled) }
-    let title = ctx.titles.resolve(ask.video, daemon.log.now())?
+    if ask.replace is .Some(id) && !daemon.devices.regular(ask.viewer) { ctx.titles.fail_release(.Torrent(id), .Stalled) }
+    let owner = daemon.devices.shelf_owner(ask.viewer)
+    let title = ctx.titles.resolve_for(owner, ask.video, daemon.log.now())?
     report(.Resolved { video: title.video.clone(), title: title.details.card.clone(), episode: title.episode.clone() })
-    let jobs = ctx.jobs([])?
+    let jobs = ctx.devices.visible(ask.viewer, ctx.jobs([])?)?
     let waiting_for = ctx.waiting_for()?
     let pin: Option<core.ReleaseId> = match ask.pin { .Some(pin) => .Some(listed_as(pin, jobs)), .None => .None }
     let a = Trying { ask: PlayTitle { pin, ..ask.clone() }, title, jobs, ffmpeg: ask.plays.remux && ctx.ffmpeg.converts(), end }
     // While no peer can be reached, only a finished download plays.
     let healthy = [j.clone() for j in a.jobs if match j.status { .Error { .. } => false, .Done { .. } => true, _ => waiting_for.is_none() }]
-    for release in ctx.titles.line(healthy, a.title.video, [], ask.player, a.ffmpeg) {
+    for release in ctx.titles.line_for(owner, healthy, a.title.video, [], ask.player, a.ffmpeg) {
         if release.failed.is_some() || !a.ask.may_try(release) || !ask.player.reuses(release.quality(), a.ffmpeg) { continue }
         if w.try_source(ctx, a, release, 1, report)? is .Some(played) { return played }
         break
     }
     if waiting_for is .Some(interface) { fail unreachable(interface) }
-    let query = query(a.title, ctx.preferences(), ask.player)?
+    let query = query(a.title, ctx.for_viewer(ask.viewer), ask.player)?
     let s = Searching.new()
     let played: Result<Played, core.Error> = .Err(given_up())
     scope {
-        let searching = fork { s.run(ctx, query) }
+        let searching = fork { s.run(ctx, query, ask.viewer) }
         played = try w.among(ctx, a, s, report)
         std.tasks.Task.cancel(move searching)
     }
@@ -219,7 +221,7 @@ fn Walk.through(mut w: Walk, ctx: daemon.Ctx, ask: PlayTitle, report: |core.Atte
 
 /// The sources to try next, of those `found` so far.
 fn Walk.up(w: Walk, ctx: daemon.Ctx, a: Trying, found: Found) -> Vec<core.Release> needs { std.sys.Fs, std.sys.Clock } {
-    next_up(a.ask, ctx.titles.line(a.jobs, a.title.video, found.releases, a.ask.player, a.ffmpeg), w.tried)
+    next_up(a.ask, ctx.titles.line_for(daemon.devices.shelf_owner(a.ask.viewer), a.jobs, a.title.video, found.releases, a.ask.player, a.ffmpeg), w.tried)
 }
 
 /// Tries what the search `s` finds.
@@ -296,12 +298,12 @@ fn Walk.try_source(mut w: Walk, ctx: daemon.Ctx, a: Trying, release: core.Releas
             match (try ctx.played(job.id)) { .Ok(_) => {}, .Err(e) => { ctx.give_up(hold); fail e } }
             let video = a.title.video.clone()
             .Some(Played {
-                name: a.title.name(), release: release.clone(), job: job.id, file, resume_at: resume_from(ctx, video), hears: hears(a.title, ctx.preferences()), tried: w.tried.clone(), video,
+                name: a.title.name(), release: release.clone(), job: job.id, file, resume_at: resume_from(ctx, video, a.ask.viewer), hears: hears(a.title, ctx.for_viewer(a.ask.viewer)), tried: w.tried.clone(), video,
             })
         }
         .Err(reason) => {
             ctx.give_up(hold)
-            ctx.titles.fail_release(release.id, reason)
+            if !daemon.devices.regular(a.ask.viewer) { ctx.titles.fail_release(release.id, reason) }
             report(.Skipped { release: release.id, reason: reason.clone() })
             w.tried.push(core.Tried { release: release.id, reason })
             .None
@@ -311,9 +313,9 @@ fn Walk.try_source(mut w: Walk, ctx: daemon.Ctx, a: Trying, release: core.Releas
 
 /// Where the person stopped `video`, unless they finished it. A place that cannot be read plays from the beginning, and the log says
 /// why.
-fn resume_from(ctx: daemon.Ctx, video: core.VideoRef) -> Option<f64> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    match (try ctx.titles.resume_at(video)) {
-        .Ok(at) => at,
+fn resume_from(ctx: daemon.Ctx, video: core.VideoRef, viewer: Option<daemon.devices.SignedIn>) -> Option<f64> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match (try ctx.titles.history(daemon.devices.shelf_owner(viewer), video.title)) {
+        .Ok(history) => core.resume_at(history, video),
         .Err(e) => { daemon.log.say("${video.text()} plays from the beginning, for where it stopped cannot be read: ${e.line()}"); .None },
     }
 }
@@ -341,7 +343,7 @@ fn test_source(ctx: daemon.Ctx, a: Trying, release: core.Release, asked: u64, ho
     let files: Vec<u32> = [playable.video]
     for s in playable.subtitles { files.push(s) }
     let play = daemon.PlayCommand {
-        source, to: a.ask.to.clone(), files, setup_max_size: ctx.preferences().max_size,
+        viewer: a.ask.viewer.clone(), source, to: a.ask.to.clone(), files, setup_max_size: ctx.for_viewer(a.ask.viewer).max_size,
         title: .Some(daemon.TitlePlay { link: core.TitleLink { title: a.title.video.title.clone(), span, release: .Some(release.id) }, hold }),
         finish: match a.ask.to { .Plays => .Stream, .Folder(_) => .Keep },
     }

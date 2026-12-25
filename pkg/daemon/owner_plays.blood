@@ -264,12 +264,12 @@ fn Owner.reclaiming(mut o: Owner, space: Space) -> bool needs { std.sys.Clock } 
 
 /// Whether `job` is a play that may pause and leave by itself: not one the person got by hand, not one whose title they saved,
 /// and not one leaving already.
-fn Owner.tended(o: Owner, job: JobEntry) -> bool {
+fn Owner.tended(o: Owner, job: JobEntry) -> bool needs { std.sys.Fs } {
     match job.record.home {
         .Folder => false,
         .Plays(play) => {
             let in_library = match job.record.title { .Some(linked) => o.saved.contains(linked.link.title), .None => false }
-            !play.by_hand && !in_library && !o.leaving(job.record.id)
+            !play.by_hand && !in_library && !o.leaving(job.record.id) && o.store.unclaimed(job.record.id)
         },
     }
 }

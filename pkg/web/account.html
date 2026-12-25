@@ -13,7 +13,7 @@
   <header><a href="/">Drewh Movies</a><button id="logout" hidden>Sign out</button></header>
   <section id="login" hidden>
     <h1>Sign in</h1>
-    <p>Use your Jellyfin administrator account.</p>
+    <p>Use your linked Jellyfin account.</p>
     <form id="signin" method="post">
       <label>Username<input name="username" autocomplete="username" required autofocus></label>
       <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
@@ -22,7 +22,7 @@
   </section>
   <section id="account" hidden>
     <h1 id="name"></h1>
-    <p>Administrator · <a href="/">Back to movies</a></p>
+    <p><span id="role"></span> · <a href="/">Back to movies</a></p>
     <h2>Signed-in sessions</h2>
     <p>Sessions expire 24 hours after sign-in.</p>
     <ul id="sessions"></ul>

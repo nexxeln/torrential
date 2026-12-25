@@ -5,3 +5,7 @@ dev status logs test smoke down reset jellyfin-test jellyfin-status jellyfin-use
 .PHONY: auth-test
 auth-test:
 	@python3 -B scripts/test_auth.py
+
+.PHONY: isolation-test
+isolation-test:
+	@python3 -B scripts/test_isolation.py

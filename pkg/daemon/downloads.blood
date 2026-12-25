@@ -21,14 +21,13 @@ fn Ctx.ask_engine(c: Ctx, order: Order) -> Said fails { core.Error } {
     said?
 }
 
-/// What a search for a client with `player` ranks for.
-fn Ctx.ranks(c: Ctx, player: core.Player) -> Ranks needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    Ranks { machine: c.machine.share(), preferences: c.preferences(), player }
-}
-
 /// Searches, and puts what is found so far in `heard` as each source answers. Whoever hears a part records it.
 pub fn Ctx.search_into(c: Ctx, query: core.SearchQuery, heard: std.sync.Shared<Feed<search.Progress>>) -> core.SearchResult needs { Working } fails { core.Error } {
-    let ranks = c.ranks(query.profile.player)
+    c.ranked_search(query, heard, .None)?
+}
+
+pub fn Ctx.ranked_search(c: Ctx, query: core.SearchQuery, heard: std.sync.Shared<Feed<search.Progress>>, viewer: Option<daemon.devices.SignedIn>) -> core.SearchResult needs { Working } fails { core.Error } {
+    let ranks = Ranks { machine: c.machine.share(), preferences: c.for_viewer(viewer), player: query.profile.player }
     let found: Result<core.SearchResult, core.Error> = try Finder.search(query, ranks, heard)
     ranks.release()
     c.recorded(found?)
@@ -338,9 +337,13 @@ pub fn Ctx.prepare(c: Ctx, target: core.Target, file: Option<u32>, deadline: u64
 
 /// Starts or joins the download of `playable`'s video and subtitles, which come first and in playing order.
 pub fn Ctx.begin(c: Ctx, source: Source, playable: daemon.playback.Playable, deadline: u64) -> (core.Job, FilesInfo) needs { Working } fails { core.Error } {
+    c.begin_for(source, playable, deadline, .None)?
+}
+
+pub fn Ctx.begin_for(c: Ctx, source: Source, playable: daemon.playback.Playable, deadline: u64, viewer: Option<daemon.devices.SignedIn>) -> (core.Job, FilesInfo) needs { Working } fails { core.Error } {
     let files: Vec<u32> = [playable.video]
     for s in playable.subtitles { files.push(s) }
-    let (job, _) = c.start(PlayCommand { source: source.clone(), to: .Plays, files, setup_max_size: c.preferences().max_size, finish: .Stream })?
+    let (job, _) = c.start(PlayCommand { viewer: viewer.clone(), source: source.clone(), to: .Plays, files, setup_max_size: c.for_viewer(viewer).max_size, finish: .Stream })?
     let info = c.metadata(.Job(job.id), deadline)?
     c.fetch_end(job.id, playable.video, info.metainfo.files[playable.video.to_u64()].size)
     (job, info)

@@ -7,13 +7,18 @@ namespace web.storage
 
 fn local() -> web.js.Val needs { web.js.Js } { web.js.GLOBAL.get("localStorage") }
 
+fn scoped(key: str) -> str needs { web.js.Js } {
+    let owner = web.js.GLOBAL.get("drewhOwner")
+    "drewh:${owner.to_text()}:$key"
+}
+
 pub fn get(key: str) -> Option<str> needs { web.js.Js } {
-    let kept = local().call("getItem", [web.js.text(key)])
+    let kept = local().call("getItem", [web.js.text(scoped(key))])
     if kept.exists() { .Some(kept.to_text()) } else { .None }
 }
 
-pub fn put(key: str, value: str) needs { web.js.Js } { let _ = local().call("setItem", [web.js.text(key), web.js.text(value)]) }
-pub fn forget(key: str) needs { web.js.Js } { let _ = local().call("removeItem", [web.js.text(key)]) }
+pub fn put(key: str, value: str) needs { web.js.Js } { let _ = local().call("setItem", [web.js.text(scoped(key)), web.js.text(value)]) }
+pub fn forget(key: str) needs { web.js.Js } { let _ = local().call("removeItem", [web.js.text(scoped(key))]) }
 
 /// The object under `key`. One that does not read is empty.
 fn read(key: str) -> web.wire.Reader needs { web.js.Js } { web.wire.Reader.of(get(key) ?? "") }

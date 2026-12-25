@@ -195,17 +195,28 @@ legacy tokens, and unprovisioned Jellyfin accounts cannot access protected data.
 
 **Goal:** Enforce ownership throughout the daemon before admitting regular users.
 
-- [ ] Pass a verified user ID, session ID, and role through authenticated operations.
+- [x] Pass a verified user ID, session ID, and role through authenticated operations.
       Enforce permissions in the daemon, including operations reached outside `/api/`.
-- [ ] Scope watch progress, playback history, saved titles, preferences, active
+- [x] Scope watch progress, playback history, saved titles, preferences, active
       streams, and browser storage to the current user.
-- [ ] Introduce `user_downloads` keyed by user, job, and file index. Keep physical
+- [x] Introduce `user_downloads` keyed by user, job, and file index. Keep physical
       jobs shared. Define how existing single-user data is assigned during migration.
-- [ ] Audit every route, including alternate download references, direct files,
+- [x] Audit every route, including alternate download references, direct files,
       HTTP range requests, transcoding, subtitles, thumbnails, and file metadata.
-- [ ] Filter both the initial download event snapshot and subsequent updates.
-- [ ] Revoke active streams and event subscriptions when access changes.
-- [ ] Clear account-specific browser state on logout and account switches.
+- [x] Filter both the initial download event snapshot and subsequent updates.
+- [x] Revoke active streams and event subscriptions when access changes.
+- [x] Clear account-specific browser state on logout and account switches.
+
+**Migration:** Schema versions 11–12 retain the original shelf and configuration
+for the first administrator and trusted local CLI. Other accounts start empty.
+Existing jobs remain accessible to administrators. A regular user gains access
+to a video and its subtitles through playback of a search or title result.
+Search results authorize new requests for 30 minutes in the session that found
+them. Removing a request releases that user's claims on the job. Only the
+administrator can remove the physical job. Automatic eviction skips held jobs.
+
+See [isolation tests](docs/auth-testing.md#testing-isolation) for disposable
+account setup, API coverage and the Chrome account-switch check.
 
 | Operation | Regular user | Administrator |
 | --- | --- | --- |

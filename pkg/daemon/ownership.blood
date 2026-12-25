@@ -1,0 +1,98 @@
+/// A physical job belongs to the engine. A browser holds individual files.
+namespace daemon.devices
+
+pub fn regular(viewer: Option<SignedIn>) -> bool {
+    match viewer { .Some(w) => !w.user.admin(), .None => false }
+}
+
+pub fn inaccessible() -> core.Error { core.Error.new(.NotFound, "download unavailable") }
+
+pub fn Devices.indices(d: Devices, who: SignedIn, job: core.TorrentId) -> Vec<u32> needs { std.sys.Fs } fails { core.Error } {
+    let result = d.rows("SELECT file_index FROM user_downloads WHERE user_id=?1 AND job=?2", [val(who.user.id),val(job.hex())])?
+    let out: Vec<u32> = []
+    for r in result.rows { out.push((r.vals[0].as_i64() ?? fail inaccessible()).to_u32()) }
+    out
+}
+
+pub fn Devices.can_read(d: Devices, who: SignedIn, job: core.TorrentId, index: u32) -> bool needs { std.sys.Fs } {
+    if who.user.admin() { return true }
+    let files: Vec<u32> = d.indices(who, job) ?? return false
+    files.contains(index)
+}
+
+/// Grant only the video that actually started and its matching subtitles.
+/// Hold the SQLite write lock while checking the session and recording the files.
+pub fn Devices.claim(d: Devices, who: SignedIn, job: core.TorrentId, files: Vec<u32>) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let now = daemon.log.now()
+    let done: Result<(), bsqlite.Error> = d.conn.with { mut conn =>
+        try { conn.transaction<()>({ mut tx =>
+            for index in files {
+                tx.run("INSERT OR IGNORE INTO user_downloads SELECT users.jellyfin_id,?1,?2 FROM users JOIN sessions ON sessions.user_id=users.jellyfin_id WHERE sessions.id=?3 AND users.jellyfin_id=?4 AND users.enabled=1 AND sessions.expires>?5 AND users.role=?6",
+                    [val(job.hex()),.Int(index.to_i64()),val(who.session),val(who.user.id),.Int(now),val(who.user.role)])?
+            }
+        })? }
+    }
+    if done is .Err(e) { fail d.db.fault(e) }
+    let granted = d.indices(who, job)?
+    for file in files { if !granted.contains(file) { fail inaccessible() } }
+}
+
+pub fn Devices.release_job(d: Devices, who: SignedIn, job: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
+    let done: Result<(), bsqlite.Error> = d.conn.with { mut conn =>
+        try { conn.transaction<()>({ mut tx =>
+            let params = [val(who.user.id),val(job.hex())]
+            tx.run("DELETE FROM search_access WHERE session_id IN (SELECT id FROM sessions WHERE user_id=?1) AND release_id=?2", params)?
+            tx.run("DELETE FROM user_downloads WHERE user_id=?1 AND job=?2", params)?
+        })? }
+    }
+    if done is .Err(e) { fail d.db.fault(e) }
+}
+
+pub fn Devices.visible(d: Devices, viewer: Option<SignedIn>, jobs: Vec<core.Job>) -> Vec<core.Job> needs { std.sys.Fs } fails { core.Error } {
+    if !regular(viewer) { return jobs.clone() }
+    let who = viewer ?? fail inaccessible()
+    let result = d.rows("SELECT DISTINCT job FROM user_downloads WHERE user_id=?1", [val(who.user.id)])?
+    let ids = [r.vals[0].as_str() ?? "" for r in result.rows]
+    [public_job(j) for j in jobs if ids.contains(j.id.hex())]
+}
+
+pub fn public_job(job: core.Job) -> core.Job {
+    let out = job.clone()
+    out.dir = ""
+    out.path = .None
+    out.selection = .All
+    out.waiting_for = .None
+    if out.status is .Error { .. } { out.status = .Error { error: core.Error.internal("download failed") } }
+    out
+}
+
+/// A raw hash, alias or URL is never authority. Only exact releases actually
+/// returned to this session can start a new request through /api/play.
+pub fn Devices.offered(d: Devices, who: SignedIn, release: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    !d.rows("SELECT 1 FROM search_access WHERE session_id=?1 AND release_id=?2 AND expires>?3", [val(who.session),val(release),.Int(daemon.log.now())])?.rows.is_empty()
+}
+
+pub fn Devices.offer_results(d: Devices, who: SignedIn, releases: Vec<core.Release>) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let now = daemon.log.now()
+    let done: Result<(), bsqlite.Error> = d.conn.with { mut conn =>
+        try { conn.transaction<()>({ mut tx =>
+            tx.run("DELETE FROM search_access WHERE expires<=?1", [.Int(now)])?
+            for r in releases {
+                tx.run("INSERT OR REPLACE INTO search_access VALUES (?1,?2,?3)", [val(who.session),val(r.id.text()),.Int(now + 1800)])?
+            }
+        })? }
+    }
+    if done is .Err(e) { fail d.db.fault(e) }
+}
+
+pub fn Devices.preferences(d: Devices, who: SignedIn) -> core.Preferences needs { std.sys.Fs } fails { core.Error } {
+    let result = d.rows("SELECT settings FROM user_preferences WHERE user_id=?1", [val(who.user.id)])?
+    for r in result.rows {
+        return core.json.decode<core.Preferences>(r.vals[0].as_str() ?? "") ?? fail core.Error.internal("invalid account preferences")
+    }
+    core.Preferences {}
+}
+
+pub fn Devices.set_preferences(d: Devices, who: SignedIn, settings: core.Preferences) needs { std.sys.Fs } fails { core.Error } {
+    d.execute("INSERT OR REPLACE INTO user_preferences VALUES (?1,?2)", [val(who.user.id),val(core.json.encode(settings))])?
+}

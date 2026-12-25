@@ -80,7 +80,7 @@ pub fn tracks_of(ctx: daemon.Ctx, id: core.TorrentId, index: u32) -> Media needs
     let found = ctx.ffmpeg.found()
     match found {
         .Installed(programs) | .Fetched(programs) => {
-            let media = probe(programs.ffprobe, daemon.http.url(ctx.http_port, id, index, name), name)?
+            let media = probe(programs.ffprobe, daemon.http.reader_url(ctx, id, index, name), name)?
             ctx.media.probes.with { mut p => p.put((id, index), media) }
             media
         }
@@ -101,7 +101,7 @@ pub fn stream_of(ctx: daemon.Ctx, id: core.TorrentId, index: u32, t: f64, audio:
     let program = ctx.ffmpeg.now()?.ffmpeg
     let media = tracks_of(ctx, id, index)?
     let name = name(ctx.stream_file(id, index)?)
-    let url = daemon.http.url(ctx.http_port, id, index, name)
+    let url = daemon.http.reader_url(ctx, id, index, name)
     let conversion = stream(program, url, name, media, t, audio, picture, true)?
     if ctx.media.is_paced(program) { conversion } else { stream(program, url, name, media, t, audio, picture, false)? }
 }
@@ -122,7 +122,7 @@ pub fn subtitles_of(ctx: daemon.Ctx, id: core.TorrentId, index: u32, stream: Opt
         }
         .Some(track) => {
             let media = tracks_of(ctx, id, index)?
-            let url = daemon.http.url(ctx.http_port, id, index, name)
+            let url = daemon.http.reader_url(ctx, id, index, name)
             let conversion = subtitles(program, url, name, media, track, t, true)?
             if ctx.media.is_paced(program) { conversion } else { subtitles(program, url, name, media, track, t, false)? }
         }

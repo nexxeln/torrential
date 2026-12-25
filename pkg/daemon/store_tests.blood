@@ -210,7 +210,7 @@ fn from_0_4_0(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error 
     }
     let store = open_at(path)?
     defer Store.close(move store)
-    expect(run(path, "PRAGMA user_version")? == 10)
+    expect(run(path, "PRAGMA user_version")? == 12)
     expect(store.jobs()?[0].metainfo == Option.Some(b("torrent")))
     let kept = stored_job(1)
     kept.magnet = .None
@@ -247,6 +247,31 @@ test "a database from 0.4.0 gains devices and plays and keeps its downloads" {
 }
 
 fn stop_at(video: str, position: f64, duration: Option<f64>, at: i64) -> core.Watched fails { core.Error } { core.Watched { video: core.VideoRef.parse(video)?, position, duration, at } }
+
+test "Alice and Bob keep independent positions and bookmarks alongside the original shelf" {
+    provide { std.sys.Host } {
+        with_db({ path =>
+            let original = shelf_at(path)?
+            defer original.close()
+            let alice = original.scoped("alice")
+            defer alice.close()
+            let bob = original.scoped("bob")
+            defer bob.close()
+            let card = core.TitleCard { id: core.TitleId.parse("tt0063350")?, kind: .Film, name: "Film", year: .None, rating: .None }
+            let first = stop_at("tt0063350", 120.0, .None, 10)?
+            alice.watch(first)?
+            alice.save_title(card, 10)?
+            expect(bob.recent(10)?.is_empty() && bob.saved()?.is_empty())
+            expect(original.watched(card.id)?.is_empty() && !original.is_saved(card.id)?)
+            bob.watch(stop_at("tt0063350", 240.0, .None, 20)?)?
+            bob.save_title(card, 20)?
+            bob.forget(first.video)?
+            bob.unsave_title(card.id)?
+            expect(alice.recent(10)? == [first] && alice.saved()? == [card.clone()])
+            expect(bob.watched(card.id)?.is_empty() && !bob.is_saved(card.id)?)
+        })?
+    }
+}
 
 fn seen(list: Vec<core.Watched>) -> Vec<(str, f64, i64)> { [(w.video.text(), w.position, w.at) for w in list] }
 

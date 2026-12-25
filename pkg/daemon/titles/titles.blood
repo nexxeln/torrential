@@ -66,6 +66,16 @@ pub fn Titles.watched(t: Titles, title: core.TitleId) -> Vec<core.Watched> needs
     found?
 }
 
+pub fn Titles.personal(t: Titles, owner: str) -> daemon.Shelf {
+    t.shelf.with { mut s => s.scoped(owner) }
+}
+
+fn Titles.history(t: Titles, owner: str, title: core.TitleId) -> Vec<core.Watched> needs { std.sys.Fs } fails { core.Error } {
+    let shelf = t.personal(owner)
+    defer shelf.close()
+    shelf.watched(title)?
+}
+
 fn Titles.fail_release(t: Titles, release: core.ReleaseId, why: core.Skip) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     t.failed.with { mut f => let _ = f.insert(release.text(), (now, why.clone())) }
@@ -84,7 +94,12 @@ fn Titles.failed_lately(t: Titles, release: core.ReleaseId) -> Option<core.Skip>
 /// play better, so neither shows them.
 pub fn Titles.line(t: Titles, jobs: Vec<core.Job>, video: core.VideoRef, ranked: Vec<core.Release>, player: core.Player, ffmpeg: bool) -> Vec<core.Release>
     needs { std.sys.Fs, std.sys.Clock } {
-    let last = t.last_release(video)
+    t.line_for("", jobs, video, ranked, player, ffmpeg)
+}
+
+pub fn Titles.line_for(t: Titles, owner: str, jobs: Vec<core.Job>, video: core.VideoRef, ranked: Vec<core.Release>, player: core.Player, ffmpeg: bool) -> Vec<core.Release>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let last = t.last_release(owner, video)
     let found_as: Vec<core.ReleaseId> = []
     let (first, other): (Vec<core.Release>, Vec<core.Release>) = ([], [])
     for by_last in [true, false] {
@@ -101,7 +116,7 @@ pub fn Titles.line(t: Titles, jobs: Vec<core.Job>, video: core.VideoRef, ranked:
     let listed: Vec<core.Release> = []
     for r in line {
         if lists(listed, r.id) { continue }
-        listed.push(core.Release { failed: t.failed_lately(r.id), ..r.clone() })
+        listed.push(core.Release { failed: if owner.is_empty() { t.failed_lately(r.id) } else { .None }, ..r.clone() })
     }
     let out: Vec<core.Release> = []
     for failed in [false, true] {
@@ -113,8 +128,8 @@ pub fn Titles.line(t: Titles, jobs: Vec<core.Job>, video: core.VideoRef, ranked:
 }
 
 /// The release the person last watched `video` from.
-fn Titles.last_release(t: Titles, video: core.VideoRef) -> Option<core.ReleaseId> needs { std.sys.Fs } {
-    let watched: Option<Vec<core.Watched>> = try t.watched(video.title)
+fn Titles.last_release(t: Titles, owner: str, video: core.VideoRef) -> Option<core.ReleaseId> needs { std.sys.Fs } {
+    let watched: Option<Vec<core.Watched>> = try t.history(owner, video.title)
     for w in watched ?? [] { if w.video == video { return w.release } }
     .None
 }
@@ -162,8 +177,12 @@ pub fn Resolved.name(r: Resolved) -> str { core.title_name(r.details.card, r.vid
 /// The film or episode `video` names, from the catalog's details alone. A series without an episode is its next episode to watch,
 /// or its first when the person has caught up.
 pub fn Titles.resolve(t: Titles, video: core.VideoRef, now: i64) -> Resolved needs { Catalog, std.sys.Fs } fails { core.Error } {
+    t.resolve_for("", video, now)?
+}
+
+pub fn Titles.resolve_for(t: Titles, owner: str, video: core.VideoRef, now: i64) -> Resolved needs { Catalog, std.sys.Fs } fails { core.Error } {
     let details = Catalog.title(video.title)?.as_of(now)
-    let video = if details.card.kind == core.TitleKind.Series && video.episode.is_none() { next_episode(details, t.watched(video.title)?, now)? } else { video.clone() }
+    let video = if details.card.kind == core.TitleKind.Series && video.episode.is_none() { next_episode(details, t.history(owner, video.title)?, now)? } else { video.clone() }
     let episode = playable(details, video.episode, now)?
     Resolved { video, details, episode }
 }
@@ -228,14 +247,20 @@ fn info_of(details: core.TitleDetails, episode: core.Episode) -> Option<core.Epi
 /// One title as the catalog describes it, with where the person stopped, what plays next, and the downloads made by playing it.
 /// The command line's `title` and `GET /api/title` both answer with it.
 pub fn page(ctx: daemon.Ctx, id: core.TitleId) -> core.TitlePage needs { Catalog, std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    page_for(ctx, id, .None)?
+}
+
+pub fn page_for(ctx: daemon.Ctx, id: core.TitleId, viewer: Option<daemon.devices.SignedIn>) -> core.TitlePage needs { Catalog, std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let shelf = ctx.titles.personal(daemon.devices.shelf_owner(viewer))
+    defer shelf.close()
     let now = daemon.log.now()
     let details = Catalog.title(id)?.as_of(now)
-    let watched = ctx.titles.watched(id)?
+    let watched = shelf.watched(id)?
     ctx.titles.put_off(.Languages(details.clone()))
-    let saved: Result<bool, core.Error> = ctx.titles.shelf.with { mut s => try s.is_saved(id) }
+    let saved: Result<bool, core.Error> = try shelf.is_saved(id)
     core.TitlePage {
         next: core.next(details, watched, now), play_target: core.play_target(details, watched, now), saved: saved?,
-        downloads: [j.clone() for j in ctx.jobs([])? if is_for(j, id)], watched, details,
+        downloads: [j.clone() for j in ctx.devices.visible(viewer, ctx.jobs([])?)? if is_for(j, id)], watched, details,
     }
 }
 
@@ -245,23 +270,29 @@ fn is_for(job: core.Job, id: core.TitleId) -> bool { match job.title { .Some(lin
 /// caught up with, are left out. The catalog lookups share one deadline, so an unreachable catalog cannot hold the lists up. Past
 /// it, each title's details come from the copy kept on this machine, and a title with none is left out.
 pub fn home(ctx: daemon.Ctx) -> core.Home needs { Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    home_for(ctx, .None)?
+}
+
+pub fn home_for(ctx: daemon.Ctx, viewer: Option<daemon.devices.SignedIn>) -> core.Home needs { Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error } {
+    let shelf = ctx.titles.personal(daemon.devices.shelf_owner(viewer))
+    defer shelf.close()
     let now = daemon.log.now()
     let deadline = std.sys.Clock.now() + ctx.titles.timing.home
-    let recent: Result<Vec<core.Watched>, core.Error> = ctx.titles.shelf.with { mut s => try s.recent(CONTINUE_MOST) }
+    let recent: Result<Vec<core.Watched>, core.Error> = try shelf.recent(CONTINUE_MOST)
     let going_on: Vec<core.Continue> = []
     for one in recent? {
         let id = one.video.title.clone()
         let looked_up: Option<Result<core.TitleDetails, core.Error>> = before<Result<core.TitleDetails, core.Error>>(deadline, { => try Catalog.title(id) })
         let known: Option<core.TitleDetails> = match looked_up { .Some(.Ok(d)) => .Some(d.clone()), .Some(.Err(_)) => .None, .None => Catalog.kept(id) }
         let details = (known ?? continue).as_of(now)
-        let watched = ctx.titles.watched(id)?
+        let watched = shelf.watched(id)?
         let next = core.next(details, watched, now) ?? continue
         let episode: Option<core.EpisodeInfo> = match next.video.episode { .Some(e) => info_of(details, e), .None => .None }
         let duration: Option<f64> = .None
         for w in watched { if w.video == next.video { duration = w.duration } }
         going_on.push(core.Continue { title: details.card.clone(), video: next.video.clone(), episode, resume_at: next.resume_at, duration })
     }
-    let saved: Result<Vec<core.TitleCard>, core.Error> = ctx.titles.shelf.with { mut s => try s.saved() }
+    let saved: Result<Vec<core.TitleCard>, core.Error> = try shelf.saved()
     core.Home { going_on, saved: saved? }
 }
 

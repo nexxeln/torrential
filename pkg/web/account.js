@@ -1,6 +1,16 @@
 "use strict";
 const byId = id => document.getElementById(id);
 const login = location.pathname === "/login";
+const changes = new BroadcastChannel("drewh-account");
+changes.onmessage = () => location.reload();
+function switched() {
+  changes.postMessage("changed");
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith("drewh:") || key.startsWith("torrential:")) localStorage.removeItem(key);
+    }
+  } catch { /* Storage is disabled. */ }
+}
 const notice = message => { byId("status").textContent = message; };
 
 async function api(path, body) {
@@ -50,6 +60,7 @@ byId("signin").onsubmit = event => {
   const form = event.currentTarget;
   action(form.querySelector("button"), async () => {
     await api("login", Object.fromEntries(new FormData(form)));
+    switched();
     location.replace("/");
   });
 };
@@ -67,6 +78,7 @@ byId("change").onsubmit = event => {
 };
 byId("logout").onclick = () => action(byId("logout"), async () => {
   await api("logout", {});
+  switched();
   location.replace("/login");
 });
 if (login) {
@@ -75,6 +87,7 @@ if (login) {
   document.title = "Account · Drewh Movies";
   api("me").then(user => {
     byId("name").textContent = user.username;
+    byId("role").textContent = user.role === "admin" ? "Administrator" : "Member";
     byId("account").hidden = byId("logout").hidden = false;
     return sessions();
   }).catch(error => notice(error.message));

@@ -162,6 +162,7 @@ pub fn download_row(a: App, i: u64) -> web.dom.Node needs { Page } {
     let id = job.id.hex()
     let name = job_name(job)
     let done = job.status is .Done { .. }
+    let personal = web.js.GLOBAL.get("drewhRole").to_text() == "user"
     // Cancel stands where Pause does, and a TV's focus stays on it when one becomes the other.
     let deeds: Vec<web.dom.Node> = if row.asking {
         [
@@ -179,12 +180,14 @@ pub fn download_row(a: App, i: u64) -> web.dom.Node needs { Page } {
                 .Some(f) => el("a", button_class(.Quiet, .Medium), [set("href", web.release.file_url(id, f)), set("download", file_name), set("title", web.text.glue(["Downloads ", file_name, " to this device."]))], [txt("Save to this device")]),
                 .None => none(),
             },
-            if done { none() } else if failed || job.status is .Paused {
+            if personal || done { none() } else if failed || job.status is .Paused {
                 deed(row.busy, if failed { "Retry" } else { "Resume" }, "", .Act { id: id.clone(), deed: .Resume })
             } else {
                 deed(row.busy, "Pause", "", .Act { id: id.clone(), deed: .Pause })
             },
-            if job.place == core.Place.Plays {
+            if personal {
+                deed(row.busy, "Remove", "Removes your access and keeps the shared files.", .Act { id: id.clone(), deed: .Remove })
+            } else if job.place == core.Place.Plays {
                 deed(row.busy, "Remove", "Takes it off this list and deletes its files.", .Act { id: id.clone(), deed: .Remove })
             } else {
                 deed(row.busy, "Remove", "Takes it off this list. Asks whether to move its files to the Trash.", .Ask { id: id.clone(), on: true })

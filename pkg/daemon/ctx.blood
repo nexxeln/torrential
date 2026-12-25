@@ -33,6 +33,15 @@ pub struct Ctx {
     over: std.sync.Atomic<bool>
 }
 
+/// Only the original operator inherits the CLI's single-user configuration.
+pub fn Ctx.for_viewer(c: Ctx, viewer: Option<daemon.devices.SignedIn>) -> core.Preferences needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if viewer is .Some(w) {
+        let p = c.devices.preferences(w) ?? core.Preferences {}
+        if !p.is_empty() || !w.original || !w.user.admin() { return p }
+    }
+    c.preferences()
+}
+
 /// Where the preferences are read each time they are asked for.
 pub enum Preferred {
     /// In config.yaml.

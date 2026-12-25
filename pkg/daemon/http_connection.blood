@@ -47,6 +47,9 @@ pub struct Connection {
     /// Who is being answered, and loses the answer with their access.
     asker: Option<daemon.devices.Asker> = .None
     session_hash: Option<str> = .None
+    viewer: Option<daemon.devices.SignedIn> = .None
+    reading: Option<(core.TorrentId, u32)> = .None
+    subscriptions: Vec<core.TorrentId> = []
     recheck: i64 = 0
     /// When the whole of the next request must be there.
     by: u64

@@ -30,7 +30,7 @@ fn Connection.signed(mut c: Connection, ctx: daemon.Ctx, r: Request, token: str)
 
 fn Connection.auth_failure(mut c: Connection, ctx: daemon.Ctx, r: Request, error: core.Error) -> bool needs { Serving } fails { Gone } {
     if error.code == core.ErrorCode.NotPaired || error.message == "Jellyfin returned HTTP 401" || error.message == "Jellyfin returned HTTP 403" {
-        return c.auth_error(ctx, r, "403 Forbidden", "Check your credentials and administrator access.")?
+        return c.auth_error(ctx, r, "403 Forbidden", "Check your credentials and account access.")?
     }
     if error.code == core.ErrorCode.Usage || error.message == "Jellyfin returned HTTP 400" {
         return c.auth_error(ctx, r, "400 Bad Request", "Check your input and password requirements.")?
@@ -42,6 +42,11 @@ fn Connection.auth_failure(mut c: Connection, ctx: daemon.Ctx, r: Request, error
 fn Connection.account_gate(mut c: Connection, ctx: daemon.Ctx, r: Request) -> bool needs { Serving } fails { Gone } {
     let post = r.method == .Post
     let path = r.path.clone()
+    // Media subprocesses cannot carry a browser cookie. Only a loopback
+    // request for the exact file named by this process-local key may read it.
+    if !post && c.peer == .Loopback && r.param("reader") is .Some(key) && route(path) is .Some(file) {
+        if key == reader_key(ctx, file.0, file.1) { return c.file(ctx, r, file.0, file.1, .None)? }
+    }
     if !post && path == "/healthz" { return c.empty(ctx, "200 OK", "", false)? }
     if !post && (path == "/account.css" || path == "/account.js") { return c.auth_page(ctx, r, path)? }
     if !post && path == "/login" { return c.auth_page(ctx, r, "/account.html")? }
@@ -106,21 +111,56 @@ fn Connection.account_gate(mut c: Connection, ctx: daemon.Ctx, r: Request) -> bo
         return c.empty(ctx, "405 Method Not Allowed", "", false)?
     }
     if path == "/devices" || path == "/pair" { return c.empty(ctx, "303 See Other", "Location: /account\r\n", false)? }
+    if path.starts_with("/api/") {
+        let name = core.text.after(path, "/api/") ?? ""
+        if !who.user.admin() && !daemon.web.user_route(name) {
+            return c.auth_error(ctx, r, "403 Forbidden", "Administrator access required.")?
+        }
+        if daemon.web.file_route(name) {
+            let file = daemon.web.file_of(r) ?? return c.empty(ctx, "404 Not Found", "", false)?
+            c.reading = .Some(file)
+        }
+    } else { c.reading = route(path) }
+    if c.reading is .Some(file) {
+        if !ctx.devices.can_read(who, file.0, file.1) { return c.empty(ctx, "404 Not Found", "", false)? }
+    }
     if c.stranger is .Some(id) {
         c.stranger = .None
         if !ctx.strangers.leave(id) { fail Gone {} }
     }
     c.session_hash = .Some(auth.digest(r.session ?? ""))
     c.recheck = daemon.log.now() + 5
-    c.answer(ctx, r, .Local)?
+    c.viewer = .Some(who.clone())
+    let asking: daemon.devices.Asker = if who.user.admin() { .Local } else { .Device { id: who.session.clone() } }
+    c.answer(ctx, Request { viewer: .Some(who), ..r.clone() }, asking)?
+}
+
+fn reader_key(ctx: daemon.Ctx, id: core.TorrentId, index: u32) -> str {
+    auth.digest("media:${id.hex()}:$index:${ctx.devices.local_token()}")
+}
+
+pub fn reader_url(ctx: daemon.Ctx, id: core.TorrentId, index: u32, name: str) -> str {
+    let path = url(ctx.http_port, id, index, name)
+    if ctx.accounts is .LegacyFixture { return path }
+    "$path?reader=${reader_key(ctx, id, index)}"
 }
 
 /// A movie or event stream can outlive the request that opened it.
-fn Connection.check_stream(mut c: Connection, ctx: daemon.Ctx) needs { Serving } fails { Gone } {
+pub fn Connection.check_stream(mut c: Connection, ctx: daemon.Ctx) needs { Serving } fails { Gone } {
     if c.session_hash is .Some(hash) {
         let now = daemon.log.now()
         if now >= c.recheck {
-            let _ = ctx.devices.identify_hash(ctx.accounts, hash) ?? fail Gone {}
+            let who = ctx.devices.identify_hash(ctx.accounts, hash) ?? fail Gone {}
+            if c.viewer != .Some(who.clone()) { fail Gone {} }
+            if c.reading is .Some(file) {
+                if !ctx.devices.can_read(who, file.0, file.1) { fail Gone {} }
+            }
+            if c.follows.is_some() && !who.user.admin() {
+                let jobs = ctx.jobs([]) ?? fail Gone {}
+                let visible = ctx.devices.visible(c.viewer, jobs) ?? fail Gone {}
+                let ids = [job.id for job in visible]
+                if ids != c.subscriptions { fail Gone {} }
+            }
             c.recheck = now + 5
         }
     }

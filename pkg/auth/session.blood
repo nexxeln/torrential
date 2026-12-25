@@ -5,7 +5,7 @@ pub const LIFETIME: i64 = 86400
 pub const CHECK_AFTER: i64 = 60
 pub const MAX_STALE: i64 = 300
 
-@derive(core.Wire)
+@derive(Eq, Show, core.Wire)
 pub struct Identity {
     pub id: str
     pub username: str
@@ -13,8 +13,10 @@ pub struct Identity {
 }
 
 pub fn Identity.allowed(i: Identity, enabled: bool) -> bool {
-    enabled && i.role == "admin" && !i.id.is_empty()
+    enabled && (i.role == "admin" || i.role == "user") && !i.id.is_empty()
 }
+
+pub fn Identity.admin(i: Identity) -> bool { i.role == "admin" }
 
 @derive(core.Wire)
 pub struct Session {

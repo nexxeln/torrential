@@ -2,7 +2,11 @@
 namespace daemon
 
 /// Watch positions and the library, on a connection of its own to the engine's database.
-pub linear struct Shelf { priv conn: Conn, priv path: str }
+pub linear struct Shelf { priv conn: Conn, priv path: str, priv owner: str = "" }
+
+pub fn Shelf.scoped(s: Shelf, owner: str) -> Shelf {
+    Shelf { conn: s.conn.share(), path: s.path.clone(), owner: owner.clone() }
+}
 
 pub fn Shelf.open(db: Db) -> Shelf needs { std.sys.Fs, std.sys.Clock } fails { core.Error } { Shelf.on(Conn.own(db)?, db) }
 
@@ -10,7 +14,7 @@ pub fn Shelf.open(db: Db) -> Shelf needs { std.sys.Fs, std.sys.Clock } fails { c
 pub fn Shelf.on(move conn: Conn, db: Db) -> Shelf { Shelf { conn: move conn, path: db.path.clone() } }
 
 pub fn Shelf.close(move s: Shelf) needs { std.sys.Fs } {
-    let Shelf { conn, path: _ } = move s
+    let Shelf { conn, .. } = move s
     conn.close()
 }
 
@@ -24,6 +28,11 @@ fn real_or_null(x: Option<f64>) -> bsqlite.OwnedVal { match x { .Some(x) => .Rea
 /// other, and a save that names no release keeps the one saved before.
 pub fn Shelf.watch(mut s: Shelf, w: core.Watched) needs { std.sys.Fs } fails { core.Error } {
     let video = w.video.text()
+    if !s.owner.is_empty() {
+        let release: bsqlite.OwnedVal = match w.release { .Some(id) => text(id.text()), .None => .Null }
+        s.put("INSERT INTO personal_watched VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(owner,video) DO UPDATE SET position=excluded.position,duration=excluded.duration,release=coalesce(excluded.release,personal_watched.release),updated_at=excluded.updated_at", [text(s.owner),text(video),text(w.video.title.text()),.Real(w.position),real_or_null(w.duration),release,.Int(w.at)])?
+        return
+    }
     let done: Result<(), bsqlite.Error> = try {
         s.conn.transaction<()>({ mut tx =>
             let release: bsqlite.OwnedVal = .Null
@@ -38,17 +47,22 @@ pub fn Shelf.watch(mut s: Shelf, w: core.Watched) needs { std.sys.Fs } fails { c
 
 /// Forgets where `video` stopped, so it plays from the beginning and leaves the lists of what was watched.
 pub fn Shelf.forget(mut s: Shelf, video: core.VideoRef) needs { std.sys.Fs } fails { core.Error } {
+    if !s.owner.is_empty() { return s.put("DELETE FROM personal_watched WHERE owner=?1 AND video=?2", [text(s.owner),text(video.text())])? }
     s.put("DELETE FROM watched WHERE video = ?1", [text(video.text())])?
 }
 
 /// Every film or episode of `title` with a position, the most recently watched last. Of two saved in the same
 /// second, the one saved last counts as the latest.
 pub fn Shelf.watched(mut s: Shelf, title: core.TitleId) -> Vec<core.Watched> needs { std.sys.Fs } fails { core.Error } {
+    if !s.owner.is_empty() { return s.read("SELECT video,position,duration,release,updated_at FROM personal_watched WHERE owner=?1 AND title=?2 ORDER BY updated_at,rowid", [text(s.owner),text(title.text())])? }
     s.read("SELECT video, position, duration, release, updated_at FROM watched WHERE title = ?1 ORDER BY updated_at, rowid", [text(title.text())])?
 }
 
 /// The most recently watched film or episode of each title, the most recent first.
 pub fn Shelf.recent(mut s: Shelf, most: u64) -> Vec<core.Watched> needs { std.sys.Fs } fails { core.Error } {
+    if !s.owner.is_empty() {
+        return s.read("SELECT video,position,duration,release,updated_at FROM (SELECT *,row_number() OVER (PARTITION BY title ORDER BY updated_at DESC,rowid DESC) AS n,rowid AS r FROM personal_watched WHERE owner=?1) WHERE n=1 ORDER BY updated_at DESC,r DESC LIMIT ?2", [text(s.owner),.Int(most.to_i64())])?
+    }
     s.read("SELECT video, position, duration, release, updated_at FROM (SELECT *, row_number() OVER (PARTITION BY title ORDER BY updated_at DESC, rowid DESC) AS n, rowid AS r FROM watched) WHERE n = 1 ORDER BY updated_at DESC, r DESC LIMIT ?1", [.Int(most.to_i64())])?
 }
 
@@ -75,13 +89,16 @@ fn Shelf.out_of_range(s: Shelf, n: i64, at: u64) -> core.Error {
 }
 
 pub fn Shelf.is_saved(mut s: Shelf, title: core.TitleId) -> bool needs { std.sys.Fs } fails { core.Error } {
+    if !s.owner.is_empty() { return !rows(s.path, s.conn, "SELECT 1 FROM personal_library WHERE owner=?1 AND title=?2", [text(s.owner),text(title.text())])?.is_empty() }
     !rows(s.path, s.conn, "SELECT 1 FROM library WHERE title = ?1", [text(title.text())])?.is_empty()
 }
 
 /// The saved titles, the most recently saved first.
 pub fn Shelf.saved(mut s: Shelf) -> Vec<core.TitleCard> needs { std.sys.Fs } fails { core.Error } {
     let cards: Vec<core.TitleCard> = []
-    for r in rows(s.path, s.conn, "SELECT title, kind, name, year, rating FROM library ORDER BY saved_at DESC, rowid DESC", [])? {
+    let saved = if s.owner.is_empty() { rows(s.path, s.conn, "SELECT title, kind, name, year, rating FROM library ORDER BY saved_at DESC, rowid DESC", [])? }
+        else { rows(s.path, s.conn, "SELECT title,kind,name,year,rating FROM personal_library WHERE owner=?1 ORDER BY saved_at DESC,rowid DESC", [text(s.owner)])? }
+    for r in saved {
         let word = r.text(1) ?? ""
         let kind: core.TitleKind = match word { "film" => .Film, "series" => .Series, _ => fail s.unreadable("kind $word") }
         let id = match core.TitleId.of_text(r.text(0) ?? "") { .Some(id) => id, .None => fail s.unreadable("saved title") }
@@ -99,9 +116,13 @@ pub fn Shelf.save_title(mut s: Shelf, card: core.TitleCard, now: i64) needs { st
     let year: bsqlite.OwnedVal = match card.year { .Some(y) => .Int(y.to_i64()), .None => .Null }
     // Every version before this one kept a rating with the precision of an f32.
     let rating: Option<f64> = match card.rating { .Some(x) => .Some(x.to_f32().to_f64()), .None => .None }
+    if !s.owner.is_empty() {
+        return s.put("INSERT INTO personal_library VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(owner,title) DO UPDATE SET kind=excluded.kind,name=excluded.name,year=excluded.year,rating=excluded.rating", [text(s.owner),text(card.id.text()),text(kind),text(card.name),year,real_or_null(rating),.Int(now)])?
+    }
     s.put("INSERT INTO library (title, kind, name, year, rating, saved_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (title) DO UPDATE SET kind = excluded.kind, name = excluded.name, year = excluded.year, rating = excluded.rating", [text(card.id.text()), text(kind), text(card.name), year, real_or_null(rating), .Int(now)])?
 }
 
 pub fn Shelf.unsave_title(mut s: Shelf, title: core.TitleId) needs { std.sys.Fs } fails { core.Error } {
+    if !s.owner.is_empty() { return s.put("DELETE FROM personal_library WHERE owner=?1 AND title=?2", [text(s.owner),text(title.text())])? }
     s.put("DELETE FROM library WHERE title = ?1", [text(title.text())])?
 }

@@ -4,7 +4,7 @@ namespace daemon.http
 /// Runs `work` in a task of its own and sends what `frame` makes of each step it puts in `feed`, in order. The work is
 /// cancelled when the client leaves first.
 pub fn Connection.steps<S: std.Portable, T: std.Portable>(mut c: Connection, ctx: daemon.Ctx, feed: std.sync.Shared<daemon.Feed<S>>, work: || -> T from {}, frame: |S| -> Vec<u8>) -> T
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Gone } {
+    needs { Serving } fails { Gone } {
     let done: Option<T> = .None
     scope {
         let task = fork {
@@ -20,8 +20,9 @@ pub fn Connection.steps<S: std.Portable, T: std.Portable>(mut c: Connection, ctx
 
 /// Sends each step as it comes, until no more follow.
 fn Connection.pass_on<S: std.Portable>(mut c: Connection, ctx: daemon.Ctx, feed: std.sync.Shared<daemon.Feed<S>>, frame: |S| -> Vec<u8>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Gone } {
+    needs { Serving } fails { Gone } {
     loop {
+        c.check_stream(ctx)?
         let (seen, fed): (u64, daemon.Fed<S>) = feed.with { f => (f.bell.count(), f.poll()) }
         match fed {
             .Item(step) => { let bytes = frame(step); c.chunk(ctx, bytes)? },
@@ -36,7 +37,7 @@ fn Connection.pass_on<S: std.Portable>(mut c: Connection, ctx: daemon.Ctx, feed:
 
 /// Runs `work` in a task of its own, which is cancelled when the client leaves first.
 pub fn Connection.during<T: std.Portable>(mut c: Connection, ctx: daemon.Ctx, work: || -> T from {}) -> T
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Gone } {
+    needs { Serving } fails { Gone } {
     let feed: std.sync.Shared<daemon.Feed<bool>> = std.sync.Shared.new(daemon.Feed.new<bool>())
     let done: Result<T, Gone> = try c.steps<bool, T>(ctx, feed, work, { _ => [] })
     std.sync.Shared.release_with(move feed, { move f => f.close() })
@@ -47,8 +48,9 @@ pub fn Connection.during<T: std.Portable>(mut c: Connection, ctx: daemon.Ctx, wo
 pub fn Connection.searching(mut c: Connection, ctx: daemon.Ctx, query: core.SearchQuery, frame: |search.Progress| -> Vec<u8>) -> Result<core.SearchResult, core.Error>
     needs { Serving } fails { Gone } {
     let feed: std.sync.Shared<daemon.Feed<search.Progress>> = std.sync.Shared.new(daemon.Feed.new<search.Progress>())
+    let viewer = c.viewer.clone()
     let found: Result<Result<core.SearchResult, core.Error>, Gone> = try c.steps<search.Progress, Result<core.SearchResult, core.Error>>(
-        ctx, feed, { => try ctx.search_into(query, feed) }, { p => frame(search.Progress { result: ctx.recorded(p.result), pending: p.pending.clone() }) })
+        ctx, feed, { => try ctx.ranked_search(query, feed, viewer) }, { p => frame(search.Progress { result: ctx.recorded(p.result), pending: p.pending.clone() }) })
     std.sync.Shared.release_with(move feed, { move f => f.close() })
     match found { .Ok(result) => result, .Err(gone) => fail gone }
 }

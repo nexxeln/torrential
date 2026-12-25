@@ -79,3 +79,23 @@ container and refresh. A disabled, deleted or demoted Jellyfin administrator
 loses local sessions on the next successful status check. Do not disable your
 only administrator. A password changed *outside* Movies requires signing in
 again at the next 24-hour expiry; use **Revoke** to end other sessions sooner.
+
+## Testing isolation
+
+After `make dev`, run `make isolation-test`. The test creates a separate
+Compose project, links Alice and Bob in its temporary database and creates
+a two-file torrent from local test bytes. It supplies the session-specific
+search result directly in SQLite so no public indexer or peer is needed.
+The users sign in through Jellyfin and request playback through the web API.
+The test checks direct ranges, alternate references, media routes, filtered
+events, preferences, bookmarks and removal while another user retains access.
+It uses `python:3.13-alpine` for fixture setup. The project is removed on exit.
+
+To include the browser check with Chrome installed, run:
+
+```sh
+TEST_BROWSER=1 uv run --no-project --with playwright python -B scripts/test_isolation.py
+```
+
+The browser test uses a fresh profile and two tabs. It signs Alice out, signs
+Bob in and checks the downloads page, saved titles and local storage.

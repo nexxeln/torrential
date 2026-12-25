@@ -20,11 +20,59 @@ pub struct PlayInfo {
     pub subtitles: Vec<daemon.StreamedFile>
 }
 
-fn play(ctx: daemon.Ctx, request: Play) -> PlayInfo needs { daemon.Working } fails { core.Error } {
+fn visible_files(ctx: daemon.Ctx, viewer: Option<daemon.devices.SignedIn>, reference: str) -> core.FilesReply needs { daemon.Working } fails { core.Error } {
+    if !daemon.devices.regular(viewer) { return ctx.files(target(reference)?, daemon.METADATA_WAIT)? }
+    let who = viewer ?? fail daemon.devices.inaccessible()
+    let id = core.TorrentId.of_hex(reference) ?? fail daemon.devices.inaccessible()
+    let allowed = ctx.devices.indices(who, id)?
+    if allowed.is_empty() { fail daemon.devices.inaccessible() }
+    let info = ctx.metadata(.Job(id), std.sys.Clock.now() + daemon.METADATA_WAIT)?
+    let files = [f.clone() for f in ctx.listed(info) if allowed.contains(f.index)]
+    let total: u64 = 0
+    for f in files { total += f.size }
+    core.FilesReply { id: id.hex(), name: .Some(core.text.sanitize(info.metainfo.name)), files, total_size: total, metadata_source: info.source, elapsed_ms: 0 }
+}
+
+fn play(ctx: daemon.Ctx, request: Play, viewer: Option<daemon.devices.SignedIn>) -> PlayInfo needs { daemon.Working } fails { core.Error } {
     let deadline = std.sys.Clock.now() + daemon.METADATA_WAIT
+    if daemon.devices.regular(viewer) {
+        let who = viewer ?? fail daemon.devices.inaccessible()
+        if !ctx.devices.offered(who, request.reference)? {
+            let id = core.TorrentId.of_hex(request.reference) ?? fail daemon.devices.inaccessible()
+            let allowed = ctx.devices.indices(who, id)?
+            if allowed.is_empty() { fail daemon.devices.inaccessible() }
+            let file = request.file ?? {
+                let info = ctx.metadata(.Job(id), deadline)?
+                let files = [f.clone() for f in info.metainfo.listing() if allowed.contains(f.index)]
+                let video = daemon.playback.pick(files, core.Plays.browser()) ?? fail daemon.devices.inaccessible()
+                video.video
+            }
+            if !allowed.contains(file) { fail daemon.devices.inaccessible() }
+            return scoped_play(ctx, viewer, playing_file(ctx, id, file)?, false)?
+        }
+    }
     let (source, _, playable) = ctx.prepare(target(request.reference)?, request.file, deadline)?
-    let (job, info) = ctx.begin(source, playable, deadline)?
-    playing(ctx, job, info, playable)
+    let (job, info) = ctx.begin_for(source, playable, deadline, viewer)?
+    scoped_play(ctx, viewer, playing(ctx, job, info, playable), true)?
+}
+
+fn scoped_play(ctx: daemon.Ctx, viewer: Option<daemon.devices.SignedIn>, play: PlayInfo, claim: bool) -> PlayInfo needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let who = viewer ?? return play.clone()
+    if claim {
+        let files = [play.video.index].to_vec()
+        for sub in play.subtitles { files.push(sub.index) }
+        ctx.devices.claim(who, play.job.id, files)?
+    }
+    if who.user.admin() { return play.clone() }
+    let allowed = ctx.devices.indices(who, play.job.id)?
+    if !allowed.contains(play.video.index) { fail daemon.devices.inaccessible() }
+    let out = play.clone()
+    out.job = daemon.devices.public_job(play.job)
+    out.files = [f.clone() for f in play.files if allowed.contains(f.index)]
+    out.subtitles = [s.clone() for s in play.subtitles if allowed.contains(s.index)]
+    out.total_size = 0
+    for f in out.files { out.total_size += f.size }
+    out
 }
 
 /// How the web player plays `file` of a download that is already playing, as a title play answers once a source starts.

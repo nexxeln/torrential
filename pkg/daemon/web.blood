@@ -6,6 +6,22 @@ namespace daemon.web
 
 const NDJSON: str = "application/x-ndjson"
 const SEARCH_LIMIT: u16 = 50
+
+pub fn file_route(name: str) -> bool {
+    match name {
+        "stream" | "media" | "pieces" | "thumbnail" | "subtitles" | "subtitles/online" | "subtitles/online/fetch" => true,
+        _ => false,
+    }
+}
+
+/// New handlers default to administrator-only until their ownership model is explicit.
+pub fn user_route(name: str) -> bool {
+    match name {
+        "search" | "title/sources" | "title/play" | "title/art" | "titles" | "title" | "watched" | "watched/forget"
+        | "library" | "home" | "play" | "version" | "jobs" | "files" | "events" | "remove" | "me" | "preferences" | "tvs" => true,
+        _ => file_route(name),
+    }
+}
 const MOST_RESULTS: u16 = 200
 
 /// Answers the request for `/api/{route}` from this machine or a paired device.
@@ -38,18 +54,18 @@ fn respond(ctx: daemon.Ctx, request: daemon.http.Request, route: str, asker: dae
         (.Get, "devices") => devices_list(ctx, asker)?,
         (.Post, "devices/add") => devices_add(ctx, asker)?,
         (.Post, "devices/remove") => devices_remove(ctx, asker, body<RemoveDevice>(request)?)?,
-        (.Get, "tvs") => core.json.encode(ctx.casts.list()),
-        (.Post, "tvs") => core.json.encode(ctx.casts.search(body<Fresh>(request)?.fresh)),
+        (.Get, "tvs") => if daemon.devices.regular(request.viewer) { "{\"tvs\":[],\"casts\":[]}" } else { core.json.encode(ctx.casts.list()) },
+        (.Post, "tvs") => if daemon.devices.regular(request.viewer) { "{\"tvs\":[],\"casts\":[]}" } else { core.json.encode(ctx.casts.search(body<Fresh>(request)?.fresh)) },
         (.Post, "cast") => cast_start(ctx, body<CastStart>(request)?)?,
         (.Post, "cast/switch") => cast_switch(ctx, body<CastSwitch>(request)?)?,
         (.Post, "cast/control") => cast_control(ctx, body<CastControl>(request)?, body<core.CastAction>(request)?)?,
         (.Get, "titles") => titles_named(request)?,
         (.Get, "title") => title_page(ctx, request)?,
-        (.Post, "watched") => watched(ctx, body<Position>(request)?)?,
-        (.Post, "watched/forget") => forget(ctx, body<Forget>(request)?)?,
-        (.Post, "library") => shelve(ctx, body<Shelve>(request)?)?,
-        (.Get, "home") => core.json.encode(daemon.titles.home(ctx)?),
-        (.Post, "play") => core.json.encode(play(ctx, body<Play>(request)?)?),
+        (.Post, "watched") => watched(ctx, body<Position>(request)?, request.viewer)?,
+        (.Post, "watched/forget") => forget(ctx, body<Forget>(request)?, request.viewer)?,
+        (.Post, "library") => shelve(ctx, body<Shelve>(request)?, request.viewer)?,
+        (.Get, "home") => core.json.encode(daemon.titles.home_for(ctx, request.viewer)?),
+        (.Post, "play") => core.json.encode(play(ctx, body<Play>(request)?, request.viewer)?),
         (.Get, "version") => core.json.encode(Version { version: ctx.version.clone(), notice: ctx.news.line() }),
         (.Get, "media") => {
             let (id, file) = file_of(request)?
@@ -60,11 +76,30 @@ fn respond(ctx: daemon.Ctx, request: daemon.http.Request, route: str, asker: dae
             let (id, file) = file_of(request)?
             core.json.encode(FilePieces { pieces: ctx.pieces(id, file)? })
         }
-        (.Get, "jobs") => core.json.encode(Jobs { jobs: ctx.jobs([])? }),
-        (.Post, "files") => core.json.encode(ctx.files(target(body<Ref>(request)?.reference)?, daemon.METADATA_WAIT)?),
+        (.Get, "jobs") => core.json.encode(Jobs { jobs: ctx.devices.visible(request.viewer, ctx.jobs([])?)? }),
+        (.Get, "preferences") => core.json.encode(ctx.for_viewer(request.viewer)),
+        (.Post, "preferences") => {
+            let who = request.viewer ?? fail daemon.devices.inaccessible()
+            let p = body<core.Preferences>(request)?
+            ctx.devices.set_preferences(who, p)?
+            core.json.encode(p)
+        }
+        (.Post, "files") => core.json.encode(visible_files(ctx, request.viewer, body<Ref>(request)?.reference)?),
         (.Post, "pause" | "resume" | "remove") => {
             let asked = body<Refs>(request)?
             if asked.refs.is_empty() { fail core.Error.new(.Usage, "refs names no download") }
+            if daemon.devices.regular(request.viewer) {
+                if route != "remove" || asked.delete { fail core.Error.new(.LocalOnly, "physical jobs require administrator access") }
+                let who = request.viewer ?? fail daemon.devices.inaccessible()
+                let changes: Vec<core.Change> = []
+                for reference in asked.refs {
+                    let id = core.TorrentId.of_hex(reference) ?? fail daemon.devices.inaccessible()
+                    if ctx.devices.indices(who, id)?.is_empty() { fail daemon.devices.inaccessible() }
+                    changes.push(core.Change { id: id.hex(), name: .None, result: .Removed })
+                }
+                for change in changes { ctx.devices.release_job(who, core.TorrentId.of_hex(change.id) ?? fail daemon.devices.inaccessible())? }
+                return core.json.encode(Changes { changes })
+            }
             let changes = match route { "pause" => ctx.pause(asked.refs)?, "resume" => ctx.resume(asked.refs, false)?, _ => ctx.remove(asked.refs, asked.delete)? }
             core.json.encode(Changes { changes })
         }
@@ -118,7 +153,7 @@ fn body<T: core.Wire>(request: daemon.http.Request) -> T fails { core.Error } {
 fn required(request: daemon.http.Request, name: str) -> str fails { core.Error } { request.param(name) ?? fail core.Error.new(.Usage, "the request has no $name parameter") }
 
 /// The `id` and `file` parameters: a download and the index of one of its files.
-fn file_of(request: daemon.http.Request) -> (core.TorrentId, u32) fails { core.Error } {
+pub fn file_of(request: daemon.http.Request) -> (core.TorrentId, u32) fails { core.Error } {
     let text = required(request, "id")?
     let id = core.TorrentId.of_hex(text) ?? fail core.Error.new(.InvalidRef, "$text is not a download's full ID")
     let file = required(request, "file")?
@@ -164,7 +199,7 @@ fn daemon.http.Connection.failure(mut c: daemon.http.Connection, ctx: daemon.Ctx
 fn daemon.http.Connection.whole(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.Request, content_type: str, work: || -> Result<Vec<u8>, core.Error> from {}) -> bool
     needs { daemon.http.Serving } fails { daemon.http.Gone } {
     match c.during<Result<Vec<u8>, core.Error>>(ctx, work)? {
-        .Ok(bytes) => c.send(ctx, "200 OK", content_type, "Cache-Control: private, max-age=3600\r\n", bytes, request)?,
+        .Ok(bytes) => c.send(ctx, "200 OK", content_type, if request.viewer.is_some() { "Cache-Control: no-store\r\n" } else { "Cache-Control: private, max-age=3600\r\n" }, bytes, request)?,
         .Err(e) => c.failure(ctx, request, e)?,
     }
 }
@@ -195,6 +230,13 @@ fn results(mut c: daemon.http.Connection, ctx: daemon.Ctx, request: daemon.http.
     needs { daemon.http.Serving } fails { daemon.http.Gone } {
     c.begin(ctx, NDJSON, request)?
     let ordered = c.searching(ctx, query, { p => line(SearchLine.Update { result: core.SearchResult { releases: order(p.result.releases), ..p.result.clone() }, pending: p.pending.clone() }) })?
+    if ordered is .Ok(found) && request.viewer is .Some(who) {
+        if !who.user.admin() {
+            let shown = order(found.releases)
+            let offered = [r.clone() for r in found.releases if shown.any({ candidate => candidate.id == r.id })]
+            ctx.devices.offer_results(who, offered) ?? fail daemon.http.Gone {}
+        }
+    }
     let last: SearchLine = match ordered {
         .Ok(result) => .Done { result: core.SearchResult { releases: order(result.releases), ..result } },
         .Err(error) => .Error { error },
@@ -220,5 +262,5 @@ fn search_query(ctx: daemon.Ctx, request: daemon.http.Request) -> core.SearchQue
         .None => .None,
     }
     let limit = std.num.min<u16>(std.num.max<u16>(asked.limit ?? SEARCH_LIMIT, 1), MOST_RESULTS)
-    core.SearchQuery { category, limit, fresh: asked.fresh, profile: core.Profile { preferences: ctx.preferences() }, ..core.SearchQuery.new(text) }
+    core.SearchQuery { category, limit, fresh: asked.fresh, profile: core.Profile { preferences: ctx.for_viewer(request.viewer) }, ..core.SearchQuery.new(text) }
 }

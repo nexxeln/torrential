@@ -42,6 +42,24 @@ test "migrating backs up the old database first" {
     }
 }
 
+test "schema ten keeps old bookmarks with the original administrator" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("db")?
+        defer dir.close()?
+        let path = "${dir.path()}/state.db"
+        let steps = migrations()
+        steps.truncate(10)
+        let _ = connect_with(path, steps)?
+        let _ = run(path, "INSERT INTO users VALUES ('first','drew','admin',1,0)")?
+        let _ = run(path, "INSERT INTO library (title,kind,name,saved_at) VALUES ('tt0063350','film','Film',1)")?
+        let _ = Db.connect(path)?
+        assert run(path, "SELECT count(*) FROM original_admin WHERE user_id='first'")? == 1
+        assert run(path, "SELECT count(*) FROM library")? == 1
+        assert run(path, "SELECT count(*) FROM personal_library")? == 0
+        assert run(path, "SELECT count(*) FROM user_downloads")? == 0
+    }
+}
+
 test "a failed migration leaves the database as it was" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.r#test.TempDir.with_prefix("db")?
@@ -51,7 +69,7 @@ test "a failed migration leaves the database as it was" {
         let steps = migrations()
         steps.push("CREATE TABLE extra (a TEXT) STRICT;\nALTER TABLE nothing ADD COLUMN note TEXT;")
         assert (try connect_with(path, steps)) is .Err(_)
-        assert run(path, "PRAGMA user_version")? == 10
+        assert run(path, "PRAGMA user_version")? == 12
         assert run(path, "SELECT count(*) FROM sqlite_schema WHERE name = 'extra'")? == 0
     }
 }
@@ -65,9 +83,9 @@ test "a newer schema is refused" {
         let _ = run(path, "PRAGMA user_version = 99")?
         let e = refused(path)
         assert e.code == core.ErrorCode.StateCorrupt
-        assert e.message == "the state database $path is from a newer torrential (schema version 99; this version reads up to 10)"
+        assert e.message == "the state database $path is from a newer torrential (schema version 99; this version reads up to 12)"
         assert e.hint == Option.Some("install the newer torrential again")
-        let backup = "${dir.path()}/state.v10.bak"
+        let backup = "${dir.path()}/state.v12.bak"
         let text: [u8] = "the state before the update"
         std.sys.Fs.write(backup, text.to_vec())?
         assert refused(path).hint == Option.Some("install the newer torrential again, or stop it and replace $path with $backup, the state from before the update")

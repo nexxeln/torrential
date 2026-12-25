@@ -2,8 +2,9 @@
 
 A self-hosted fork of [Torrential](https://github.com/nexxeln/torrential) for a
 Linux seedbox. The development stack runs the existing player alongside Jellyfin.
-Web access is restricted to the linked administrator. Multi-user isolation
-and automatic library imports are [planned](PLAN.md).
+Web access requires an enabled local account linked by Jellyfin ID. Only the
+initial administrator is provisioned automatically. User administration and
+automatic library imports are [planned](PLAN.md).
 
 ## Local development
 
@@ -39,6 +40,7 @@ See the [manual authentication test guide](docs/auth-testing.md).
 | `make dev COMPOSE_PROFILES=prowlarr` | Also start Prowlarr, reachable internally at `http://prowlarr:9696` |
 | `make status` | Print the current URLs and storage path |
 | `make auth-test` | Test sign-in and session management in an isolated stack using the image built by `make dev` |
+| `make isolation-test` | Test two users sharing a download in a disposable stack using the image built by `make dev` |
 | `make logs` | Follow the service logs |
 | `make test` | Check the Blood packages and run application tests in Linux |
 | `make jellyfin-test` | Test authentication, permissions, media and revocation against a disposable Jellyfin |
