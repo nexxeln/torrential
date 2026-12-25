@@ -198,6 +198,6 @@ pub fn write_json<T: core.Wire>(path: str, value: T) needs { std.sys.Clock, std.
     let text: [u8] = core.json.encode(value)
     try {
         if daemon.files.parent(path) is .Some(dir) { if dir != "" { daemon.files.make_folders(dir, 0o777)? } }
-        daemon.files.write_atomic(path, text)?
+        daemon.files.write_note(path, text)?
     } catch { std.sys.IoError { kind, path: at } => daemon.log.lost("write $path", daemon.files.why(std.sys.IoError { kind, path: at })) }
 }

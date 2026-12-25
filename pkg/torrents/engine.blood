@@ -641,7 +641,7 @@ fn Keeper.save_dht_state(mut k: Keeper) needs { std.sys.Clock, std.sys.Stdio, st
         .Ok(all) => {
             let nodes: Result<btorrent.SessionState, btorrent.Fault> = try btorrent.SessionState.read(all, NODES)
             match nodes {
-                .Ok(state) => match (try daemon.files.write_atomic(path, state.write(NODES))) { .Ok(_) => .None, .Err(e) => .Some(daemon.files.why(e)) },
+                .Ok(state) => match (try daemon.files.write_note(path, state.write(NODES))) { .Ok(_) => .None, .Err(e) => .Some(daemon.files.why(e)) },
                 .Err(f) => .Some(unreadable_state(f).line()),
             }
         },

@@ -130,6 +130,35 @@ test "a file is written whole, keeps its permissions, and a private one is for i
     }
 }
 
+fn write_flushed(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o644)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, std.bytes.of_str(text))?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+/// What a file holds that was saved just before the power went off. Each choice is what the disk does with one thing that was
+/// not flushed: 0 loses it, 1 keeps it.
+fn saved_then_power_off(choices: Vec<u64>) -> str needs { std.sys.Process, std.os.Libc } {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/etc") ?? ()
+        write_flushed("/etc/config.yaml", "old") ?? return "no old file"
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/etc")) ?? ()
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/")) ?? ()
+        // The simulated disk has no permissions to keep.
+        daemon.files.replace("/etc/config.yaml", std.bytes.of_str("new"), .None) ?? return "not saved"
+        let t = std.Tape.replaying_strict(choices)
+        std.sim.Disk.crash_from(mut t)
+        std.sys.Fs.read_text("/etc/config.yaml") ?? "missing"
+    }
+}
+
+test "a saved file outlasts a power cut" {
+    provide { std.sys.SystemProcess, std.os.Libc } {
+        for n in 0..64u64 { assert saved_then_power_off([if i < 6 { (n >> i) & 1 } else { 1 } for i in 0..40u64]) == "new" }
+    }
+}
+
 test "a program that is not one is described as the system does" {
     if !(std.os.target() is .Windows) { assert daemon.files.why(std.sys.io_of(8, "mpv")) == "Exec format error (os error 8)" }
 }

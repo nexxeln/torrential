@@ -159,21 +159,33 @@ pub fn Writes.failed(w: Writes, path: str, denied: bool, why: str) -> core.Error
     }
 }
 
-/// Writes `bytes` to `path` whole, with the permissions of the file it replaces.
+/// Writes `bytes` to `path` whole, with the permissions of the file it replaces. Once it returns, they outlast a power cut.
 pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
-    let kept: Option<u32> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode.to_u32() & 0o7777) } catch { _ => .None }
-    replace(path, bytes, kept)?
+    replace(path, bytes, mode_of(path))?
 }
 
-/// Writes `bytes` to `path` whole, so that only this user can read it.
+/// The same without waiting for the disk, for a note torrential can do without: after a power cut `path` may be the file from
+/// before, empty or not there.
+pub fn write_note(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let partial = temporary(path)
+    errdefer discard(partial)
+    std.sys.Fs.close(fill(partial, bytes, mode_of(path))?)?
+    std.sys.Fs.rename(partial, path)?
+}
+
+fn mode_of(path: str) -> Option<u32> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode.to_u32() & 0o7777) } catch { _ => .None }
+}
+
+/// Writes `bytes` to `path` whole, so that only this user can read it. Once it returns, they outlast a power cut.
 pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process, std.os.Libc, host.Calls } fails { std.sys.IoError } {
     if std.os.target() is .Windows {
         // The file is its owner's alone before anything is in it.
         let partial = temporary(path)
         errdefer discard(partial)
-        fill(partial, [], .None)?
+        std.sys.Fs.close(fill(partial, [], .None)?)?
         host.owner_only(partial)?
-        fill(partial, bytes, .None)?
+        fill_and_flush(partial, bytes, .None)?
         std.sys.Fs.rename(partial, path)?
     } else { replace(path, bytes, .Some(0o600))? }
 }
@@ -181,16 +193,43 @@ pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process
 fn replace(path: str, bytes: [u8], mode: Option<u32>) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     let partial = temporary(path)
     errdefer discard(partial)
-    fill(partial, bytes, mode)?
+    fill_and_flush(partial, bytes, mode)?
     std.sys.Fs.rename(partial, path)?
+    flush_folder(path)?
 }
 
-fn fill(path: str, bytes: [u8], mode: Option<u32>) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode ?? 0o666)?
+fn fill_and_flush(path: str, bytes: [u8], mode: Option<u32>) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let file = fill(path, bytes, mode)?
     defer std.sys.Fs.close_quiet(move file)
+    flush(file)?
+}
+
+/// Waits until what was written to `file` is on the disk. A file system that cannot say so writes it in its own time.
+pub fn flush(file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.sync(file, .Stable)? } catch { e => if !cannot_flush(e) { fail e } }
+}
+
+/// The same for the names in the folder that holds `path`, so that a file made or renamed there keeps its name. Windows has no
+/// such call, and a folder this user may write to but not read cannot be flushed.
+pub fn flush_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return }
+    let folder = match parent(path) { .Some(up) => if up == "" { "." } else { up }, .None => "." }
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? } catch { e => if !(cannot_flush(e) || e.kind is .Denied) { fail e } }
+}
+
+fn cannot_flush(e: std.sys.IoError) -> bool {
+    for code in [std.os.EINVAL, std.os.ENOTSUP, std.os.ENOSYS] { if e.kind == std.sys.io_of(code, "").kind { return true } }
+    false
+}
+
+/// Opens `path` as an empty file with the permission bits `mode`, and writes `bytes` to it.
+fn fill(path: str, bytes: [u8], mode: Option<u32>) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode ?? 0o666)?
+    errdefer std.sys.Fs.close_quiet(move file)
     // The umask may have narrowed the mode asked for.
     if mode is .Some(m) && !(std.os.target() is .Windows) { try { std.os.fchmod(file.borrow().raw_fd(), m)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) } }
     std.sys.Fs.write_all(file, bytes)?
+    file
 }
 
 /// Removes the file at `path`. A file that is not there is already removed.
@@ -209,7 +248,10 @@ pub fn sha256(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
 
 /// Makes the folder at `path` and every one above it that is not there, with the permission bits `mode`.
 pub fn make_folders(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
-    try { std.sys.Fs.create_dir_mode(path, mode)? } catch {
+    try {
+        std.sys.Fs.create_dir_mode(path, mode)?
+        flush_folder(path)?
+    } catch {
         std.sys.IoError { kind: .Exists, .. } => if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind != std.sys.FileKind.Dir { fail std.sys.io(.Exists, path) },
         std.sys.IoError { kind: .NotFound, .. } => {
             match parent(path) { .Some(up) => if up == "" { fail std.sys.io(.NotFound, path) } else { make_folders(up, mode)? }, .None => fail std.sys.io(.NotFound, path) }

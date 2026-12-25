@@ -44,7 +44,7 @@ fn update_notice(paths: daemon.Paths, env: daemon.Env, to: daemon.update.Audienc
     let file = to.notice_file(paths)
     let last: Option<i64> = match daemon.files.text(file) { .Some(text) => try std.num.parse_i64(core.text.trim(text)), .None => .None }
     if !daemon.update.due(last, now) { return .None }
-    let _ = try daemon.files.write_atomic(file, "$now")
+    let _ = try daemon.files.write_note(file, "$now")
     .Some(to.out(env.version(), latest))
 }
 
