@@ -138,9 +138,41 @@ test "a part file with a sign of a power cut does not count from where it was la
             let path = "${dir.path()}/film.mkv.part"
             std.sys.Fs.write(path, [if i >= from && i < to { 0 } else { 7 } for i in 0..len])?
             let file = std.sys.Fs.open(path, .ReadWriteCreate)?
-            let said = try sound(file, len)
+            let said = try sound(file, len - std.num.min<u64>(len, UNFLUSHED), len)
             std.sys.Fs.close(move file)?
             assert said? == kept
         }
+    }
+}
+
+/// A film whose first megabyte has a block of zeros of its own, as many MKV files do.
+fn film_with_zeros() -> Vec<u8> { [if i >= 5000 && i < 9096 { 0 } else { (i % 251).to_u8() + 1 } for i in 0..3_000_000u64] }
+
+test "a pull stopped in a film with zeros of its own goes on from its note, not from the start" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("noted")?
+        defer dir.close()?
+        let path = "${dir.path()}/film.mkv.part"
+        let note = "$path.flushed"
+        std.sys.Fs.write(path, film_with_zeros()[..2_000_000].to_vec())?
+        // What the note says, and where the pull goes on from.
+        let cases: Vec<(Option<str>, u64, bool)> = [(.None, 0, false), (.Some(""), 0, true), (.Some("1500000"), 2_000_000, true), (.Some("4000"), 4000, true), (.Some("2500000"), 0, true)]
+        for (said, from, noted) in cases {
+            if said is .Some(text) { daemon.files.write_atomic(note, text)? }
+            let safe = Safe.read(note, 2_000_000)
+            assert safe.noted == noted
+            let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+            let went = try sound(file, safe.len, 2_000_000)
+            std.sys.Fs.close(move file)?
+            assert went? == from
+        }
+        let safe = Safe.read(note, 2_000_000)
+        safe.lower(1000)?
+        assert std.sys.Fs.read_text(note)? == "0"
+        let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+        let settled: Result<(), std.sys.IoError> = try safe.settle(file, 2_000_000)
+        std.sys.Fs.close(move file)?
+        settled?
+        assert Safe.read(note, 2_000_000).len == 2_000_000
     }
 }
