@@ -6,6 +6,8 @@ namespace cli.client
 const READ_WITHIN: u64 = 30 * SECOND
 /// Cut transfers in a row with nothing received, after which a pull gives up until it runs again.
 const TRIES: u32 = 4
+/// How often a pull opens a part file that is gone by the time it is locked.
+const OPENS: u32 = 5
 /// How much of a part file may wait to be written to the disk, and for how long, and so how much of its end a power cut can damage.
 const UNFLUSHED: u64 = 64 << 20
 const FLUSH_AFTER: u64 = SECOND
@@ -29,6 +31,7 @@ pub fn pull_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env, cwd
     let conn = remote(from, env)?
     let job = finished_job(conn, m.text("reference") ?? "")?
     let listing = file_list(conn, .Prefix(job.id.hex()))?
+    let names = [f.path.clone() for f in listing.files]
     listing.files = [f.clone() for f in listing.files if f.selected]
     let globs = m.texts("files")
     if !globs.is_empty() { let _ = keep_matching(mut listing, globs)? }
@@ -40,24 +43,44 @@ pub fn pull_run(m: cli.args.Matches, mode: cli.output.Mode, env: daemon.Env, cwd
     let total: u64 = 0
     for f in listing.files { total += f.size }
     let bar = cli.output.Transfer.new(mode == .Human, total)
-    let copied: Result<Vec<Pulled>, core.Error> = try { pull_files(from, job.id, listing.files, dir, name, mut bar)? }
+    let copied: Result<Vec<Pulled>, core.Error> = try { pull_files(from, job.id, listing.files, names, dir, name, mut bar)? }
     bar.finish()
     let pulled = copied?
     cli.output.emit(mode, pulled_doc(pulled, from.address), cli.output.typed("pull", PulledFiles { id: job.id.hex(), files: pulled }))
 }
 
-fn pull_files(from: Remote, id: core.TorrentId, files: Vec<core.TorrentFile>, dir: str, name: str, mut bar: cli.output.Transfer) -> Vec<Pulled>
+/// Pulls `files` of a download whose torrent has `names`.
+fn pull_files(from: Remote, id: core.TorrentId, files: Vec<core.TorrentFile>, names: Vec<str>, dir: str, name: str, mut bar: cli.output.Transfer) -> Vec<Pulled>
     needs { std.sys.Host, std.os.Libc } fails { core.Error } {
     let pulled: Vec<Pulled> = []
+    let taken = places(dir, name, names)
     for f in files {
         let path = match inside(dir, name, f.path) {
             .Some(path) => path,
             .None => fail core.Error.new(.InvalidTorrent, "the engine named a file outside the download: ${f.path}"),
         }
-        let resumed_at = copy(from, daemon.wire.file_route(id, f.index, f.path), f.size, path, mut bar)?
+        let resumed_at = copy(from, daemon.wire.file_route(id, f.index, f.path), f.size, path, mut bar, part_ending(taken, path))?
         pulled.push(Pulled { path, size: f.size, resumed_at })
     }
     pulled
+}
+
+/// Where the files `names` of the download `name` go in `dir`, and their folders, as a disk compares them that takes `A` for `a`.
+fn places(dir: str, name: str, names: Vec<str>) -> std.Set<str> {
+    let taken: std.Set<str> = std.Set.new()
+    for n in names {
+        let at = inside(dir, name, n) ?? ""
+        while at != "" && taken.insert(std.text.ascii_lower_str(at)) { at = daemon.files.parent(at) ?? "" }
+    }
+    taken
+}
+
+/// What the part file of `path` has after its name. A torrent can have a file of its own called `path.part`, and then it is
+/// `.part1` or higher. It goes by the whole torrent, so that every pull of the file finds the same one.
+fn part_ending(taken: std.Set<str>, path: str) -> str {
+    let (ending, n): (str, u64) = (".part", 0)
+    while taken.contains(std.text.ascii_lower_str("$path$ending")) || taken.contains(std.text.ascii_lower_str("$path$ending.flushed")) { n += 1; ending = ".part$n" }
+    ending
 }
 
 /// The download `reference` names, once it is done.
@@ -96,23 +119,59 @@ fn plain_parts(text: str) -> Option<Vec<str>> {
 
 fn unwritten(e: std.sys.IoError, what: str) -> core.Error { core.Error.new(.StorageError, "cannot write $what: ${daemon.files.why(e)}") }
 
-/// Copies the `size` bytes of the file at `route` to `path` through `path.part`, going on from what an earlier pull left
-/// there, and returns how much that was. A file already at `path` at its full size stays as it is. A pull holds `path.part`
-/// locked until it is renamed, and another pull of the same file meanwhile is refused. Once this returns, the file outlasts a
-/// power cut.
-fn copy(from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Transfer) -> u64 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
-    let there: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
-    if there is .Some(found) {
-        if found.len == size { bar.advance(size); return size }
-        fail core.Error.new(.PathConflict, "$path is there already, at another size").hinted("move it away, then pull again")
-    }
-    let part = "$path.part"
+/// Copies the `size` bytes of the file at `route` to `path` through its part file, `path` with `ending`, going on from what an
+/// earlier pull left there, and returns how much that was. A file already at `path` at its full size stays as it is. A pull
+/// holds the part file locked until it is renamed, and another pull of the same file meanwhile is refused. Once this returns,
+/// the file outlasts a power cut.
+fn copy(from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Transfer, ending: str = ".part") -> u64 needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    if is_there(path, size)? { bar.advance(size); return size }
+    let part = "$path$ending"
     if daemon.files.parent(part) is .Some(up) { try { daemon.files.make_folders(up, 0o777)? } catch { e => fail unwritten(e, up) } }
+    for _ in 0..OPENS {
+        if copy_opened(from, route, size, path, mut bar, ending)? is .Some(resumed_at) { return resumed_at }
+    }
+    fail swapped(part)
+}
+
+/// `copy` through the part file as it is now. None when that was renamed or deleted before it was locked, so that another try is due.
+fn copy_opened(from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Transfer, ending: str) -> Option<u64> needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    let part = "$path$ending"
     let out = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .ReadWriteCreate, 0o666)? } catch { e => fail unwritten(e, part) }
     defer std.sys.Fs.close_quiet(move out)
     try { std.sys.Fs.lock(out, .ExclusiveNonBlocking)? } catch {
         e => fail if e.kind is .WouldBlock { core.Error.new(.PathConflict, "another torrential pull is copying $path now").hinted("wait for that pull to finish") } else { unwritten(e, part) }
     }
+    copy_locked(out, from, route, size, path, mut bar, ending)?
+}
+
+/// Whether `part` still names a file as long as `out`. Without that, `out` may be a finished film that has another name by now.
+fn is_named(out: std.os.Fd, part: str) -> bool needs { std.sys.Fs } fails { core.Error } {
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(part))
+    match there { .Some(found) => found.len == length(out, part)?, .None => false }
+}
+
+fn swapped(part: str) -> core.Error { core.Error.new(.PathConflict, "$part was moved or deleted during the pull").hinted("run torrential pull again") }
+
+/// Whether the whole file is at `path` already. One of another size there is refused.
+fn is_there(path: str, size: u64) -> bool needs { std.sys.Fs } fails { core.Error } {
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match there {
+        .Some(found) if found.len == size => true,
+        .Some(_) => fail core.Error.new(.PathConflict, "$path is there already, at another size").hinted("move it away, then pull again"),
+        .None => false,
+    }
+}
+
+/// Goes on with `copy` once `out`, opened as the part file, is locked. None when that is not its name any more.
+fn copy_locked(out: std.os.Fd, from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Transfer, ending: str = ".part") -> Option<u64> needs { std.sys.Host, std.os.Libc } fails { core.Error } {
+    let part = "$path$ending"
+    // Another pull may have finished between the open and the lock. `out` is then that finished file, or a new and empty one.
+    if is_there(path, size)? {
+        if length(out, part)? == 0 && is_named(out, part)? { let _ = try std.sys.Fs.remove(part) }
+        bar.advance(size)
+        return .Some(size)
+    }
+    if !is_named(out, part)? { return .None }
     let left = length(out, part)?
     let safe = Safe.read("$part.flushed", left)
     let resumed_at = if left > size { size } else { safe.len }
@@ -134,14 +193,17 @@ fn copy(from: Remote, route: str, size: u64, path: str, mut bar: cli.output.Tran
         }
         std.sys.Clock.sleep(std.time.Duration { ns: ((500 << idle.to_u64()) * MS).to_i64() })
     }
-    // Renamed while still locked, so a pull that opens `path.part` just before never finds it whole and unlocked.
+    // Renamed while still locked, so a pull that opens the part file just before never finds it whole and unlocked.
     try {
         safe.flush(out)?
         if safe.noted { daemon.files.remove(safe.note)? }
+    } catch { e => fail unwritten(e, path) }
+    if !is_named(out, part)? { fail swapped(part) }
+    try {
         std.sys.Fs.rename(part, path)?
         daemon.files.flush_folder(path)?
     } catch { e => fail unwritten(e, path) }
-    resumed_at
+    .Some(resumed_at)
 }
 
 /// How much of a part file is surely on the disk. The file `note` says so, and a pull goes on from there: what came after it may

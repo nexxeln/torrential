@@ -239,7 +239,7 @@ test "a web seed that redirects a file adds the folder it redirects to" {
         let found = (the(site.seeds(search, "Big Set", .Some(DISC), ["${site.base()}/download/", "/7/items/"]))?)?
         assert found == ["${site.base()}/0/items/"]
         let heads: Vec<str> = site.heard.with { mut heard => heard.clone() }
-        assert heads[0].starts_with("GET /download/Big%20Set/disc%201.mkv HTTP/1.1\r\nrange: bytes=0-0\r\naccept: */*\r\nuser-agent: torrential/0.9.1\r\naccept-encoding: gzip,br\r\n")
+        assert heads[0].starts_with("GET /download/Big%20Set/disc%201.mkv HTTP/1.1\r\nrange: bytes=0-0\r\naccept: */*\r\nuser-agent: torrential/0.9.2\r\naccept-encoding: gzip,br\r\n")
     }
 }
 

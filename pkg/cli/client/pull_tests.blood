@@ -87,6 +87,135 @@ test "a pull that was killed goes on from the part file it left" {
     }
 }
 
+test "a pull that gets the lock only after another has finished leaves the film alone" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        let path = "${dir.path()}/Sintel.mkv"
+        // Nobody listens there, so whatever it cut off would stay away.
+        let from = Remote { address: daemon.wire.Address.local(1), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
+        for opened_before in [true, false] {
+            std.sys.Fs.write("$path.part", film_bytes())?
+            if !opened_before { std.sys.Fs.rename("$path.part", path)? }
+            let out = std.sys.Fs.open("$path.part", .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move out)
+            if opened_before { std.sys.Fs.rename("$path.part", path)? }
+            let bar = cli.output.Transfer.new(false, 3_000_000)
+            let copied: Result<Option<u64>, core.Error> = try { copy_locked(out, from, "/9b52/0/Sintel.mkv", 3_000_000, path, mut bar)? }
+            assert copied is .Ok(.Some(n)) && n == 3_000_000
+            assert std.sys.Fs.read(path)? == film_bytes() && !std.sys.Fs.exists("$path.part")?
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+test "a pull whose part file got another name before the lock leaves that file alone" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        let path = "${dir.path()}/Sintel.mkv"
+        let from = Remote { address: daemon.wire.Address.local(1), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
+        // Another pull finished the film and someone moved it away, and maybe a third pull has begun a new part file.
+        for begun in [false, true] {
+            std.sys.Fs.write("$path.part", film_bytes())?
+            let out = std.sys.Fs.open("$path.part", .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move out)
+            std.sys.Fs.rename("$path.part", "$path.moved")?
+            if begun { std.sys.Fs.write("$path.part", [7u8, 7])? }
+            let bar = cli.output.Transfer.new(false, 3_000_000)
+            let copied: Result<Option<u64>, core.Error> = try { copy_locked(out, from, "/9b52/0/Sintel.mkv", 3_000_000, path, mut bar)? }
+            assert copied is .Ok(.None)
+            assert std.sys.Fs.read("$path.moved")? == film_bytes() && std.sys.Fs.exists("$path.part")? == begun
+        }
+    }
+}
+
+test "a pull that comes after an empty file was finished leaves no part file" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        let path = "${dir.path()}/empty.srt"
+        let from = Remote { address: daemon.wire.Address.local(1), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
+        std.sys.Fs.write(path, [])?
+        let out = std.sys.Fs.open("$path.part", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move out)
+        let bar = cli.output.Transfer.new(false, 0)
+        let copied: Result<Option<u64>, core.Error> = try { copy_locked(out, from, "/9b52/0/empty.srt", 0, path, mut bar)? }
+        assert copied is .Ok(.Some(n)) && n == 0
+        assert !std.sys.Fs.exists("$path.part")?
+    }
+}
+
+test "a part file has a name that no file or folder of the torrent has" {
+    let cases: Vec<(Vec<str>, str)> = [
+        (["x"], ".part"), (["x", "y.part"], ".part"), (["x.part", "x"], ".part1"), (["x", "X.Part"], ".part1"),
+        (["x", "x.part/notes.txt"], ".part1"), (["x", "x.part.flushed"], ".part1"), (["x", "x.part", "x.part1"], ".part2"), (["../x.part", "x"], ".part"),
+    ]
+    for c in cases { assert part_ending(places("/home/ada/Downloads", "set", c.0), "/home/ada/Downloads/set/x") == c.1 }
+}
+
+test "a pull keeps a file of the torrent that is called like the part file of another" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let orders: Vec<Vec<str>> = [["Sintel.mkv.part", "Sintel.mkv"], ["Sintel.mkv", "Sintel.mkv.part"]]
+        for names in orders {
+            let dir = std.r#test.TempDir.with_prefix("pull")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
+            let from = Remote { address: daemon.wire.Address.local(std.sys.Net.local_port(listener) ?? 0), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
+            let files = [core.TorrentFile { index: n.to_u32(), path: names[n].clone(), size: 3_000_000, selected: true, verified: 3_000_000 } for n in 0..2u64]
+            let bar = cli.output.Transfer.new(false, 6_000_000)
+            let resumed = scope {
+                // One answer after another, each of the whole film.
+                let server = fork { [core.text.join(serve_film(listener, .None) ?? ["failed"], ",") for _ in 0..2u64] }
+                let got: Result<Vec<Pulled>, core.Error> = try { pull_files(from, core.TorrentId.parse(std.text.repeat("9b", 20))?, files, names, dir.path(), "set", mut bar)? }
+                let asked = server.join_ok()
+                assert asked == ["-", "-"]
+                match got { .Ok(p) => [f.resumed_at for f in p], .Err(_) => [] }
+            }
+            std.sys.Net.close(move listener)?
+            assert resumed == [0, 0]
+            for n in names { assert std.sys.Fs.read("${dir.path()}/set/$n")? == film_bytes() }
+        }
+    }
+}
+
+test "a pull whose empty part file is a finished file of the torrent by now leaves that alone" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        let path = "${dir.path()}/Sintel.mkv"
+        let from = Remote { address: daemon.wire.Address.local(1), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
+        let out = std.sys.Fs.open("$path.part", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move out)
+        std.sys.Fs.rename("$path.part", "$path.old")?
+        std.sys.Fs.write(path, film_bytes())?
+        std.sys.Fs.write("$path.part", [7u8, 7])?
+        let bar = cli.output.Transfer.new(false, 3_000_000)
+        let copied: Result<Option<u64>, core.Error> = try { copy_locked(out, from, "/9b52/0/Sintel.mkv", 3_000_000, path, mut bar)? }
+        assert copied is .Ok(.Some(n)) && n == 3_000_000
+        assert std.sys.Fs.read("$path.part")? == [7u8, 7]
+    }
+}
+
+test "a pull of a file that is there leaves another file of the torrent alone that is called like its part file" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        let path = "${dir.path()}/Sintel.mkv"
+        let from = Remote { address: daemon.wire.Address.local(1), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
+        for size in [0u64, 3_000_000] {
+            std.sys.Fs.write(path, film_bytes()[..size].to_vec())?
+            std.sys.Fs.write("$path.part", [7u8, 7])?
+            let out = std.sys.Fs.open("$path.part", .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move out)
+            let bar = cli.output.Transfer.new(false, size)
+            let copied: Result<Option<u64>, core.Error> = try { copy_locked(out, from, "/9b52/0/Sintel.mkv", size, path, mut bar)? }
+            assert copied is .Ok(.Some(n)) && n == size
+            assert std.sys.Fs.read("$path.part")? == [7u8, 7]
+        }
+    }
+}
+
 test "a pull starts over from a small part file whose note is missing or unreadable" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("pull")?

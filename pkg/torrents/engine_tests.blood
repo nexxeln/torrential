@@ -303,6 +303,35 @@ test "without a selection nothing downloads until files are selected" {
     }
 }
 
+test "a file selected later comes although the resume data skips its pieces, as that of 0.8.1 does" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
+        housed({ root =>
+            let f = fixture("$root/seed", "later", three(), .V1)
+            seeded(f, [], { peer =>
+                let saved: Vec<Vec<u8>> = []
+                started("$root/state", [peer], { mut k =>
+                    k.does(.Add(f.order("$root/dl", [true, false, false])))
+                    let _ = k.until({ e => is_finished(e) })
+                    k.settle(f.id)
+                    k.does(.SaveResume(f.id))
+                    for e in k.until({ e => is_resume(e) }) { if e is .ResumeData { data, .. } { saved.push(data.clone()) } }
+                })
+                let old = match (try btorrent.AddTorrent.from_resume_data(saved[0])) { .Ok(p) => p, .Err(_) => { expect(false); return } }
+                old.piece_priorities = [if old.have_pieces is .Some(b) && b.has(n) { btorrent.Priority.NORMAL } else { btorrent.Priority.SKIP } for n in 0..200u64]
+                started("$root/state", [peer], { mut k =>
+                    // A finished download has left the engine, so it comes back with the new selection.
+                    let t = f.order("$root/dl", [true, true, true])
+                    t.resume_data = .Some(old.to_resume_data())
+                    k.does(.Add(t))
+                    let _ = k.until({ e => is_finished(e) })
+                    k.settle(f.id)
+                    expect(f.intact("$root/dl", 0) && f.intact("$root/dl", 1) && f.intact("$root/dl", 2))
+                })
+            })
+        })?
+    }
+}
+
 test "a torrent added paused waits for resume" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
