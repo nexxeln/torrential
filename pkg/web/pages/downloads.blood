@@ -220,10 +220,7 @@ fn downloads_view(a: App) -> web.dom.Node needs { Page } {
     div("mx-auto flex min-h-dvh max-w-4xl flex-col px-page pb-16", [
         header(a, .Downloads),
         box("main", "flex flex-col gap-2 pt-[min(8vh,--spacing(16))]", [
-            div("flex items-baseline justify-between gap-4", [
-                say("h1", "text-lg font-medium text-ink", "Downloads"),
-                say("p", "text-sm text-pencil", "Removing a play deletes it. A download in your own folder asks first."),
-            ]),
+            say("h1", "text-lg font-medium text-ink", "Downloads"),
             match a.downloads.problem { .Some(error) => complaint(error, "text-sm text-pretty text-error"), .None => none() },
             match a.downloads.notice { .Some(said) => el("p", "text-sm text-pretty text-pencil", [set("role", "status")], [txt(said)]), .None => none() },
             if a.jobs.all.is_empty() {
