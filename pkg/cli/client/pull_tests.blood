@@ -87,6 +87,22 @@ test "a pull that was killed goes on from the part file it left" {
     }
 }
 
+test "a pull removes what one that was killed left of writing its note, and nothing else" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pull")?
+        defer dir.close()?
+        let others = [".Sintel.mkv.part.flushed.partial", ".Sintel.mkv.part.flushed.7a.partial", ".Sintel.mkv.part.77.partial", ".Tears.mkv.part.flushed.77.partial", "Sintel.mkv.part.flushed.77.partial"]
+        for name in others { std.sys.Fs.write("${dir.path()}/$name", [7u8])? }
+        std.sys.Fs.write("${dir.path()}/Sintel.mkv.part", film_bytes()[..700_000].to_vec())?
+        std.sys.Fs.write("${dir.path()}/Sintel.mkv.part.flushed", std.bytes.of_str("700000"))?
+        std.sys.Fs.write("${dir.path()}/.Sintel.mkv.part.flushed.77.partial", [])?
+        std.sys.Fs.write("${dir.path()}/.Sintel.mkv.part.flushed.28446.partial", std.bytes.of_str("7000"))?
+        assert pulled("${dir.path()}/Sintel.mkv", .None)? == "700000 700000- true false"
+        for name in others { assert std.sys.Fs.exists("${dir.path()}/$name")? }
+        assert std.sys.Fs.list(dir.path())?.len() == others.len() + 1
+    }
+}
+
 test "a pull that gets the lock only after another has finished leaves the film alone" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("pull")?
@@ -149,7 +165,8 @@ test "a pull that comes after an empty file was finished leaves no part file" {
 test "a part file has a name that no file or folder of the torrent has" {
     let cases: Vec<(Vec<str>, str)> = [
         (["x"], ".part"), (["x", "y.part"], ".part"), (["x.part", "x"], ".part1"), (["x", "X.Part"], ".part1"),
-        (["x", "x.part/notes.txt"], ".part1"), (["x", "x.part.flushed"], ".part1"), (["x", "x.part", "x.part1"], ".part2"), (["../x.part", "x"], ".part"),
+        (["x", "x.part/notes.txt"], ".part1"), (["x", "x.part.flushed"], ".part1"), (["x", "x.part", "x.part1"], ".part2"),
+        (["x", ".x.part.flushed.77.partial"], ".part1"), ([".X.Part.Flushed.77.Partial", "x"], ".part1"), (["x", ".x.part.flushed.7a.partial"], ".part"), (["../x.part", "x"], ".part"),
     ]
     for c in cases { assert part_ending(places("/home/ada/Downloads", "set", c.0), "/home/ada/Downloads/set/x") == c.1 }
 }
@@ -239,6 +256,8 @@ test "a second pull of a file another pull is copying is refused, and leaves its
         let begun = film_bytes()[..700_000].to_vec()
         std.sys.Fs.write("$path.part", begun.clone())?
         std.sys.Fs.write("$path.part.flushed", std.bytes.of_str("700000"))?
+        let writing = "${dir.path()}/.Sintel.mkv.part.flushed.77.partial"
+        std.sys.Fs.write(writing, std.bytes.of_str("7000"))?
         let first = std.sys.Fs.open("$path.part", .ReadWriteCreate)?
         let held: Result<(), std.sys.IoError> = try std.sys.Fs.lock(first, .ExclusiveNonBlocking)
         let from = Remote { address: daemon.wire.Address.local(1), token: std.text.repeat("ab", 32), device: "3f9a0c2e" }
@@ -250,7 +269,7 @@ test "a second pull of a file another pull is copying is refused, and leaves its
             .Ok(_) => assert false,
             .Err(e) => assert e.code == .PathConflict && e.message == "another torrential pull is copying $path now",
         }
-        assert std.sys.Fs.read("$path.part")? == begun
+        assert std.sys.Fs.read("$path.part")? == begun && std.sys.Fs.exists(writing)?
         assert !std.sys.Fs.exists(path)?
         assert pulled(path, .None)? == "700000 700000- true false"
     }

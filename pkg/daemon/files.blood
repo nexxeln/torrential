@@ -244,6 +244,22 @@ pub fn temporary(path: str) -> str needs { std.sys.Process } {
     join(parent(path) ?? "", ".$last.${std.sys.Process.pid()}.partial")
 }
 
+/// The path that a file at `path` is a `temporary` of, by any process. None when its name is not of that form.
+pub fn temporary_of(path: str) -> Option<str> {
+    let (rest, last) = core.text.rsplit_once(core.text.after(name(path)?, ".")?, ".")?
+    let (of, pid) = core.text.rsplit_once(rest, ".")?
+    if last == "partial" && of != "" && pid != "" && core.text.is_digits(pid) { .Some(join(parent(path) ?? "", of)) } else { .None }
+}
+
+/// Removes what processes that were killed while they wrote `path` left beside it. Only for a caller that knows nobody writes it now.
+pub fn remove_temporaries(path: str) needs { std.sys.Fs } {
+    let folder = parent(path) ?? ""
+    for entry in std.sys.Fs.list(if folder == "" { "." } else { folder }) ?? [] {
+        let at = join(folder, entry.name)
+        if temporary_of(at) is .Some(of) && of == path { discard(at) }
+    }
+}
+
 pub fn sha256(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
 
 /// Makes the folder at `path` and every one above it that is not there, with the permission bits `mode`.
