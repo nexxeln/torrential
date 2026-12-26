@@ -218,10 +218,20 @@ if (login) {
   byId("login").hidden = false;
 } else {
   document.title = "Account · Drewh Movies";
+  // The shared login page cannot request authenticated app assets.
+  const styles = document.createElement("link");
+  styles.rel = "stylesheet";
+  styles.href = "/assets/app.css";
+  document.head.append(styles);
+  document.body.className = "account-page font-sans antialiased";
+  document.querySelector("main").className = "mx-auto flex min-h-dvh max-w-4xl flex-col px-page pb-16";
+  for (const link of byId("navigation").children) {
+    link.className = "rounded-lg px-2.5 py-1.5 text-sm font-medium text-soft hover:bg-white/5 hover:text-ink aria-[current=page]:text-ink pointer-coarse:py-3";
+  }
   api("me").then(user => {
     byId("name").textContent = user.username;
     byId("role").textContent = user.role === "admin" ? "Administrator" : "Member";
-    byId("account").hidden = byId("logout").hidden = false;
+    byId("account").hidden = byId("navigation").hidden = false;
     if (user.role === "admin") {
       byId("admin").hidden = false;
       manage().catch(error => notice(error.message));

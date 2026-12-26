@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#14120f">
   <title>Sign in · Drewh Movies</title>
   <link rel="stylesheet" href="/account.css">
@@ -10,7 +10,15 @@
 </head>
 <body>
 <main>
-  <header><a href="/">Drewh Movies</a><button id="logout" hidden>Sign out</button></header>
+  <header class="flex flex-wrap items-center justify-between gap-x-2 py-4 pointer-coarse:py-2">
+    <a class="rounded-lg text-base font-semibold tracking-tight text-ink pointer-coarse:py-2.5" href="/">Drewh Movies</a>
+    <nav id="navigation" hidden aria-label="Main" class="-mr-2.5 flex shrink-0 items-center gap-1">
+      <a href="/">Search</a>
+      <a href="/downloads">Downloads</a>
+      <a href="/library">Library</a>
+      <a href="/account" aria-current="page">Account</a>
+    </nav>
+  </header>
   <section id="login" hidden>
     <h1>Sign in</h1>
     <p>Use your linked Jellyfin account.</p>
@@ -20,9 +28,14 @@
       <button class="primary">Sign in</button>
     </form>
   </section>
-  <section id="account" hidden>
-    <h1 id="name"></h1>
-    <p><span id="role"></span> · <a href="/">Back to movies</a></p>
+  <section id="account" hidden class="pt-[min(8vh,--spacing(16))]">
+    <div class="flex items-center justify-between gap-4">
+      <div class="min-w-0">
+        <h1 id="name" class="text-lg font-medium text-ink"></h1>
+        <p id="role"></p>
+      </div>
+      <button id="logout" class="shrink-0">Sign out</button>
+    </div>
     <h2>Library storage</h2>
     <p id="usage" aria-live="polite"></p>
     <meter id="capacity" min="0" max="1" value="0" aria-label="Quota used"></meter>

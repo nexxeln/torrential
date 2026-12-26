@@ -1,5 +1,7 @@
-:root { color-scheme: dark; background:#14120f; color:#f0e9dc; font:16px/1.5 system-ui,sans-serif }
-body { margin:0 }
+:root { color-scheme: dark; background:#14120f; color:#f0e9dc }
+body:not(.account-page) {
+font:16px/1.5 system-ui,sans-serif;
+margin:0;
 main { max-width:32rem; padding:2rem 1.25rem 4rem; margin:auto }
 header,li { display:flex; align-items:center; justify-content:space-between; gap:1rem }
 header { font-weight:600; min-height:3rem }
@@ -21,8 +23,31 @@ li { padding:.8rem 0; border-bottom:1px solid #3b3730 }
 li div { flex:1; min-width:0; overflow-wrap:anywhere }
 @media (max-width:28rem) { header { flex-wrap:wrap; gap:.5rem } }
 small { display:block }
-#members li { display:block; overflow-wrap:anywhere }
-#members button { margin:.5rem .4rem 0 0; padding:.4rem .65rem; font-size:.9rem }
+}
+
+.account-page {
+  header { max-width:100% }
+  nav { max-width:calc(100% + .625rem); flex-wrap:wrap }
+  @media (width < 22rem) { nav a { padding-inline:.3125rem } }
+  section { font-size:.875rem; line-height:1.25rem }
+  h1, li { overflow-wrap:anywhere }
+  h2 { margin:1.5rem 0 .25rem; font-size:1rem; line-height:1.5rem; font-weight:500 }
+  p, small { display:block; font-size:.875rem; color:var(--color-pencil) }
+  li { padding:1rem 0; color:var(--color-ink) }
+  li + li { border-top:1px solid rgb(255 255 255 / .08) }
+  #sessions li { display:flex; align-items:center; justify-content:space-between; gap:1rem; font-weight:500 }
+  small { margin-top:.125rem; font-weight:400 }
+  form { display:grid; gap:1rem; margin-top:1rem }
+  input:not([type=checkbox]) { display:block; width:100%; margin-top:.25rem; padding:.5rem .75rem; background:var(--color-raised); border:1px solid var(--color-rule); border-radius:.5rem }
+  button { width:fit-content; cursor:pointer; padding:.375rem .75rem; border-radius:.5rem; font-weight:500; box-shadow:inset 0 0 0 1px rgb(255 255 255 / .15) }
+  button:hover { background:rgb(255 255 255 / .1) }
+  button:disabled { opacity:.5 }
+  .primary { background:var(--color-ink); color:var(--color-paper); padding:.5rem 1rem }
+  .primary:hover { background:white }
+  @media (pointer:coarse) { button { min-height:2.75rem } input { font-size:1rem } }
+  @media (width < 40rem) { #sessions li { font-size:1rem; line-height:1.5rem } }
+}
+#members button { margin:.5rem .4rem 0 0 }
 #members details { margin-top:.6rem }
 #members form { margin-top:.5rem; gap:.25rem }
 meter { width:100%; height:1rem; accent-color:#a6c79a }
