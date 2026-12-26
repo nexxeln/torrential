@@ -59,6 +59,12 @@ ROWS = [
     ("watch", "still after a jump s", "Film stood still in 15 s after one jump, s", LEVEL),
     ("watch", "still after two jumps s", "Film stood still in 15 s after two jumps in a row, s", LEVEL),
     ("watch", "still s", "Film stood still, all three together, s", LEVEL),
+    ("watch-512", "jump s", "One jump, while 64 Mbit/s come in, pieces of 512 KiB, s", HALF),
+    ("watch-512", "second jump s", "The second of two jumps in a row, while 64 Mbit/s come in, pieces of 512 KiB, s", HALF),
+    ("watch-512", "still at the start s", "Film stood still in its first 45 s, pieces of 512 KiB, s", LEVEL),
+    ("watch-512", "still after a jump s", "Film stood still in 15 s after one jump, pieces of 512 KiB, s", LEVEL),
+    ("watch-512", "still after two jumps s", "Film stood still in 15 s after two jumps in a row, pieces of 512 KiB, s", LEVEL),
+    ("watch-512", "still s", "Film stood still, all three together, pieces of 512 KiB, s", LEVEL),
     ("full-tcp-1", "MiB/s", "4 GiB from 1 peer over TCP, MiB/s", LEVEL),
     ("full-tcp-5", "MiB/s", "4 GiB from 5 peers over TCP, MiB/s", LEVEL),
     ("full-tcp-50", "MiB/s", "4 GiB from 50 peers over TCP, MiB/s", LEVEL),
@@ -69,6 +75,7 @@ ROWS = [
     ("full-utp-5", "MiB/s", "256 MiB from 5 peers over uTP, MiB/s", LEVEL),
     ("disk", "MiB/s", "4 GiB from 5 peers over TCP to the disk, MiB/s", LEVEL),
     ("twenty", "s", "20 torrents of 160 MiB at once, s", LEVEL),
+    ("web", "s", "1 GiB from a web seed, s", LEVEL),
     ("full-tcp-5", "verify MiB/s", "Checking 4 GiB again, MiB/s", LEVEL),
     ("disk", "verify MiB/s", "Checking 4 GiB again on the disk, MiB/s", LEVEL),
     ("CPU", None, None, None),
@@ -87,6 +94,7 @@ ROWS = [
     ("full-utp-5", "cpu s", "5 peers over uTP, s per GiB", HALF),
     ("disk", "cpu s", "5 peers over TCP to the disk, s per GiB", HALF),
     ("twenty", "cpu s", "20 torrents at once, s per GiB", HALF),
+    ("web", "cpu s", "1 GiB from a web seed, s per GiB", HALF),
     ("full-tcp-5", "verify cpu s", "Checking 4 GiB again, s per GiB", HALF),
     ("launch", "search cpu ms", "One search, in the engine, ms", HALF),
     ("launch", "jobs cpu ms, 1,000", "One listing of 1,000, in the engine, ms", HALF),
@@ -106,6 +114,7 @@ for figure, title in (("memory MB", "Memory"), ("changed MB", "Memory it changed
         ("full-mixed-5", "peak ", "", "1 GiB from 5 peers over uTP and over TCP, peak MB"),
         ("full-both-50", "peak ", "", "256 MiB from 50 peers that offer both, peak MB"),
         ("twenty", "peak ", "", "20 torrents at once, peak MB"),
+        ("web", "peak ", "", "1 GiB from a web seed, peak MB"),
         ("full-tcp-5", "verify peak ", "", "Checking 4 GiB again, peak MB"),
         ("full-tcp-50", "after ", "", "60 s after a 4 GiB download, MB"),
         ("leak", "", "", "60 s after downloading and removing for 30 minutes, MB"),
@@ -221,7 +230,10 @@ class Engine:
         return body, took
 
     def jobs(self):
-        return json.loads(self.ask("/api/jobs").read())["jobs"]
+        jobs = json.loads(self.ask("/api/jobs").read())["jobs"]
+        for j in jobs:
+            assert j["state"] != "error", f"{self.program}: {json.dumps(j)}"
+        return jobs
 
     def run(self, *arguments):
         r = subprocess.run([self.program, *arguments, "--json"], env=self.env, cwd=self.home, capture_output=True, text=True, timeout=900)
@@ -231,14 +243,19 @@ class Engine:
     def get(self, torrent):
         return self.run("get", str(torrent), "--dir", str(self.downloads))["reply"]["job"]["id"]
 
-    def first_piece(self):
-        while not verified(self.jobs()[0]):
+    def first_piece(self, within=120):
+        until = time.time() + within
+        while not verified((jobs := self.jobs())[0]):
+            assert time.time() < until, f"{self.program} has no piece after {within} s: {json.dumps(jobs)[:2000]}"
             time.sleep(0.01)
 
-    def finish(self, count=1, every=0.05):
-        until = time.time() + 1200
-        while sum(finished(j) for j in self.jobs()) < count:
-            assert time.time() < until, "not finished in 20 minutes"
+    def finish(self, count=1, every=0.05, within=1200):
+        until = time.time() + within
+        while True:
+            jobs = self.jobs()
+            if sum(finished(j) for j in jobs) >= count:
+                return
+            assert time.time() < until, f"{self.program} did not finish {count} downloads in {within} s: {json.dumps(jobs)[:2000]}"
             time.sleep(every)
 
 
@@ -290,6 +307,25 @@ class Sources(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
 
     do_POST = do_GET
+
+    def log_message(self, *_):
+        pass
+
+
+class WebSeed(http.server.BaseHTTPRequestHandler):
+    """The film from a web server, as fast as it can."""
+
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def do_GET(self):
+        with open(DATA / FILM, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            asked = (self.headers.get("Range") or "bytes=0-").removeprefix("bytes=").split("-")
+            at, last = int(asked[0]), min(int(asked[1] or size - 1), size - 1)
+            self.wfile.write(b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: %d\r\nContent-Range: bytes %d-%d/%d\r\n\r\n" % (last - at + 1, at, last, size))
+            while at <= last:
+                at += os.sendfile(self.connection.fileno(), f.fileno(), at, last - at + 1)
 
     def log_message(self, *_):
         pass
@@ -351,6 +387,8 @@ def launch(bench):
         return r
 
     bench.turns("launch", once)
+    site.shutdown()
+    site.server_close()
 
 
 def play(bench, way):
@@ -383,7 +421,7 @@ def play(bench, way):
         bench.turns(f"play-{way}", once)
 
 
-def watch(bench):
+def watch(bench, part, piece):
     """A film of 40 Mbit/s read at its own pace, while 5 peers send 64 Mbit/s together."""
     pace = 5_000_000
 
@@ -418,9 +456,9 @@ def watch(bench):
             return r
 
     size = 2 * GIB
-    [torrent] = make([FILM], size, 2 * MIB)
+    [torrent] = make([FILM], size, piece)
     with Seeds([torrent], "mixed", 5, 8_000_000 // 5) as seeds:
-        bench.turns("watch", once)
+        bench.turns(part, once)
 
 
 def full(bench, way, count, size=4 * GIB, folder=RAM, part=None):
@@ -460,6 +498,35 @@ def full(bench, way, count, size=4 * GIB, folder=RAM, part=None):
     right = digest(DATA / FILM)
     with Seeds([torrent], way, count) as seeds:
         bench.turns(part or f"full-{way}-{count}", once)
+
+
+def web(bench):
+    """One film from a web seed alone."""
+    [plain] = make([FILM], GIB, 2 * MIB)
+    url = f"http://127.0.0.1:{SITE}/{FILM}".encode()
+    # A file of its own, since `full` uses the other one again.
+    torrent = DATA / "web.torrent"
+    torrent.write_bytes(plain.read_bytes()[:-1] + b"8:url-list%d:%se" % (len(url), url))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", SITE), WebSeed)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    right = digest(DATA / FILM)
+
+    def once(_, program):
+        with Engine(program) as e:
+            time.sleep(0.5)
+            e.memory()
+            c, began = e.cpu(), time.perf_counter()
+            e.get(torrent)
+            e.first_piece()
+            r = {"first piece s": time.perf_counter() - began}
+            e.finish()
+            r.update({"s": time.perf_counter() - began, "cpu s": e.cpu() - c, **e.memory(peak=True)})
+            assert digest(e.downloads / FILM) == right, "wrong bytes"
+            return r
+
+    bench.turns("web", once)
+    server.shutdown()
+    server.server_close()
 
 
 def slow(bench, count):
@@ -505,9 +572,9 @@ def leak(bench):
             rounds, by, until = 0, {}, time.time() + bench.minutes * 60
             while time.time() < until:
                 id = e.get(torrents[rounds % len(torrents)])
-                e.finish()
+                e.finish(within=120)
                 e.run("rm", id, "--delete")
-                shutil.rmtree(e.home / ".local", ignore_errors=True)
+                shutil.rmtree(e.home / "t/state/trash")
                 rounds += 1
                 by.setdefault(int((until - time.time()) // 300), []).append(memory(e.process.pid)["changed MB"])
             time.sleep(60)
@@ -518,11 +585,10 @@ def leak(bench):
 
     torrents = make([f"part{k:03}.bin" for k in range(8)], 64 * MIB, MIB)
     with Seeds(torrents, "tcp", 5) as seeds:
-        loops = [threading.Thread(target=loop, args=(name, program, ENGINE + k)) for k, (name, program) in enumerate(bench.programs.items())]
-        for t in loops:
-            t.start()
-        for t in loops:
-            t.join()
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            loops = [pool.submit(loop, name, program, ENGINE + k) for k, (name, program) in enumerate(bench.programs.items())]
+        for one in loops:
+            one.result()
 
 
 PARTS = {
@@ -530,7 +596,8 @@ PARTS = {
     "play-mixed": lambda b: play(b, "mixed"),
     "play-both": lambda b: play(b, "both"),
     "play-tcp": lambda b: play(b, "tcp"),
-    "watch": watch,
+    "watch": lambda b: watch(b, "watch", 2 * MIB),
+    "watch-512": lambda b: watch(b, "watch-512", MIB // 2),
     "slow-5": lambda b: slow(b, 5),
     "slow-50": lambda b: slow(b, 50),
     "twenty": twenty,
@@ -543,6 +610,7 @@ PARTS = {
     "full-both-5": lambda b: full(b, "both", 5, 256 * MIB),
     "full-both-50": lambda b: full(b, "both", 50, 256 * MIB),
     "full-utp-5": lambda b: full(b, "utp", 5, 256 * MIB),
+    "web": web,
     "leak": leak,
 }
 
