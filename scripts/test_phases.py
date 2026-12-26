@@ -215,7 +215,15 @@ def download(stack, browser, passwords, phase):
     key, value = alice.split("=", 1)
     context.add_cookies([{"name": key, "value": value, "url": "http://" + stack.address}])
     page = context.new_page()
-    page.goto("/library?ref=" + quote(release))
+    for width in (320, 1280):
+        page.set_viewport_size({"width": width, "height": 800})
+        page.goto("/downloads")
+        downloads = page.locator("main h1").bounding_box()
+        page.goto("/library?ref=" + quote(release))
+        request = page.locator("#request").bounding_box()
+        for key in ("x", "y", "width"):
+            assert request[key] == downloads[key], (width, request, downloads)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.click("#keep")
     expect(page.locator("#library li")).to_have_count(1, timeout=30000)
     context.close()

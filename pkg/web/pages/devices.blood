@@ -173,10 +173,7 @@ fn devices_view(a: App) -> web.dom.Node needs { Page } {
     }
     if a.devices.problem is .Some(error) { kids.push(complaint(error, "text-sm text-pretty text-error").keyed("problem")) }
     kids.push(paired.keyed("paired"))
-    div("mx-auto flex min-h-dvh max-w-4xl flex-col px-4 pb-16 sm:px-6", [
-        header(a, .Devices),
-        box("main", "flex flex-col gap-6 pt-[min(8vh,--spacing(16))]", kids),
-    ])
+    page_layout(a, .Devices, box("main", "flex flex-col gap-6 pt-[min(8vh,--spacing(16))]", kids))
 }
 
 test "a code and its time left read as on the page" {

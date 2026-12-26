@@ -208,13 +208,11 @@ fn torrents_view(a: App, query: str, everything: bool) -> web.dom.Node needs { P
             say("kbd", "font-sans font-medium text-soft", "/"), txt(" to search"),
         ])
     }
-    div("mx-auto flex min-h-dvh max-w-4xl flex-col px-page pb-16", [
-        header(a, .Search),
+    page_layout(a, .Search,
         box("main", "flex flex-col gap-3 pt-[min(8vh,--spacing(16))]", [
             search_field(a, "Search torrents", "Search for a film, a show, anything", state is .Looking { .. }, torrents_status(state), scope),
             shown, results, keys,
-        ]),
-    ])
+        ]))
 }
 
 pub fn results_view(a: App) -> web.dom.Node needs { Page } {

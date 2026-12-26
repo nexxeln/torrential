@@ -118,11 +118,12 @@ pub fn hint_of(error: web.api.Error, classes: [u8]) -> web.dom.Node needs { Page
 @derive(Copy, Eq)
 pub enum Tab { Search, Downloads, Library, Devices, Elsewhere }
 
+fn page_layout(a: App, current: Tab, main: web.dom.Node) -> web.dom.Node needs { Page } {
+    div("mx-auto flex min-h-dvh max-w-4xl flex-col px-page pb-16", [header(a, current), main])
+}
+
 fn collection_page(a: App, current: Tab, content: [web.dom.Node]) -> web.dom.Node needs { Page } {
-    div("mx-auto flex min-h-dvh max-w-4xl flex-col px-page pb-16", [
-        header(a, current),
-        box("main", "flex flex-col gap-2 pt-[min(8vh,--spacing(16))]", content),
-    ])
+    page_layout(a, current, box("main", "flex flex-col gap-2 pt-[min(8vh,--spacing(16))]", content))
 }
 
 /// The top of every page but the player's.
@@ -143,7 +144,7 @@ pub fn header(a: App, current: Tab) -> web.dom.Node needs { Page } {
         link("/", "rounded-lg text-base font-semibold tracking-tight text-ink pointer-coarse:py-2.5", [], [txt("Drewh Movies")]),
         // A line about the engine. On a phone it takes a row of its own under the navigation.
         div("min-w-0 max-sm:order-last max-sm:basis-full sm:flex-1", [says]),
-        el("nav", "-mr-2.5 flex shrink-0 items-center gap-1", [set("aria-label", "Main")], [
+        el("nav", "-mr-2.5 flex max-w-full shrink-0 flex-wrap items-center gap-1", [set("aria-label", "Main")], [
             link("/", item, [set_if(current == Tab.Search, "aria-current", "page")], [txt("Search")]),
             link("/downloads", item, [set_if(current == Tab.Downloads, "aria-current", "page")], [
                 txt("Downloads"),

@@ -362,11 +362,9 @@ fn shelf_view(a: App) -> web.dom.Node needs { Page } {
 
 fn home_view(a: App, query: str) -> web.dom.Node needs { Page } {
     let words = web.text.trim(query)
-    div("mx-auto flex min-h-dvh max-w-4xl flex-col px-page pb-16", [
-        header(a, .Search),
+    page_layout(a, .Search,
         box("main", "flex flex-col gap-3 pt-[min(8vh,--spacing(16))]", [
             search_field(a, "Search films and shows", "Search for a film or a show", a.home.titles is .Searching { .. }, titles_status(a.home.titles), none()),
             if words.is_empty() { shelf_view(a).keyed("shelf") } else { titles_view(a, words) },
-        ]),
-    ])
+        ]))
 }

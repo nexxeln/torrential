@@ -2,9 +2,17 @@
 body:not(.account-page) {
 font:16px/1.5 system-ui,sans-serif;
 margin:0;
-main { max-width:32rem; padding:2rem 1.25rem 4rem; margin:auto }
+/* Match max-w-4xl and px-page before authenticated assets are available. */
+main {
+  --gutter:1rem;
+  box-sizing:border-box;
+  max-width:56rem;
+  margin:auto;
+  padding:0 max(var(--gutter), env(safe-area-inset-right)) 4rem max(var(--gutter), env(safe-area-inset-left));
+}
+@media (min-width:40rem) { main { --gutter:1.5rem } }
 header,li { display:flex; align-items:center; justify-content:space-between; gap:1rem }
-header { font-weight:600; min-height:3rem }
+header { font-weight:600; min-height:4rem }
 header a { text-decoration:none; color:inherit }
 a { color:#a6c79a }
 h1 { margin:2rem 0 .25rem; font-size:1.8rem; overflow-wrap:anywhere }
