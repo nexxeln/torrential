@@ -1,27 +1,29 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="scheme-only-dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#14120f">
   <title>Library · Drewh Movies</title>
-  <link rel="stylesheet" href="/account.css">
-  <script defer src="/library.js"></script>
+  <link rel="stylesheet" href="/assets/app.css">
+  <script type="module" src="/library.js"></script>
+  <script type="module" src="/assets/boot.js"></script>
 </head>
-<body>
-<main>
-  <header><a href="/">Drewh Movies</a><a href="/downloads">Downloads</a><a href="/account">Account</a></header>
-  <section id="request" hidden>
-    <h1>Download to Jellyfin</h1>
-    <p>Keep this movie in your private library. Once the download starts, you can close this tab.</p>
-    <button class="primary" id="keep">Download</button>
+<body class="font-sans antialiased">
+<div id="root" class="isolate"></div>
+<template id="content">
+  <section id="request" class="pb-6" hidden>
+    <h2 class="text-lg font-medium text-ink">Download to Jellyfin</h2>
+    <p class="py-4 text-sm text-soft">Keep this movie in your private library. Once the download starts, you can close this tab.</p>
+    <button id="keep">Download</button>
     <button id="both">Play and download</button>
   </section>
-  <h2>My library</h2>
-  <p id="usage"></p>
-  <ul id="library"></ul>
-  <h2>Temporary streams</h2>
-  <ul id="streams"></ul>
-  <p id="status" role="status"></p>
-</main>
+  <h1 class="text-lg font-medium text-ink">My library</h1>
+  <p id="usage" class="pt-4 text-base text-pencil sm:text-sm"></p>
+  <ul id="library" class="divide-y divide-white/8"></ul>
+  <h2 class="pt-6 text-lg font-medium text-ink">Temporary streams</h2>
+  <ul id="streams" class="divide-y divide-white/8"></ul>
+  <p id="status" class="text-sm text-soft" role="status"></p>
+</template>
 </body>
 </html>

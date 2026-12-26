@@ -362,6 +362,7 @@ fn mounted(mut a: App) needs { Page } {
         .Title { .. } => a.title_mounted(),
         .Torrents { .. } => a.torrents_mounted(),
         .Downloads => a.downloads_mounted(),
+        .Library => name_tab("Library · Drewh Movies"),
         .Devices => a.devices_mounted(),
         .Play { .. } | .Watch { .. } => a.player_mounted(),
         _ => {}
@@ -375,6 +376,7 @@ fn view(a: App) -> Vec<web.dom.Node> needs { Page } {
         .Title { id, .. } => title_view(a, id),
         .Torrents { query, everything } => torrents_view(a, query, everything),
         .Downloads => downloads_view(a),
+        .Library => collection_page(a, .Library, [box("movie-library", "flex flex-col gap-2", [])]),
         .Devices => devices_view(a),
         .Play { .. } | .Watch { .. } => player_view(a),
         _ => box("main", "mx-auto flex min-h-dvh max-w-4xl flex-col items-start justify-center gap-2 px-page", [

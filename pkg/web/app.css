@@ -3,6 +3,8 @@
    tailwindcss -i web/app.css -o app.css --minify */
 @import "tailwindcss" source(none);
 @source "./**/*.blood";
+@source "./library.html";
+@source "./library.js";
 
 /* Styles for a TV driven by a remote, which `start` marks on the root element. */
 @custom-variant tv (&:where([data-tv], [data-tv] *));

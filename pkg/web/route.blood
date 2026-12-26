@@ -12,6 +12,7 @@ pub enum Route {
     Torrents { query: str, everything: bool },
     Watch { target: str, file: Option<u32> },
     Downloads,
+    Library,
     /// The phones and TVs that watch from this machine, and the code that adds one.
     Devices,
     Missing,
@@ -26,6 +27,7 @@ pub fn Route.place(r: Route) -> str {
         .Torrents { .. } => "torrents",
         .Watch { target, file } => match file { .Some(f) => web.text.glue(["watch ", target, " ", web.text.whole(f.to_u64())]), .None => web.text.glue(["watch ", target]) },
         .Downloads => "downloads",
+        .Library => "library",
         .Devices => "devices",
         .Missing => "missing",
     }
@@ -77,6 +79,7 @@ pub fn parse(path: str, search: str) -> Route {
             return .Watch { target: parts[1].clone(), file }
         },
         "downloads" => if n == 1 { return .Downloads },
+        "library" => if n == 1 { return .Library },
         "devices" => if n == 1 { return .Devices },
         _ => {}
     }

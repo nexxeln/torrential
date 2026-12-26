@@ -19,12 +19,6 @@ button:disabled { opacity:.6 }
 ul { padding:0 }
 li { padding:.8rem 0; border-bottom:1px solid #3b3730 }
 li div { flex:1; min-width:0; overflow-wrap:anywhere }
-#request button { margin-top:1rem }
-#library li,#streams li { flex-wrap:wrap; justify-content:start; gap:.5rem; padding:1.25rem 0 }
-#library li div,#streams li div { flex:1 0 100% }
-#library select { max-width:100% }
-#library button,#streams button,#library select { font-size:.9rem; padding:.4rem .65rem }
-#library small,#streams small { margin:.25rem 0 }
 @media (max-width:28rem) { header { flex-wrap:wrap; gap:.5rem } }
 small { display:block }
 #members li { display:block; overflow-wrap:anywhere }

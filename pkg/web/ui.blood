@@ -116,7 +116,14 @@ pub fn hint_of(error: web.api.Error, classes: [u8]) -> web.dom.Node needs { Page
 }
 
 @derive(Copy, Eq)
-pub enum Tab { Search, Downloads, Devices, Elsewhere }
+pub enum Tab { Search, Downloads, Library, Devices, Elsewhere }
+
+fn collection_page(a: App, current: Tab, content: [web.dom.Node]) -> web.dom.Node needs { Page } {
+    div("mx-auto flex min-h-dvh max-w-4xl flex-col px-page pb-16", [
+        header(a, current),
+        box("main", "flex flex-col gap-2 pt-[min(8vh,--spacing(16))]", content),
+    ])
+}
 
 /// The top of every page but the player's.
 pub fn header(a: App, current: Tab) -> web.dom.Node needs { Page } {
@@ -142,7 +149,7 @@ pub fn header(a: App, current: Tab) -> web.dom.Node needs { Page } {
                 txt("Downloads"),
                 if active > 0 { say("span", "text-action tabular-nums", web.text.glue([" ", web.text.whole(active)])) } else { none() },
             ]),
-            el("a", item, [set("href", "/library")], [txt("Library")]),
+            el("a", item, [set("href", "/library"), set_if(current == Tab.Library, "aria-current", "page")], [txt("Library")]),
             el("a", item, [set("href", "/account")], [txt("Account")]),
         ]),
     ])

@@ -217,23 +217,20 @@ pub fn download_row(a: App, i: u64) -> web.dom.Node needs { Page } {
 }
 
 fn downloads_view(a: App) -> web.dom.Node needs { Page } {
-    div("mx-auto flex min-h-dvh max-w-4xl flex-col px-page pb-16", [
-        header(a, .Downloads),
-        box("main", "flex flex-col gap-2 pt-[min(8vh,--spacing(16))]", [
-            say("h1", "text-lg font-medium text-ink", "Downloads"),
-            match a.downloads.problem { .Some(error) => complaint(error, "text-sm text-pretty text-error"), .None => none() },
-            match a.downloads.notice { .Some(said) => el("p", "text-sm text-pretty text-pencil", [set("role", "status")], [txt(said)]), .None => none() },
-            if a.jobs.all.is_empty() {
-                say("p", "max-w-[60ch] pt-4 text-base text-pretty text-pencil sm:text-sm", if a.jobs.link == Link.Connecting {
-                    "Connecting to the torrential engine."
-                } else {
-                    "Nothing has been downloaded yet. What you watch shows up here."
-                })
+    collection_page(a, .Downloads, [
+        say("h1", "text-lg font-medium text-ink", "Downloads"),
+        match a.downloads.problem { .Some(error) => complaint(error, "text-sm text-pretty text-error"), .None => none() },
+        match a.downloads.notice { .Some(said) => el("p", "text-sm text-pretty text-pencil", [set("role", "status")], [txt(said)]), .None => none() },
+        if a.jobs.all.is_empty() {
+            say("p", "max-w-[60ch] pt-4 text-base text-pretty text-pencil sm:text-sm", if a.jobs.link == Link.Connecting {
+                "Connecting to the torrential engine."
             } else {
-                let rows = [download_part(a, i) for i in 0..a.jobs.all.len()]
-                el("ul", "divide-y divide-white/8", [set("role", "list")], rows)
-            },
-        ]),
+                "Nothing has been downloaded yet. What you watch shows up here."
+            })
+        } else {
+            let rows = [download_part(a, i) for i in 0..a.jobs.all.len()]
+            el("ul", "divide-y divide-white/8", [set("role", "list")], rows)
+        },
     ])
 }
 
