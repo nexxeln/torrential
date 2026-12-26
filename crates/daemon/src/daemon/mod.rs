@@ -200,6 +200,8 @@ pub struct Running {
 pub struct Listen<'a> {
     pub ports: &'a [u16],
     pub access: &'a Path,
+    /// Holds the hash of the password a browser may sign in with, if one is set.
+    pub password: Option<&'a Path>,
     /// How devices outside the home reach the engine, from config.yaml.
     pub exposure: crate::config::Exposure,
     /// What the web app hears from the first request, such as the update that started this engine.
@@ -219,7 +221,7 @@ pub fn start(
     ports.search.restore(store.results(torrential_core::time::now())?);
     let news = switch::Board::default();
     news.post(listen.news);
-    let devices = Arc::new(devices::Devices::open(db, listen.exposure)?);
+    let devices = Arc::new(devices::Devices::open(db, listen.exposure, listen.password)?);
     // Taken before the bind, so a change while the engine starts reaches the accept loop.
     let mut reach = devices.reach();
     let players = http::bind(listen.ports, *reach.borrow_and_update())
@@ -373,7 +375,9 @@ fn serve(env: &Env, paths: &Paths, service: bool, http_port: Option<u16>, server
         let http_ports: Vec<u16> = last.into_iter().chain([wanted]).collect();
         let access = paths.engine_token();
         let news = switch::opening(env, paths);
-        let listen = Listen { ports: &http_ports, access: &access, exposure: settings.exposure.clone(), news };
+        let password = paths.web_password();
+        let exposure = settings.exposure.clone();
+        let listen = Listen { ports: &http_ports, access: &access, password: Some(&password), exposure, news };
         let running = start(&tokio::runtime::Handle::current(), &db, ports, config, timing, version.clone(), listen)?;
         let (pid, players) = (std::process::id(), running.ctx.http_port);
         if last != Some(players) {

@@ -223,9 +223,11 @@ impl Harness {
         };
         let db = super::db::connect(&dir.path().join("state.db")).unwrap();
         let handle = tokio::runtime::Handle::current();
+        let password = dir.path().join("web-password");
         let listen = Listen {
             ports: &[0],
             access: &dir.path().join(TOKEN_FILE),
+            password: Some(&password),
             exposure: outside.exposure.clone(),
             news: None,
         };

@@ -9,6 +9,7 @@ license.workspace = true
 torrential-core = { path = "../core" }
 torrential-engine = { path = "../engine" }
 torrential-search = { path = "../search" }
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 clap = { version = "4.6", features = ["derive"] }
 dirs = "7"
 flate2 = "1"

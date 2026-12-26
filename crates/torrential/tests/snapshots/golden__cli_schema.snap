@@ -293,6 +293,19 @@ expression: value
               }
             ],
             "flags": []
+          },
+          {
+            "name": "password",
+            "about": "Set a password that lets a browser in at the pairing page in place of a code, which it asks for twice, or reads from standard input when that is not a terminal",
+            "arguments": [],
+            "flags": [
+              {
+                "name": "--off",
+                "help": "Turn signing in with a password off. Devices already in stay in",
+                "takes_value": false,
+                "repeatable": false
+              }
+            ]
           }
         ]
       },
