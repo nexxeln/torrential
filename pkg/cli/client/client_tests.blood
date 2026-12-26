@@ -1,4 +1,4 @@
-/// What each command prints, against the snapshots of 0.8.1.
+/// What each command prints, against the CLI snapshots.
 namespace cli.client
 
 const NOW: i64 = 1_792_314_723
@@ -18,9 +18,9 @@ fn both(doc: cli.output.Doc, payload: str) -> str fails { std.json.Bad } {
     "${cli.output.render(.Plain, doc, payload)}\n--- json\n${pretty(cli.output.render(.Json, doc, payload))?}\n"
 }
 
-/// The first line where what was printed is not what 0.8.1 printed, or empty.
+/// Return the first difference from the snapshot, or empty.
 fn against(name: str, printed: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let file = "crates/torrential/src/client/snapshots/torrential__client__tests__$name.snap"
+    let file = "tests/fixtures/cli/client/torrential__client__tests__$name.snap"
     let text = std.sys.Fs.read_text(file)?
     let (_, body) = core.text.split_once(text, "\n---\n") ?? ("", "")
     let theirs = core.text.split(core.text.trim_end(body).clone(), "\n")
@@ -28,7 +28,7 @@ fn against(name: str, printed: str) -> str needs { std.sys.Fs } fails { std.sys.
     for i in 0..std.num.max<u64>(theirs.len(), ours.len()) {
         let a = if i < theirs.len() { theirs[i].clone() } else { "<the end>" }
         let b = if i < ours.len() { ours[i].clone() } else { "<the end>" }
-        if a != b { return "line ${i + 1}\n  0.8.1: $a\n  here:  $b" }
+        if a != b { return "line ${i + 1}\n  expected: $a\n  actual:   $b" }
     }
     ""
 }
@@ -552,7 +552,7 @@ test "a cast shows the TV, the video and where it is" {
     assert cast_doc(failed).plain() == "tv:       [LG] webOS TV OLED55C1\nvideo:    Sintel (2010)\nstate:    failed\ndownload: 6bc1af file 0\n# [LG] webOS TV OLED55C1 stopped answering\n"
 }
 
-test "the schema is the one 0.8.1 prints" {
+test "the CLI schema matches the documented commands" {
     let text = cli.output.json_document(cli.schema.document(cli.args.program(), "0.1.0"), .None)
     provide { std.sys.SystemFs } { assert against("schema_document", pretty(text)?)? == "" }
 }

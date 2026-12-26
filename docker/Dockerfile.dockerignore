@@ -1,0 +1,11 @@
+# Keep workspace data and credentials out of every build stage.
+*
+!workspace.blood
+!package.lock
+!LICENSE
+!pkg/
+!vendor/btorrent/
+**/.git
+**/.blood
+pkg/assets/built
+vendor/btorrent/target

@@ -174,24 +174,23 @@ def main(command):
         bootstrap()
         run(sys.executable, "-B", "scripts/test_jellyfin.py")
         image = PROJECT + "-tests"
-        run("docker", "build", "-f", "docker/dev.Dockerfile", "--target", "build",
+        run("docker", "build", "-f", "docker/Dockerfile", "--target", "build",
             "--build-arg", f"CACHE_SCOPE={PROJECT}", "-t", image, ".")
         if command == "jellyfin-test":
             DATA.mkdir(mode=0o700, exist_ok=True)
             return integration(image)
-        # Several Blood suites still read recorded fixtures from these paths.
-        fixtures = []
-        for package in ("core", "daemon", "search"):
-            path = f"crates/{package}/tests/fixtures"
-            fixtures.extend(["-v", f"{ROOT}/{path}:/src/{path}:ro"])
         # Permission tests must observe mode 000 even inside the build container.
         # Bound peak compiler memory when the dev services share a small Docker VM.
         # Reuse compiled test objects, but never reuse test results.
         run("docker", "run", "--rm", "--cap-drop=DAC_OVERRIDE", "--cap-drop=DAC_READ_SEARCH",
             "-v", f"{TEST_CACHE}:/src/.blood/store-main",
-            "-e", "BLOOD_NO_VERDICT_CACHE=1", "-e", "BLOOD_JOBS=3", *fixtures, image, "sh", "-ec",
+            "-v", f"{ROOT}/tests/fixtures:/src/tests/fixtures:ro",
+            "-v", f"{ROOT}/README.md:/src/README.md:ro",
+            "-v", f"{ROOT}/skills:/src/skills:ro",
+            "-e", "BLOOD_NO_VERDICT_CACHE=1", "-e", "BLOOD_JOBS=3", image, "sh", "-ec",
             "pkg/check.sh\n"
             "blood test pkg/daemon\n"
+            "blood test pkg/cli\n"
             "blood test pkg/core pkg/web pkg/search pkg/torrents pkg/host pkg/tui pkg/fetch pkg/jellyfin pkg/auth pkg/library")
     elif command in ("jellyfin-status", "jellyfin-users", "jellyfin-libraries"):
         compose("exec", "-T", "movies", "torrential", "jellyfin", command.split("-")[1])

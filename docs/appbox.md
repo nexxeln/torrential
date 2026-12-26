@@ -17,7 +17,8 @@ the stack overlay and use one replica each, with stop-first updates.
 **Status, 2026-12-26 UTC:** Both names resolve to Appbox and both certificate
 chains verified on the VPS. Host Caddy still serves the Movies placeholder;
 TV TLS is pending cutover. The VPS has 4 vCPUs, 7.8 GiB RAM and local ext4
-under `/srv`. Docker, the production apps, publisher and updater are pending.
+under `/srv`. Docker, the production apps, the first GHCR publication and the
+server-side updater are pending.
 
 ## Render and deploy
 
@@ -48,17 +49,14 @@ replicas, actual container health and HTTPS before recording success.
 
 ## Before the first deployment
 
-1. **Publish from `main`.** Add `.github/workflows/movies.yml` to
-   `drew-harris/dhmovies`. The inherited release workflows target upstream
-   Torrential. Protect `main`, run tests on PRs and restrict `packages: write`
-   to the trusted push job. Check out the pinned `vendor/btorrent` submodule.
-   Run `make dev`, `make smoke`, `make test`, `make auth-test`,
-   `make isolation-test`, `make jellyfin-test` and `make phase-test PHASE=10`
-   on Linux amd64 with Docker, Chrome and `uv`. Phase 10 builds the optimized
-   `release` target of `docker/dev.Dockerfile`. Publish that tested image using
-   `GITHUB_TOKEN`, tagged `sha-<full commit>` and `main`. Serialize promotion,
-   skip superseded runs and record the digest. Verify UID 1000 can write the
-   bind mounts. Keep the image digest for rollback.
+1. **Verify publication from `main`.** Protect `main` and require [CI](../.github/workflows/ci.yml).
+   On a push, [Publish Movies](../.github/workflows/publish.yml) runs CI on
+   Linux amd64, uploads the tested `release` image from `docker/Dockerfile`
+   and pushes it to GHCR as `sha-<full commit>`. Only the current head is
+   promoted to `main`. Read `MOVIES_DIGEST` from the publish job summary,
+   export `SHA` and `MOVIES_DIGEST`, and verify that Appbox can pull that
+   digest. Check UID 1000 can write the bind mounts. Keep the previous digest
+   for rollback.
 2. **Test the Swarm network.** Movies runs `engine run --server` so Caddy
    can reach it over the overlay. [`Peer.of_request`](../pkg/daemon/http.blood)
    currently accepts forwarded IPs only over loopback. Before opening access,

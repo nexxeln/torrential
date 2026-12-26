@@ -4,7 +4,7 @@ const SEVEN: i64 = 7_000_000_000
 const NINETY_MINUTES: i64 = 5_400_000_000_000
 
 fn clip(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.read("crates/daemon/tests/fixtures/media/$name")?
+    std.sys.Fs.read("tests/fixtures/daemon/media/$name")?
 }
 
 fn length(head: [u8], tail: [u8]) -> i64 { match duration(head, tail) { .Some(d) => d.ns, .None => -1 } }

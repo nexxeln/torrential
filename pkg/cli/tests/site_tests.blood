@@ -253,4 +253,4 @@ fn wanted_range(head: str) -> Option<(u64, u64)> {
 }
 
 /// Bytes from the search crate's recorded answers.
-fn recorded(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("crates/search/tests/fixtures/$name")? }
+fn recorded(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("tests/fixtures/search/$name")? }

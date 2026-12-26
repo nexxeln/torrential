@@ -2,7 +2,7 @@ namespace daemon.machine
 
 fn display(width: u32, height: u32, hdr: bool) -> Option<core.Display> { .Some(core.Display { width, height, hdr }) }
 
-const FIXTURES: str = "crates/daemon/tests/fixtures/machine"
+const FIXTURES: str = "tests/fixtures/daemon/machine"
 
 test "reads the panel of a MacBook Pro and its HDR" {
     provide { std.sys.SystemFs } {

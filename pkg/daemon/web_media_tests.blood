@@ -80,7 +80,7 @@ test "without ffmpeg a file goes by its name and its header" {
 }
 
 fn by_name_and_header(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } fails { std.sys.IoError } {
-    let clip = std.sys.Fs.read("crates/daemon/tests/fixtures/media/faststart.mp4")?
+    let clip = std.sys.Fs.read("tests/fixtures/daemon/media/faststart.mp4")?
     let film = made(63, "film", [("film.mp4", clip.len()), ("film.mkv", 5000)])
     swarm.publish(film)
     let id = starts(ctx, film, .Some(0))

@@ -2,7 +2,7 @@
 namespace samples
 
 /// Where the tests of search read recorded answers.
-pub const FIXTURES: str = "crates/search/tests/fixtures"
+pub const FIXTURES: str = "tests/fixtures/search"
 /// An answer larger than this is not kept as a fixture.
 pub const MAX_BODY: u64 = 256 << 10
 

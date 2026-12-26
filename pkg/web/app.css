@@ -17,7 +17,7 @@
   src: url("./InterVariable.woff2") format("woff2");
 }
 
-/* The palette of the terminal UI (crates/tui/src/theme.rs), so both read as one product. */
+/* Share the terminal UI's palette. */
 @theme {
   --font-sans: "InterVariable", ui-sans-serif, system-ui, sans-serif;
   --font-sans--font-feature-settings: "cv02", "cv03", "cv04", "cv11";

@@ -1,57 +1,52 @@
-name: ci
+name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
   workflow_call:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      VERSION: 0.1.0-main.${{ github.run_number }}.${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/toolchain
-      - run: pkg/check.sh
-      - run: python3 pkg/ported-tests.py
-      # A Mac answers only at 127.0.0.1 until it is told otherwise, and names in its own temporary folder are too long for sockets.
-      - if: runner.os == 'macOS'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: false
+      - name: Check the Swarm template
+        env:
+          SITE: /srv/dhmovies/site
+          APPBOX_GATEWAY: 192.0.2.1
+          CADDY_REPLICAS: "1"
+          MOVIES_DIGEST: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        run: docker stack config -c deploy/stack.yml | docker stack config -c - >/dev/null
+      - name: Build and test on Linux
         run: |
-          for address in 127.0.1.1 127.0.2.1 127.0.3.1; do sudo ifconfig lo0 alias "$address"; done
-          mkdir -p /tmp/t
-          echo TMPDIR=/tmp/t >> "$GITHUB_ENV"
-      - name: Every package's tests
+          make dev
+          make smoke
+          make test
+          make auth-test
+          make isolation-test
+          make jellyfin-test
+      - name: Test playback, release image and recovery
+        run: make phase-test PHASE=10 VERSION="$VERSION"
+      - name: Export the tested image
+        if: github.event_name == 'push'
         run: |
-          failed=
-          for package in core host fetch search daemon torrents tui cli web; do
-            echo "::group::$package"
-            blood test "pkg/$package" || failed="$failed $package"
-            echo "::endgroup::"
-          done
-          [ -z "$failed" ] || { echo "::error::tests failed in$failed"; exit 1; }
-      # The tests of the program itself, on the one a release ships. They need a home network, which this makes.
-      - if: runner.os == 'Linux'
-        run: |
-          pkg/release.sh
-          cp target/blood/torrential-x86_64-unknown-linux-musl "$RUNNER_TEMP/torrential"
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          pkg/daemon/home-tests.sh
-          unshare -rn sh -c 'ip link set lo up && ip addr add 192.168.1.23/24 dev lo scope global &&
-            BLOOD_NO_VERDICT_CACHE=1 TORRENTIAL_PROGRAM=$RUNNER_TEMP/torrential blood test pkg/cli/tests'
-
-  windows:
-    # A tag's release builds and tries Windows itself.
-    if: github.ref_type != 'tag'
-    uses: ./.github/workflows/windows.yml
+          image=$(PYTHONPATH=scripts python3 -B -c 'import release, sys; print(release.image(sys.argv[1]))' "$VERSION")
+          docker tag "$image" "dhmovies-ci:$GITHUB_SHA"
+          docker save -o "$RUNNER_TEMP/movies.tar" "dhmovies-ci:$GITHUB_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'push'
+        with:
+          name: movies-${{ github.sha }}
+          path: ${{ runner.temp }}/movies.tar
+          if-no-files-found: error
+          retention-days: 1

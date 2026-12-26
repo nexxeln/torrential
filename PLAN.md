@@ -22,8 +22,8 @@ through Drewh Movies. This plan uses `torrential` for existing technical names.
   libraries and mount the media read-only in Jellyfin.
 - Keep streaming, bookmarking, and permanent downloads separate. Support movie
   imports first, then TV series.
-- Extend the Blood implementation under `pkg/`. Ignore the legacy Rust `crates/`
-  directory. Keep changes to the torrent engine small to simplify upstream merges.
+- Extend the Blood implementation under `pkg/`. Keep changes to the torrent
+  engine small to simplify upstream merges.
 
 ## Roadmap
 
@@ -58,7 +58,7 @@ until authentication and isolation have been verified.
 - [x] Establish a baseline with the existing Blood tests. Use `blood guide` for the
       language and `pkg/README.md` for project build and test instructions.
 - [x] Build the Blood binary and embedded web assets from source using
-      `docker/dev.Dockerfile`. Its `release` target builds the optimized image.
+      `docker/Dockerfile`. Its `release` target builds the optimized image.
 - [x] Create a development Compose stack with persistent configuration, private
       networking, Jellyfin, and optional Prowlarr using existing Torznab support.
 - [x] Give Drewh Movies one parent mount for downloads and libraries. Separate bind
@@ -103,7 +103,7 @@ Mount `.dev/data` at `/data` in Drewh Movies and `.dev/data/libraries` at `/medi
 in Jellyfin. Persist Jellyfin's writable configuration separately. Use a project
 volume for `/data/state` so SQLite runs on a local Linux filesystem.
 
-**Starting points:** `Dockerfile`, `pkg/release.sh`, `pkg/daemon/config.blood`,
+**Starting points:** `docker/Dockerfile`, `scripts/release.py`, `pkg/daemon/config.blood`,
 `pkg/daemon/update_release.blood`, `pkg/daemon/exposure.blood`, `pkg/daemon/db.blood`.
 
 **Acceptance:** Start two fresh JJ workspaces concurrently without manual edits.
@@ -405,7 +405,8 @@ automatic updates, remote rollout and physical TV playback.
       and alerts for failed imports.
 - [x] Test upgrades, migration failures, and recovery from backups.
 - [x] Build and verify a versioned local image.
-- [ ] Publish versioned Docker images for the fork.
+- [x] Add GitHub Actions for testing and publishing the fork's release image.
+- [ ] Verify the first GHCR publication and pull it from Appbox.
 - [x] Document environment variables, initial setup, upgrades, and admin recovery.
 - [ ] Deploy to the seedbox and verify remote playback on a physical TV client.
 

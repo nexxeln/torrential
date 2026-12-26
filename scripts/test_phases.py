@@ -155,7 +155,7 @@ def accounts(stack, browser):
     page.fill("#signin [name=username]", "drew")
     page.fill("#signin [name=password]", stack.password)
     page.click("#signin button")
-    page.wait_for_url("**/")
+    page.wait_for_url("/")
     page.goto("/account")
     expect(page.locator("#health")).to_contain_text("connected", timeout=20000)
     page.fill("#create [name=username]", "bob")

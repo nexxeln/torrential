@@ -19,7 +19,7 @@ services:
         condition: service_completed_successfully
     build:
       context: .
-      dockerfile: docker/dev.Dockerfile
+      dockerfile: docker/Dockerfile
       args:
         CACHE_SCOPE: "${COMPOSE_PROJECT_NAME}"
     user: "${DEV_UID:?use make dev}:${DEV_GID:?use make dev}"

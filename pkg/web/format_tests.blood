@@ -1,4 +1,4 @@
-/// `crates/core/tests/fixtures/format.json`, which the other screens read too, as a table.
+/// `tests/fixtures/core/format.json`, which the other screens read too, as a table.
 namespace web.format
 
 test "sizes read as the shared vectors say" {

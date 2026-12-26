@@ -13,7 +13,7 @@ struct PercentCase { done: u64, size: u64, tui: str }
 struct Vectors { size: Vec<SizeCase>, age: Vec<AgeCase>, percent: Vec<PercentCase> }
 
 test "sizes ages and percents read as the shared vectors say" {
-    let text = provide { std.sys.SystemFs } { std.sys.Fs.read_text("crates/core/tests/fixtures/format.json")? }
+    let text = provide { std.sys.SystemFs } { std.sys.Fs.read_text("tests/fixtures/core/format.json")? }
     let v = core.json.decode<Vectors>(text)?
     assert v.size.len() > 0 && v.age.len() > 0 && v.percent.len() > 0
     for c in v.size { assert size(c.bytes) == c.text }

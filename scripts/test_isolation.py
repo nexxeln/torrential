@@ -23,7 +23,7 @@ def browser_switch(address, password):
             page.fill("[name=username]", name)
             page.fill("[name=password]", password)
             page.click("#signin button")
-            page.wait_for_url("**/")
+            page.wait_for_url("/")
             page.wait_for_selector("#root > *")
             return page.evaluate("drewhOwner")
 

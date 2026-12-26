@@ -119,7 +119,7 @@ fn Home.answer(h: Home, line: str) -> str needs { std.sys.Process, std.sys.Fs } 
 
 /// The first line where `got` is not the snapshot `name` of 0.8.1, after its name, or nothing.
 fn unlike(name: str, got: str) -> str needs { std.sys.Fs } {
-    let file = text_at("crates/torrential/tests/snapshots/golden__$name.snap")
+    let file = text_at("tests/fixtures/cli/golden/golden__$name.snap")
     let theirs = core.text.split((core.text.split_once(file, "\n---\n") ?? ("", "")).1, "\n")
     let ours = core.text.split("$got\n", "\n")
     for i in 0..std.num.max<u64>(theirs.len(), ours.len()) {

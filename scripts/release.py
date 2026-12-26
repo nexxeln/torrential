@@ -16,8 +16,9 @@ def build(version):
     tag = image(version)
     dev.bootstrap()
     dev.run("docker", "build", "--target", "release", "--build-arg", f"VERSION={version}",
+            "--build-arg", f"REVISION={os.environ.get('GITHUB_SHA', '')}",
             "--build-arg", f"CACHE_SCOPE={dev.PROJECT}", "--build-arg", f"SERVICE_UID={os.getuid()}",
-            "--build-arg", f"SERVICE_GID={os.getgid()}", "-t", tag, "-f", "docker/dev.Dockerfile", ".")
+            "--build-arg", f"SERVICE_GID={os.getgid()}", "-t", tag, "-f", "docker/Dockerfile", ".")
     print(tag)
 
 

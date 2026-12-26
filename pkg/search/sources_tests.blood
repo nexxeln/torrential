@@ -2,7 +2,7 @@
 namespace search
 
 fn fixture(name: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.read_regular_bounded("crates/search/tests/fixtures/$name", 1 << 20)?
+    std.sys.Fs.read_regular_bounded("tests/fixtures/search/$name", 1 << 20)?
 }
 
 fn fixture_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(fixture(name)?) }

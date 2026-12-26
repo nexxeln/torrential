@@ -4,7 +4,7 @@ Drewh Movies is a fork of Torrential adding multi-user support and Jellyfin inte
 See [PLAN.md](PLAN.md) for the roadmap and acceptance criteria.
 
 The application is written in Blood. Use `blood guide` to learn it.
-Ignore `crates/`, the old Rust implementation.
+See [pkg/README.md](pkg/README.md) for the package layout and test fixtures.
 
 ## Local development
 
@@ -41,8 +41,7 @@ user provisioning and administration.
 
 ## Deployment and library
 
-The deployment target is a Linux seedbox running Drewh Movies, Jellyfin, and
-optional Prowlarr under Docker Compose. For TV playback, the plan is to hardlink
-completed downloads into per-user Jellyfin libraries and manage access through
-the Jellyfin API. Keep downloads and libraries on the same filesystem under
-one parent mount so hardlinks work.
+Production targets [single-node Docker Swarm on Appbox](docs/appbox.md) with
+Movies, Jellyfin and Caddy. Compose is for development, the local release
+rehearsal and the one-time Jellyfin bootstrap. Keep downloads and libraries
+on the same filesystem under one parent mount so hardlinks work.
