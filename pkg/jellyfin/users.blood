@@ -50,7 +50,7 @@ pub fn Client.delete_user(c: Client, user: str) needs { Network } fails { core.E
 }
 
 pub fn Client.reset_password(c: Client, user: str, password: str) needs { Network } fails { core.Error } {
-    if password.len() < 12 { fail core.Error.new(.Usage, "Use at least 12 bytes for the password.") }
+    if password.is_empty() { fail core.Error.new(.Usage, "Enter a password.") }
     let _ = c.admin("POST", "/Users/Password?userId=${id(user)?}", "{\"NewPw\":${std.json.encode(password)}}")?
 }
 

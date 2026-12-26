@@ -170,7 +170,7 @@ pub fn Devices.logout(d: Devices, token: str) needs { std.sys.Fs, std.sys.Clock 
 }
 
 pub fn Devices.password(d: Devices, provider: Accounts, who: SignedIn, current: str, next: str) needs { AccountServices } fails { core.Error } {
-    if next.len() < 12 || next == current { fail core.Error.new(.Usage, "choose a different password of at least 12 bytes") }
+    if next.is_empty() || next == current { fail core.Error.new(.Usage, "choose a different, nonempty password") }
     let c = provider.client()?
     defer c.close()
     let login = c.login(who.user.username, current)?

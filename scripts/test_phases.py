@@ -125,7 +125,7 @@ print('kept',c.execute('select by_hand from plays').fetchall())
 
 
 def accounts(stack, browser):
-    alice, bob = secrets.token_urlsafe(20), secrets.token_urlsafe(20)
+    alice, bob = secrets.token_urlsafe(6), secrets.token_urlsafe(6)
     outsider = stack.jf.request("/Users/New", {"Name": "outsider", "Password": secrets.token_hex(24)},
                                 token=stack.key)
     policy = outsider["Policy"]

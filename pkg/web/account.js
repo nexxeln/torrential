@@ -118,7 +118,7 @@ async function manage(body) {
     const password = () => {
       const input = document.createElement("input");
       Object.assign(input, {name:"password", type:"password", required:true,
-        minLength:12, autocomplete:"new-password", placeholder:"New password"});
+        autocomplete:"new-password", placeholder:"New password"});
       return input;
     };
     if (member.stage !== "deleting") {

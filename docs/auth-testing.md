@@ -103,7 +103,7 @@ Bob in and checks the downloads page, saved titles and local storage.
 ## Account administration
 
 Sign in as `drew` and open **Account → Administration**. Create a member
-with an initial password of at least 12 bytes. The member can use the same
+with a short, nonempty initial password. The member can use the same
 credentials in Jellyfin and Drewh Movies. Administration stays with `drew`.
 
 If Movies names an account with access to all folders, open the Jellyfin

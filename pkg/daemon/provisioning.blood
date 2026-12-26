@@ -88,7 +88,7 @@ fn Devices.setup(d: Devices, a: Accounts, c: jellyfin.Client, member: Managed, p
     let local = member.id.clone()
     let user = member.remote.clone()
     if user.is_empty() {
-        if password.len() < 12 { fail blocked("Enter a fresh password of at least 12 bytes to complete setup.") }
+        if password.is_empty() { fail blocked("Enter a fresh password to complete setup.") }
         preflight(c)?
         for existing in c.users()? {
             if core.text.lower(existing.name) == core.text.lower(member.username) {
@@ -150,7 +150,7 @@ fn Devices.operate(d: Devices, a: Accounts, actor: SignedIn, op: Operation) need
     let name = core.text.trim(op.username)
     let creating = op.action == "create"
     if creating {
-        if name.is_empty() || name.len() > 48 || op.password.len() < 12 { fail blocked("Enter a username and a password of at least 12 bytes.") }
+        if name.is_empty() || name.len() > 48 || op.password.is_empty() { fail blocked("Enter a username and a password.") }
         for letter in name.chars() {
             if !core.text.is_alphanumeric(letter) && letter != '-' && letter != '_' { fail blocked("Use letters, numbers, underscores or hyphens.") }
         }

@@ -46,7 +46,7 @@
     <p>This changes your Jellyfin password and signs out your other Drewh Movies sessions.</p>
     <form id="change" method="post">
       <label>Current password<input name="current" type="password" autocomplete="current-password" required></label>
-      <label>New password (at least 12 characters)<input name="next" type="password" minlength="12" autocomplete="new-password" required></label>
+      <label>New password<input name="next" type="password" autocomplete="new-password" required></label>
       <label>Confirm new password<input name="confirm" type="password" autocomplete="new-password" required></label>
       <button class="primary">Change password</button>
     </form>
@@ -58,7 +58,7 @@
     <button id="refresh">Refresh activity</button>
     <form id="create">
       <label>Member username<input required maxlength="48" name="username" autocomplete="off"></label>
-      <label>Initial password<input required type="password" minlength="12" name="password" autocomplete="new-password"></label>
+      <label>Initial password<input required type="password" name="password" autocomplete="new-password"></label>
       <button class="primary">Create member</button>
     </form>
     <ul id="members"></ul>

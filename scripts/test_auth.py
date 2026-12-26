@@ -73,7 +73,7 @@ def exercise(compose, data):
     me = request("/api/auth/me", 200, cookie=first)
     assert me["username"] == "drew" and me["role"] == "admin"
     third = login(password)
-    changed = secrets.token_urlsafe(24)
+    changed = secrets.token_urlsafe(6)  # Exercise passwords below the former 12-byte minimum.
     request("/api/auth/password", 200, {"current": password, "next": changed}, first)
     request("/api/auth/me", 401, cookie=third)
     fresh = login(changed)
