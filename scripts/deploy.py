@@ -22,7 +22,7 @@ class Installation:
         self.project = project
         self.env = {**os.environ, "SERVICE_UID":str(os.getuid()), "SERVICE_GID":str(os.getgid()),
                     "ROOT":str(self.root), "COMPOSE_PROFILES":""}
-        for key in ("MOVIES_HOST", "TV_HOST", "MOVIES_IMAGE", "HTTPS_PORT", "HTTPS_BIND", "ADMIN_PORT", "JELLYFIN_CPUS"):
+        for key in ("MOVIES_HOST", "TV_HOST", "MOVIES_IMAGE", "HTTPS_PORT", "HTTPS_BIND", "JELLYFIN_CPUS"):
             self.env.pop(key, None)
         self.args = ["docker","compose","-p",project,"--env-file",str(self.root / "release.env"),
                      "-f",str(DEPLOY / "compose.yaml")]
@@ -33,22 +33,22 @@ class Installation:
                                 stdout=subprocess.PIPE if capture else None)
         return result.stdout.strip() if capture else result.returncode
 
-    def init(self, image, movies, tv, port, private):
+    def init(self, image, movies, tv, port):
         if os.getuid() == 0 or self.root.exists() or movies == tv:
             raise SystemExit("Use a new installation directory, distinct hosts and a non-root account.")
         if any(not re.fullmatch(r"[a-z0-9][a-z0-9.-]*[a-z0-9]", h) for h in (movies, tv)):
             raise SystemExit("Expected lowercase DNS names.")
         if not re.fullmatch(r"[a-z0-9./:_-]+:[a-zA-Z0-9._-]+", image) or image.endswith(":latest"):
             raise SystemExit("Specify a versioned image.")
-        if port == private or not all(0 < n <= 65535 for n in (port, private)):
-            raise SystemExit("Expected two distinct TCP ports.")
+        if not 0 < port <= 65535:
+            raise SystemExit("Expected a valid HTTPS port.")
         self.root.mkdir(mode=0o700, parents=True)
         for name in ("data/config","data/libraries","data/downloads","data/state","jellyfin","cache",
                      "secrets","tls","backups"):
             (self.root / name).mkdir(mode=0o700, parents=True)
         (self.root / "release.env").write_text(
             f"MOVIES_IMAGE={image}\nMOVIES_HOST={movies}\nTV_HOST={tv}\nHTTPS_PORT={port}\n"
-            f"ADMIN_PORT={private}\nHTTPS_BIND=127.0.0.1\n")
+            "HTTPS_BIND=127.0.0.1\n")
         (self.root / "limits.env").write_text("DREWH_RESERVE_BYTES=10737418240\n")
         suffix = "" if port == 443 else f":{port}"
         (self.root / "data/config/config.yaml").write_text(
@@ -99,7 +99,6 @@ def main():
     for key in ("image","movies","tv"):
         init.add_argument("--" + key, required=True)
     init.add_argument("--port", type=int, default=443)
-    init.add_argument("--private", type=int, default=9443)
     for op in ("bootstrap","up","down","status","logs","check","backup"):
         cmd.add_parser(op)
     recover = cmd.add_parser("restore")
@@ -109,7 +108,7 @@ def main():
     os.umask(0o077)
     site = Installation(args.root)
     if args.command == "init":
-        return site.init(args.image, args.movies, args.tv, args.port, args.private)
+        return site.init(args.image, args.movies, args.tv, args.port)
     if os.getuid() == 0 or not (site.root / "release.env").is_file():
         raise SystemExit("Select an initialized release and use its non-root service account.")
     with (site.root / ".operation.lock").open("a") as lock:

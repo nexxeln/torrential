@@ -23,10 +23,10 @@ def port():
 
 class Rehearsal(Installation):
     def prepare(self, version):
-        self.public, self.private = port(), port()
+        self.public = port()
         self.movies = f"movies-{self.project}.localhost"
         self.tv = f"tv-{self.project}.localhost"
-        self.init(image(version), self.movies, self.tv, self.public, self.private)
+        self.init(image(version), self.movies, self.tv, self.public)
         self.ca = self.root / "tls/fullchain.pem"
         subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
                         "-subj",f"/CN={self.movies}","-addext",f"subjectAltName=DNS:{self.movies},DNS:{self.tv}",
@@ -37,11 +37,10 @@ class Rehearsal(Installation):
         self.key = (self.root / "secrets/jellyfin-key").read_text().strip()
         self.up()
 
-    def request(self, path, payload=None, *, tv=False, private=False, status=200, cookie="", headers=None):
+    def request(self, path, payload=None, *, tv=False, status=200, cookie="", headers=None):
         host = self.tv if tv else self.movies
         authority = f"{host}:{self.public}"
-        conn = http.client.HTTPSConnection(host, self.private if private else self.public,
-                                           context=self.context, timeout=45)
+        conn = http.client.HTTPSConnection(host, self.public, context=self.context, timeout=45)
         # Keep SNI, Host and certificate validation intact while connecting locally.
         conn._create_connection = lambda address, *a, **k: socket.create_connection(("127.0.0.1",address[1]), *a, **k)
         try:
@@ -85,25 +84,33 @@ with sqlite3.connect('/state/state.db') as db:
         services = json.loads(self.compose("config","--format","json",capture=True))["services"]
         for name, service in services.items():
             assert int(service["user"].split(":")[0]) > 0 and service["read_only"]
-            assert all(p["target"] in (8443,8444) and p["host_ip"] == "127.0.0.1" for p in service.get("ports",[]))
+            assert all(p["target"] == 8443 and p["host_ip"] == "127.0.0.1" for p in service.get("ports",[]))
         assert self.request("/health", tv=True) == b"Healthy"
-        self.request("/Auth/Keys",tv=True,status=404)
+        self.request("/Startup/Configuration",tv=True,status=404)
+        self.request("/Auth/Keys",tv=True,status=401)
         self.request("/engine",{},status=404)
         self.request("/healthz/imports",status=404)
         self.request("/api/jobs",status=401)
         self.request("/api/auth/login",{},headers={"Origin":f"http://{self.movies}:{self.public}"},status=403)
         forged = {"X-Forwarded-For":"127.0.0.1", "X-Forwarded-Proto":"http", "Forwarded":"for=127.0.0.1"}
+        self.request("/api/admin/users",headers=forged,status=401)
         admin = self.login(headers=forged)
-        self.request("/api/admin/users",cookie=admin,status=404)
+        self.request("/api/admin/users",cookie=admin)
         self.request("/api/play",{"ref":"http://127.0.0.1/sample.torrent"},cookie=admin,status=403)
         password = secrets.token_urlsafe(22)
         member = {"username":"alice","password":password,"action":"create"}
-        listing = self.request("/api/admin/users",member,private=True,cookie=admin)
+        self.request("/api/admin/users",member,status=401)
+        self.request("/api/admin/users",member,cookie=admin,headers={"Origin":"https://example.org"},status=403)
+        listing = self.request("/api/admin/users",member,cookie=admin)
         alice = next(u for u in listing["users"] if u["username"] == "alice")
         user = self.login("alice",password)
-        self.request("/api/admin/users",private=True,cookie=user,status=403)
-        self.request("/api/admin/users",{"action":"revoke","id":alice["id"]},private=True,cookie=admin)
+        revoke = {"action":"revoke","id":alice["id"]}
+        self.request("/api/admin/users",cookie=user,status=403)
+        self.request("/api/admin/users",revoke,cookie=user,status=403)
+        self.request("/api/admin/cleanup?id="+alice["id"],cookie=user,status=403)
+        self.request("/api/admin/users",revoke,cookie=admin)
         self.request("/api/auth/me",cookie=user,status=401)
+        self.request("/api/admin/users",cookie=user,status=401)
         self.compose("exec","-T","movies","sh","-ec",
                      "echo rehearsal > /data/downloads/probe\nln /data/downloads/probe /data/libraries/probe")
         self.compose("exec","-T","jellyfin","sh","-ec","test -r /media/probe\ntest ! -w /media/probe")
@@ -111,9 +118,13 @@ with sqlite3.connect('/state/state.db') as db:
         # expire independently; explicit revocation is immediate.
         session = self.login("alice",password)
         new = secrets.token_urlsafe(24)
-        auth = self.request("/Users/AuthenticateByName",{"Username":"alice","Pw":password},tv=True,
-                            headers={"Authorization":'MediaBrowser Client="Test", Device="TV", DeviceId="rehearsal", Version="1"'})
+        client = {"Authorization":'MediaBrowser Client="Test", Device="TV", DeviceId="rehearsal", Version="1"'}
+        owner = self.request("/Users/AuthenticateByName",{"Username":"drew","Pw":self.password},tv=True,headers=client)
+        self.request("/Auth/Keys",tv=True,headers={"X-Emby-Token":owner["AccessToken"]})
+        self.request("/Sessions/Logout",{},tv=True,headers={"X-Emby-Token":owner["AccessToken"]},status=204)
+        auth = self.request("/Users/AuthenticateByName",{"Username":"alice","Pw":password},tv=True,headers=client)
         token = auth["AccessToken"]
+        self.request("/Auth/Keys",tv=True,headers={"X-Emby-Token":token},status=403)
         self.request("/Users/Password?userId="+alice["remote"],{"CurrentPw":password,"NewPw":new},
                      tv=True,headers={"X-Emby-Token":token},status=204)
         self.login("alice",password,status=403)
@@ -122,10 +133,13 @@ with sqlite3.connect('/state/state.db') as db:
         self.request("/api/auth/logout",{},cookie=session)
         self.request("/api/auth/me",cookie=session,status=401)
         logs = self.compose("logs","--no-color",capture=True)
-        for secret in (password,new,self.password,self.key,token,session.split("=")[1]):
-            assert secret not in logs, "Credential present in logs"
+        jellyfin_logs = list((self.root / "jellyfin/log").glob("*.log"))
+        assert jellyfin_logs, "Expected Jellyfin's persistent logs"
+        all_logs = logs + "".join(path.read_text() for path in jellyfin_logs)
+        for secret in (password,new,self.password,self.key,token,owner["AccessToken"],session.split("=")[1],admin.split("=")[1]):
+            assert secret not in all_logs, "Credential present in logs"
         assert '"service":"movies"' in logs and '"event": "healthy"' in logs
-        print("Passed: TLS, private admin routes, cookies, origin, permissions, revocation, password change and log redaction")
+        print("Passed: TLS, Movies and Jellyfin admin roles, cookies, origin, revocation, password change and log redaction")
         return admin, new
 
     def recovery(self, admin, password):
@@ -150,8 +164,9 @@ with sqlite3.connect('/state/state.db') as db:
         assert (self.root / "data/libraries/probe").samefile(self.root / "data/downloads/probe")
         self.up()
         self.request("/api/auth/me",cookie=admin,status=401)
+        self.request("/api/admin/users",cookie=admin,status=401)
         signed = self.login()
-        listing = self.request("/api/admin/users",private=True,cookie=signed)
+        listing = self.request("/api/admin/users",cookie=signed)
         assert {u["username"] for u in listing["users"]} == {"alice","drew"}
         self.login("alice",password)
         result = self.compose("run","--rm","--no-deps","-T","-e","DREWH_RESERVE_BYTES=9007199254740991",

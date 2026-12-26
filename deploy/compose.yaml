@@ -23,7 +23,6 @@ services:
     # Only the TLS listeners in the shared namespace have published ports.
     ports:
       - "${HTTPS_BIND:-127.0.0.1}:${HTTPS_PORT:?}:8443"
-      - "127.0.0.1:${ADMIN_PORT:?}:8444"
     volumes:
       - ${ROOT:?}/data:/data
       - state:/data/state
@@ -41,6 +40,9 @@ services:
   jellyfin:
     <<: *service
     image: jellyfin/jellyfin:10.11.8
+    environment:
+      # SessionManager logs access tokens at Information during logout.
+      JELLYFIN_Serilog__MinimumLevel__Override__Emby.Server.Implementations.Session.SessionManager: Warning
     cpus: "${JELLYFIN_CPUS:-2}"
     volumes:
       - ${ROOT}/jellyfin:/config

@@ -35,7 +35,7 @@ and state volume name.
 make release-image VERSION=0.1.0-rc1
 SITE=/srv/drewh
 python3 -B scripts/deploy.py "$SITE" init --image "$IMAGE" \
-  --movies movies.example.org --tv tv.example.org --port 443 --private 9443
+  --movies movies.example.org --tv tv.example.org --port 443
 python3 -B scripts/deploy.py "$SITE" bootstrap
 ```
 
@@ -53,11 +53,10 @@ renewal and recreate the proxy after renewal. Review `release.env`:
 - `MOVIES_HOST`, `TV_HOST`, and `HTTPS_PORT` match the origins written to
   `data/config/config.yaml`. Update both together when changing hosts.
 - `HTTPS_BIND` defaults to `127.0.0.1`. Leave it there for rehearsal.
-  `ADMIN_PORT` always binds to loopback. For private administration tunnel
-  the configured HTTPS port on a separate client to this loopback port and
-  resolve the same public names locally on that client. Preserve the original
-  host, port and HTTPS origin. Avoid a wildcard or port-forward to the admin
-  listener. Caddy terminates TLS, replaces proxy headers and connects to
+  Administrators use the same HTTPS sites as members. Movies and Jellyfin
+  enforce their own roles. Check [authorization](appbox.md#https-authorization-checks)
+  with anonymous, member and administrator requests.
+  Caddy terminates TLS, replaces proxy headers and connects to
   Movies on loopback in its network namespace. It omits access logs to keep
   credentials and media URLs out of logs.
 - `JELLYFIN_CPUS` defaults to 2. Set [resource variables](auth-testing.md#resource-limits)
@@ -82,7 +81,7 @@ Before exposing any address, review the firewall, DNS, certificates,
 Jellyfin's remote-access setting and proxy trust, tracker requirements and
 the host's disk and CPU budget. Jellyfin's wizard starts with remote access
 off. Its own authentication and permissions remain essential on its public
-API. Keep administrative access on a private network. The release rehearsal
+API. Keep setup and engine endpoints private. The release rehearsal
 does not establish that any particular seedbox or TV supports this setup.
 
 ## Monitor and back up

@@ -56,6 +56,9 @@ services:
   jellyfin:
     image: jellyfin/jellyfin:10.11.8
     user: "${DEV_UID}:${DEV_GID}"
+    environment:
+      # SessionManager logs access tokens at Information during logout.
+      JELLYFIN_Serilog__MinimumLevel__Override__Emby.Server.Implementations.Session.SessionManager: Warning
     ports:
       - "127.0.0.1::8096"
     volumes:

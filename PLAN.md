@@ -390,8 +390,9 @@ automatic updates, remote rollout and physical TV playback.
 
 ### Security
 
-- [x] Put Torrential and Jellyfin behind HTTPS using a reverse proxy. Keep
-      Prowlarr, internal administration, and service traffic private.
+- [x] Put Torrential and Jellyfin behind HTTPS using a reverse proxy. Enforce
+      admin roles on the same HTTPS sites. Keep Prowlarr, initial setup,
+      engine RPC and service traffic private.
 - [x] Verify trusted proxy handling, cookie settings, authorization, session
       revocation, and credential redaction in the deployed configuration.
 - [x] Restrict user-supplied network destinations and validate filesystem boundaries.
