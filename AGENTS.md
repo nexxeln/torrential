@@ -17,7 +17,7 @@ Run commands from the current workspace root with Docker running.
   Use the printed `*.localhost` hostnames to keep browser sessions separate.
 - Use `make logs` to follow service logs. `make down` stops the stack and
   preserves its data.
-- Each JJ workspace has its own Compose project, ports, state volume, and
+- Each Git worktree has its own Compose project, ports, state volume, and
   `.dev/` directory. Use the Make targets in your own workspace and leave
   other agents' stacks alone. Keep credentials and `.dev/` contents private.
 - **Never run `make reset` without explicit user permission.** It deletes

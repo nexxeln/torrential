@@ -68,12 +68,12 @@ until authentication and isolation have been verified.
 - [x] Establish a separate migration history for fork-specific schema changes.
       Upstream currently uses an ordered migration list and SQLite `user_version`.
 
-### Parallel development with JJ workspaces
+### Parallel development with Git worktrees
 
 Each agent must be able to build, run, test, and tear down the full Compose
-stack from its own JJ workspace (worktree) without coordinating with other agents.
+stack from its own Git worktree without coordinating with other agents.
 
-- [x] Provide one documented startup command that works from a fresh `jj workspace add`.
+- [x] Document one startup command that works in a fresh Git worktree.
       Bootstrap dependencies, including `vendor/btorrent`, and generate local
       development configuration without relying on files from the default workspace.
 - [x] Derive a unique Compose project name from the workspace path. Scope containers,
@@ -106,7 +106,7 @@ volume for `/data/state` so SQLite runs on a local Linux filesystem.
 **Starting points:** `docker/Dockerfile`, `scripts/release.py`, `pkg/daemon/config.blood`,
 `pkg/daemon/update_release.blood`, `pkg/daemon/exposure.blood`, `pkg/daemon/db.blood`.
 
-**Acceptance:** Start two fresh JJ workspaces concurrently without manual edits.
+**Acceptance:** Start the stack in two fresh Git worktrees concurrently without manual edits.
 Verify that each serves its own build, reaches its own Jellyfin instance, supports
 search and playback, and retains state across container recreation. Create a user
 and hardlink a test file in one stack; neither should appear in the other. Rebuild,

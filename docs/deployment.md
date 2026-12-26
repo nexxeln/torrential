@@ -137,7 +137,7 @@ on the same filesystem with media in place.
 ## Upstream updates
 
 Review changes from `https://github.com/nexxeln/torrential` on a separate
-branch or JJ workspace. Compare Blood sources and the pinned `vendor/btorrent`
+branch or Git worktree. Compare Blood sources and the pinned `vendor/btorrent`
 commit, then port selected changes. Upstream schema history ends at 9 in
 this fork. Append new steps to `movies_migrations()` and keep deployed
 steps fixed. Refresh the embedded image with `python3 scripts/database_image.py`

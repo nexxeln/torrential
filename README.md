@@ -86,14 +86,14 @@ for browser links. The CLI reads `JELLYFIN_API_KEY` or the file named by
 run `torrential jellyfin status`, `torrential jellyfin users`, or
 `torrential jellyfin libraries`. Each accepts `--json`.
 
-### Parallel JJ workspaces
+### Parallel Git worktrees
 
-Run `make dev` from each workspace root, including fresh `jj workspace add`
-checkouts. The resolved checkout path determines the Compose project, image
+Run `make dev` from the root of each worktree created with `git worktree add`.
+The resolved checkout path determines the Compose project, image
 names, and browser hostnames. Docker assigns loopback ports, which can change
 after container recreation. Use the printed `*.localhost` URLs in a browser
 that supports them (e.g. Chrome) to keep session cookies separate across stacks.
-Use `make down` before moving or forgetting a workspace.
+Use `make down` before moving or removing a worktree.
 
 The engine's SQLite database lives in a project-specific Docker volume at
 `/data/state` so locking works on macOS. The app sees the ignored `.dev/data`
