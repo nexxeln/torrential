@@ -109,6 +109,9 @@ PHASE=10` for the cumulative media and browser tests followed by the optimized
 release rehearsal. `make release-test` runs just the HTTPS and recovery checks.
 Both use disposable stacks. The release build creates a versioned local image.
 
+For production, see the [Appbox deployment plan](docs/appbox.md) and
+[single-node Swarm stack](deploy/stack.yml) for Movies, Jellyfin and Caddy.
+
 ## Upstream documentation
 
 The remaining instructions are historical reference for Torrential. Use

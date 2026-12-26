@@ -1,0 +1,72 @@
+{
+	auto_https off
+	servers :8443 {
+		protocols h1 h2
+		listener_wrappers {
+			proxy_protocol {
+				timeout 5s
+				allow {$APPBOX_GATEWAY}/32
+				fallback_policy reject
+			}
+			tls
+		}
+	}
+}
+
+(headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+}
+
+(upstream) {
+	import headers
+	reverse_proxy {args[0]} {
+		header_up -Forwarded
+		header_up -X-Real-IP
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto https
+	}
+}
+
+(movies) {
+	tls /certs/movies/fullchain.cer /certs/movies/movies.drewh.net.key
+	@internal path /engine* /healthz* /api/cast* /api/ffmpeg /api/devices* /api/pair*
+	respond @internal 404
+	import upstream movies:47919
+}
+
+(tv) {
+	tls /certs/tv/fullchain.cer /certs/tv/tv.drewh.net.key
+	import upstream jellyfin:8096
+}
+
+https://movies.drewh.net:8443 {
+	respond /api/admin* 404
+	import movies
+}
+
+https://tv.drewh.net:8443 {
+	@internal path_regexp private (?i)^/(startup|auth/keys|system/configuration|system/logs|system/restart|system/shutdown|library/virtualfolders|scheduledtasks|plugins|packages|repositories)(/|$)
+	respond @internal 404
+	import tv
+}
+
+# Private HTTPS via SSH local-to-Unix-socket forwarding. No published port.
+https://movies.drewh.net:8444 {
+	bind unix//admin/https.sock|0600
+	import movies
+}
+
+https://tv.drewh.net:8444 {
+	bind unix//admin/https.sock|0600
+	import tv
+}
+
+http://127.0.0.1:8081 {
+	bind 127.0.0.1
+	respond /ready 200
+}

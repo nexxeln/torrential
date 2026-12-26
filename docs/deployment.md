@@ -1,5 +1,9 @@
 # Deploy and recover Drewh Movies
 
+For the live VPS, follow the [single-node Swarm plan](appbox.md).
+The Compose commands below manage a separate installation with a different
+SQLite volume. Never run Compose `up` or `restore` against the Swarm site.
+
 The release rehearsal runs on loopback. It creates temporary credentials,
 two test hostnames, a short-lived TLS certificate and a private Docker volume.
 It doesn't publish images, install a system CA, or change the development

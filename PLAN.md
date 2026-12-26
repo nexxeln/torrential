@@ -7,7 +7,8 @@ through Drewh Movies. This plan uses `torrential` for existing technical names.
 
 ## Design decisions
 
-- Deploy Torrential and Jellyfin together with Docker Compose. Prowlarr is optional.
+- Use Docker Compose for development and release rehearsals. Deploy Movies,
+  Jellyfin and Caddy together on single-node Docker Swarm on Appbox.
 - Use Jellyfin as the authentication authority. Torrential stores no user passwords.
   Users enter the same credentials in both apps. Each app issues its own sessions;
   automatic browser single sign-on is outside the initial scope.
@@ -384,7 +385,8 @@ cannot exhaust reserved disk capacity or bypass configured limits.
 The current scope is a [local release rehearsal](docs/deployment.md).
 `make phase-test PHASE=10` runs all media scenarios, builds a versioned
 image and exercises the HTTPS deployment with temporary certificates.
-Registry publication, remote rollout and physical TV playback await hosting.
+The [Appbox deployment checklist](docs/appbox.md) tracks registry publication,
+automatic updates, remote rollout and physical TV playback.
 
 ### Security
 
