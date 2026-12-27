@@ -70,6 +70,8 @@ fn places(dir: str, name: str, names: Vec<str>) -> std.Set<str> {
     let taken: std.Set<str> = std.Set.new()
     for n in names {
         let at = inside(dir, name, n) ?? ""
+        // A file called like one that a pull writes its note to takes the name of that note.
+        if daemon.files.temporary_of(std.text.ascii_lower_str(at)) is .Some(note) { let _ = taken.insert(note) }
         while at != "" && taken.insert(std.text.ascii_lower_str(at)) { at = daemon.files.parent(at) ?? "" }
     }
     taken
@@ -173,6 +175,8 @@ fn copy_locked(out: std.os.Fd, from: Remote, route: str, size: u64, path: str, m
     }
     if !is_named(out, part)? { return .None }
     let left = length(out, part)?
+    // Only the pull that holds the lock writes the note, so what is left of writing it is from one that was killed.
+    if left > 0 { daemon.files.remove_temporaries("$part.flushed") }
     let safe = Safe.read("$part.flushed", left)
     let resumed_at = if left > size { size } else { safe.len }
     try {
