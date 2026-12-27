@@ -452,7 +452,7 @@ pub fn App.stage_settle(mut a: App) needs { Page } {
         a.stage.waits_from = if waits { .Some(now) } else { .None }
         a.stage.impatient = false
     }
-    let starves = waits && !(job is .Some(j) && (j.progress.down_rate > 0 || j.status is .Done { .. }))
+    let starves = waits && !a.is_here() && !(job is .Some(j) && j.progress.down_rate > 0)
     if starves != a.stage.starves_from.is_some() {
         a.stage.starves_from = if starves { .Some(now) } else { .None }
         a.stage.starved = false

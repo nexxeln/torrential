@@ -87,6 +87,8 @@ struct Torrent {
     check: Check = .Idle
     own_pause_pending: bool = false
     failed: bool = false
+    /// The wanted files that the session goes on without, because another file has their place, and where each is.
+    blocked: Vec<daemon.Blocked> = []
     /// Some of it is verified, and was told of.
     begun: bool = false
     readers: Vec<Reader> = []
@@ -259,9 +261,12 @@ fn Keeper.do_pause(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails
     try { k.session.pause(t)? } catch { e => fail Trouble.of(e).about(id) }
 }
 
+/// The library looks at blocked files again, and says so when they still are.
 fn Keeper.do_resume(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { Trouble } {
-    let t = k.known(id)?
-    try { k.session.resume(t)? } catch { e => fail Trouble.of(e).about(id) }
+    let s = k.status(id)?
+    try { k.session.resume(s.torrent)? } catch { e => fail Trouble.of(e).about(id) }
+    // One that is loading its files looks at them already, and goes on without the same ones.
+    if s.state != .CheckingResumeData { k.block(id, []) }
 }
 
 /// Has the library pause the torrent as soon as its files are checked. Pausing it only once we hear of the check is too late:
@@ -276,6 +281,25 @@ fn Keeper.pause_once_checked(mut k: Keeper, id: core.TorrentId, on: bool) needs 
 fn Keeper.do_recheck(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { Trouble } {
     let t = k.known(id)?
     try { k.session.recheck(t)? } catch { e => fail Trouble.of(e).about(id) }
+    k.block(id, [])
+}
+
+/// Notes which files the torrent goes on without, and says so when they are others than before.
+fn Keeper.block(mut k: Keeper, id: core.TorrentId, files: Vec<daemon.Blocked>) {
+    let i = match k.at(id) { .Some(i) => i, .None => return }
+    if k.torrents[i].blocked == files { return }
+    k.torrents[i].blocked = files.clone()
+    k.events.push(.Blocked { id, files: files.clone() })
+}
+
+/// The library looks at a file again that is chosen anew, and at the last one that is left. Call it before `wanted` applies.
+fn Keeper.choose(mut k: Keeper, id: core.TorrentId, wanted: Vec<bool>) {
+    let i = match k.at(id) { .Some(i) => i, .None => return }
+    if k.torrents[i].blocked.is_empty() { return }
+    let before = k.torrents[i].wanted.clone() ?? []
+    let still = k.torrents[i].blocked.filter { b => let n = b.file.to_u64(); n < before.len() && before[n] && n < wanted.len() && wanted[n] }
+    let others = [n for n in 0..wanted.len() if wanted[n] && !still.any({ b => b.file.to_u64() == n })]
+    k.block(id, if others.is_empty() { [] } else { still })
 }
 
 fn Keeper.apply_selection(mut k: Keeper, id: core.TorrentId) needs { std.sys.Clock } fails { core.Error } {
@@ -305,6 +329,36 @@ fn Keeper.start_hashing(mut k: Keeper, id: core.TorrentId, hold: bool) needs { s
     try { k.do_recheck(id)? } catch { e => fail e.error() }
     if hold { try { k.do_resume(id)? } catch { e => fail e.error() } }
     k.torrents[k.torrent(id)?].check = .Hashing { hold, started: false }
+}
+
+/// Hears that another file has the place of the torrent's file at `path`. False when that is not what `error` says. The library
+/// goes on without the file, or has stopped when it has no other one to load.
+fn Keeper.taken(mut k: Keeper, id: core.TorrentId, path: str, operation: btorrent.Operation, error: btorrent.Fault) -> bool needs { std.sys.Fs } {
+    if !(operation is .FileOpen) || error.category != "system" || error.code != std.os.EEXIST { return false }
+    let s = match (try k.status(id)) { .Ok(s) => s, .Err(_) => return false }
+    // The system says the same when a file has the place of a folder, and that stops the whole torrent.
+    if s.error is .Some(_) && !daemon.files.is_file(path) { return false }
+    let i = match k.at(id) { .Some(i) => i, .None => return false }
+    let file = k.file_at(i, s, path) ?? return false
+    let all = k.torrents[i].blocked.filter { b => b.file != file }
+    all.push(daemon.Blocked { file, path: path.clone() })
+    all.sort_by({ a, b => a.file.cmp(b.file) })
+    k.block(id, all)
+    if s.error is .Some(_) { k.stop_with(id, daemon.admission.in_the_way(id, all)) }
+    true
+}
+
+/// The number torrential lists the file at `path` with.
+fn Keeper.file_at(k: Keeper, i: u64, s: btorrent.TorrentStatus, path: str) -> Option<u32> {
+    let files = match k.torrents[i].files { .Some(files) => files.clone(), .None => return .None }
+    let layout: Option<btorrent.FileLayout> = try k.session.layout(s.torrent)
+    let layout = layout?
+    for n in 0..files.len() {
+        let name = layout.files[files[n].to_u64()].path.clone()
+        for r in s.renamed_files { if r.0 == files[n] { name = r.1.clone() } }
+        if btorrent.disk.below(s.save_path, name) == path { return .Some(n.to_u32()) }
+    }
+    .None
 }
 
 fn Keeper.stop_with(mut k: Keeper, id: core.TorrentId, error: core.Error) {
@@ -379,7 +433,7 @@ fn Keeper.hear_of(mut k: Keeper, id: core.TorrentId, alert: btorrent.Alert) need
         .TorrentError { path, error, .. } => k.stop_with(id, storage_error(id, k.place(id, path), error)),
         .FileError { path, operation, error, .. } => {
             daemon.log.say("${short(id)} ${operation.name()} failed on $path: ${told(error)}")
-            k.stop_with(id, storage_error(id, .Some(path.clone()), error))
+            if !k.taken(id, path, operation, error) { k.stop_with(id, storage_error(id, .Some(path.clone()), error)) }
         },
         .FilePrio { .. } => {
             k.torrents[i].unconfirmed -= std.num.min<u32>(k.torrents[i].unconfirmed, 1)
@@ -572,8 +626,14 @@ fn Keeper.stats_of(mut k: Keeper, i: u64) -> bool {
     let stats = sample(s, k.torrents[i])
     stats.piece_map = k.piece_map(i)
     stats.missing = k.missing(i, s)
+    stats.blocked = blocked_bytes(s, k.torrents[i])
     if stats.verified > 0 { k.torrents[i].begun = true }
     k.events.push(.Stats { id, stats })
+    // The library goes on forever once only blocked files are missing.
+    let t = k.torrents[i]
+    if !t.blocked.is_empty() && t.check == Check.Idle && t.unconfirmed == 0 && s.state is .Downloading && stats.missing is .Some(m) && m.pieces == 0 {
+        k.stop_with(id, daemon.admission.in_the_way(id, t.blocked))
+    }
     true
 }
 
@@ -596,19 +656,37 @@ fn Keeper.piece_map(k: Keeper, i: u64) -> Option<core.PieceMap> {
     .Some(core.PieceMap { slices })
 }
 
-/// The wanted pieces that are not here, and how many of those no connected peer has.
+/// The wanted pieces that are not here, and how many of those no connected peer has. Those only for blocked files don't count.
 fn Keeper.missing(k: Keeper, i: u64, s: btorrent.TorrentStatus) -> Option<daemon.Missing> {
     if k.torrents[i].files.is_none() || k.torrents[i].wanted.is_none() || !s.has_metadata { return .None }
     let priorities = match (try k.session.piece_priorities(s.torrent)) { .Ok(p) => p, .Err(_) => return .None }
     // The library's own count takes every missing piece for one that no peer has.
     let copies = match (try k.session.piece_availability(s.torrent)) { .Ok(c) => c, .Err(_) => return .None }
     let out = daemon.Missing { pieces: 0, unavailable: 0 }
+    let blocked = k.blocked_pieces(i, s.torrent)
     for p in 0..s.pieces.len() {
-        if s.pieces.has(p) || p < priorities.len() && priorities[p] == btorrent.Priority.SKIP { continue }
+        if s.pieces.has(p) || !blocked.is_empty() && blocked[p] || p < priorities.len() && priorities[p] == btorrent.Priority.SKIP { continue }
         out.pieces += 1
         if p >= copies.len() || copies[p] == 0 { out.unavailable += 1 }
     }
     .Some(out)
+}
+
+/// For each piece, whether it is wanted only for blocked files. Empty when none is blocked.
+fn Keeper.blocked_pieces(k: Keeper, i: u64, torrent: btorrent.TorrentId) -> Vec<bool> {
+    let t = k.torrents[i]
+    let (files, wanted) = match (t.files, t.wanted) { (.Some(files), .Some(wanted)) => (files.clone(), wanted.clone()), _ => return [] }
+    if t.blocked.is_empty() { return [] }
+    let layout = match (try k.session.layout(torrent)) { .Ok(l) => l, .Err(_) => return [] }
+    let out: Vec<bool> = Vec.filled(layout.pieces().to_u64(), false)
+    for blocked in [true, false] {
+        for n in 0..std.num.min<u64>(files.len(), wanted.len()) {
+            if !wanted[n] || t.blocked.any({ b => b.file.to_u64() == n }) != blocked { continue }
+            let (first, end) = layout.piece_range(files[n], 0, layout.files[files[n].to_u64()].size)
+            for p in first..end { out[p.to_u64()] = blocked }
+        }
+    }
+    out
 }
 
 /// Says when the bound interface goes down or comes back. Trackers that failed meanwhile can wait up to an hour to be
@@ -659,7 +737,9 @@ fn Keeper.act(mut k: Keeper, order: daemon.Order, waited: bool = true) -> daemon
     match order {
         .Add(t) => k.add(t)?,
         .Select { id, wanted } => {
-            k.torrents[k.torrent(id)?].wanted = .Some(wanted.clone())
+            let i = k.torrent(id)?
+            k.choose(id, wanted)
+            k.torrents[i].wanted = .Some(wanted.clone())
             k.apply_selection(id)?
         },
         .Pause(id) => k.pause(id)?,
@@ -775,6 +855,7 @@ fn Keeper.resume(mut k: Keeper, id: core.TorrentId) needs { std.sys.Clock, std.s
         .Hashing { started, .. } => k.torrents[i].check = .Hashing { hold: false, started },
         .Idle => {},
     }
+    k.torrents[i].failed = false
     try { k.pause_once_checked(id, false)? } catch { e => fail e.error() }
     try { k.do_resume(id)? } catch { e => fail e.error() }
     k.report_if_finished(id)
@@ -942,6 +1023,17 @@ fn verified(s: btorrent.TorrentStatus, files: Option<Vec<u32>>, wanted: Option<V
         out.push(if chosen[n] && at < s.files.len() { s.files[at].verified } else { 0 })
     }
     out
+}
+
+/// How many bytes of blocked files are missing.
+fn blocked_bytes(s: btorrent.TorrentStatus, t: Torrent) -> u64 {
+    let sum: u64 = 0
+    let files = match t.files { .Some(files) => files.clone(), .None => return 0 }
+    for b in t.blocked {
+        let at = files[b.file.to_u64()].to_u64()
+        if at < s.files.len() { sum += s.files[at].size - s.files[at].verified }
+    }
+    sum
 }
 
 fn sample(s: btorrent.TorrentStatus, t: Torrent) -> daemon.Stats {

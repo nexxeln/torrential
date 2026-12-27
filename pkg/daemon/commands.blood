@@ -29,7 +29,7 @@ pub struct FilesInfo {
 }
 
 @derive(Eq, Show)
-pub struct DownloadFiles { pub wanted: Vec<bool>, pub verified: FileBytes }
+pub struct DownloadFiles { pub wanted: Vec<bool>, pub verified: FileBytes, pub errors: Vec<core.FileError> = [] }
 
 @derive(Eq, Show)
 pub enum FileBytes {

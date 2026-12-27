@@ -27,7 +27,9 @@ fn App.files_panel(a: App) -> web.dom.Node needs { Page } {
     if !a.stage.files || videos.is_empty() { return none() }
     let shared = shared_start([spaced_name(f.path) for f in videos])
     let rows: Vec<web.dom.Node> = []
+    let job = a.playing_job()
     for f in videos {
+        let error: Option<core.Error> = match job { .Some(j) => j.error_of(f.index), .None => .None }
         let whole = spaced_name(f.path)
         let here = f.index == a.stage.file
         let seen = match web.storage.position(a.stage.id, f.index) { .Some(p) => p.finished, .None => false }
@@ -38,6 +40,7 @@ fn App.files_panel(a: App) -> web.dom.Node needs { Page } {
                 div("min-w-0 flex-1", [
                     say("div", "truncate font-medium text-ink", web.text.trim(whole[shared.len()..whole.len()])),
                     say("div", "text-xs text-pencil tabular-nums", web.text.glue([web.format.bytes(f.size.to_f64()), if here { " · playing" } else { "" }])),
+                    if error is .Some(e) { say("div", "text-xs text-pretty text-error", web.format.sentence(e.message)) } else { none() },
                 ]),
                 if seen { svg_named(web.icon.CHECK_16, "size-4 h-lh shrink-0 fill-action", "Watched") } else { none() },
             ]),

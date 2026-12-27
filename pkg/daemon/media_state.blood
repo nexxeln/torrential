@@ -80,7 +80,14 @@ pub fn tracks_of(ctx: daemon.Ctx, id: core.TorrentId, index: u32) -> Media needs
     let found = ctx.ffmpeg.found()
     match found {
         .Installed(programs) | .Fetched(programs) => {
-            let media = probe(programs.ffprobe, daemon.http.url(ctx.http_port, id, index, name), name)?
+            let media = match (try probe(programs.ffprobe, daemon.http.url(ctx.http_port, id, index, name), name)) {
+                .Ok(media) => media,
+                .Err(e) => {
+                    // Why the file cannot be read, when the engine knows it by now.
+                    let _ = ctx.stream_file(id, index)?
+                    fail e
+                }
+            }
             ctx.media.probes.with { mut p => p.put((id, index), media) }
             media
         }
