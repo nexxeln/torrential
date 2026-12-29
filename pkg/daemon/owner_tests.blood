@@ -783,9 +783,11 @@ fn case_a_changed_file_shows_its_error_alone(root: str, swarm: daemon.fake.Swarm
         // It is not waited for by whoever plays it, and the others play.
         expect(match stream_of(h, set, 1) { .Err(e) => e.message == LEFT_ALONE, .Ok(_) => false })
         expect(stream_of(h, set, 0).is_ok() && stream_of(h, set, 2).is_ok())
-        // After a check that only reports, the engine would write over it.
-        let refused = failure<Vec<(str, str)>>(try h.verify(named(set), false))
-        expect(refused.code == core.ErrorCode.PathConflict && refused.message == "$LEFT_ALONE; after a check the download would write over it")
+        // A check that only reports leaves it alone too.
+        expect(h.verify(named(set), false)? == [("222222", "checking")])
+        let after = h.until("the check is over", { jobs => jobs[0].status == core.JobStatus.Downloading })[0]
+        expect(after.file_errors == job.file_errors)
+        expect(swarm.own_all(set.info_hash.id()) == .Some(false))
         // Resuming a running download looks again.
         expect(h.resume([named(set)], false)? == [("222222", "resumed")])
         let _ = h.until("the error shows again", { jobs => jobs[0].file_errors.len() == 1 })
@@ -819,7 +821,10 @@ fn case_a_download_stops_once_only_a_changed_file_is_missing(root: str, swarm: d
         let (set, _) = season(r, 35)
         let job = h.jobs()[0]
         expect(stopped_by(job).message == LEFT_ALONE && job.file_errors.len() == 1 && job.file_errors[0].index == 1)
-        expect(failure<Vec<(str, str)>>(try h.verify(named(set), false)).code == core.ErrorCode.PathConflict)
+        // A check that only reports changes nothing about that.
+        expect(h.verify(named(set), false)? == [(named(set), "checking")])
+        let job = h.until_all(["error"])[0]
+        expect(stopped_by(job).message == LEFT_ALONE && job.file_errors.len() == 1 && swarm.own_all(set.info_hash.id()) == .Some(false))
         // The others are whole: they play from disk, and the download stays as it is.
         expect(match stream_of(h, set, 0) { .Ok(f) => f.complete, .Err(_) => false })
         expect(stopped_by(r.play(h, by_id(set), [0, 2])?).message == LEFT_ALONE)

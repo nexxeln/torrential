@@ -104,7 +104,7 @@ struct Reader { who: u64, left: bool, file: u32, size: u64, began: u64, lead: u6
 enum Check {
     Idle,
     /// The library was checking resume data, and hashes once it is done.
-    Queued { hold: bool },
+    Queued { hold: bool, own_all: bool },
     /// A recheck moves the torrent to `CheckingResumeData`, so a `TorrentChecked` before that move belongs to an earlier check.
     Hashing { hold: bool, started: bool },
 }
@@ -278,9 +278,10 @@ fn Keeper.pause_once_checked(mut k: Keeper, id: core.TorrentId, on: bool) needs 
     try { k.session.set_flags(s.torrent, s.flags)? } catch { e => fail Trouble.of(e).about(id) }
 }
 
-fn Keeper.do_recheck(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { Trouble } {
+/// `own_all` is `daemon.Order.Recheck`'s.
+fn Keeper.do_recheck(mut k: Keeper, id: core.TorrentId, own_all: bool) needs { std.sys.Fs } fails { Trouble } {
     let t = k.known(id)?
-    try { k.session.recheck(t)? } catch { e => fail Trouble.of(e).about(id) }
+    try { if own_all { k.session.recheck(t)? } else { k.session.recheck_own(t)? } } catch { e => fail Trouble.of(e).about(id) }
     k.block(id, [])
 }
 
@@ -325,8 +326,8 @@ fn Keeper.report_if_finished(mut k: Keeper, id: core.TorrentId) {
     if (try k.status(id)) is .Ok(s) && s.state is .Finished | .Seeding { k.events.push(.Finished { id }) }
 }
 
-fn Keeper.start_hashing(mut k: Keeper, id: core.TorrentId, hold: bool) needs { std.sys.Fs } fails { core.Error } {
-    try { k.do_recheck(id)? } catch { e => fail e.error() }
+fn Keeper.start_hashing(mut k: Keeper, id: core.TorrentId, hold: bool, own_all: bool) needs { std.sys.Fs } fails { core.Error } {
+    try { k.do_recheck(id, own_all)? } catch { e => fail e.error() }
     if hold { try { k.do_resume(id)? } catch { e => fail e.error() } }
     k.torrents[k.torrent(id)?].check = .Hashing { hold, started: false }
 }
@@ -497,10 +498,12 @@ fn Keeper.state_changed(mut k: Keeper, id: core.TorrentId, to: btorrent.State) n
     let i = match k.at(id) { .Some(i) => i, .None => return }
     match (k.torrents[i].check, to) {
         (.Hashing { hold, started: false }, .CheckingResumeData) => k.torrents[i].check = .Hashing { hold, started: true },
-        (.Queued { hold }, .CheckingFiles) => {
+        // The library hashes by itself now, and leaves other files alone.
+        (.Queued { hold, own_all: false }, .CheckingFiles) => {
             k.torrents[i].check = .Hashing { hold, started: true }
             if hold && (try k.do_resume(id)) is .Err(e) { k.events.push(.Failed { id, error: e.error() }) }
         },
+        (.Queued { hold, own_all: true }, .CheckingFiles) => if (try k.start_hashing(id, hold, true)) is .Err(error) { k.events.push(.Failed { id, error: error.clone() }) },
         _ => {},
     }
     if k.torrents[i].check is .Hashing { hold: true, started: true } && (try k.pause_once_checked(id, true)) is .Err(e) { k.events.push(.Failed { id, error: e.error() }) }
@@ -517,7 +520,7 @@ fn Keeper.checked(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } {
     let i = match k.at(id) { .Some(i) => i, .None => return }
     match k.torrents[i].check {
         .Idle | .Hashing { started: false, .. } => {},
-        .Queued { hold } => if (try k.start_hashing(id, hold)) is .Err(error) { k.events.push(.Failed { id, error: error.clone() }) },
+        .Queued { hold, own_all } => if (try k.start_hashing(id, hold, own_all)) is .Err(error) { k.events.push(.Failed { id, error: error.clone() }) },
         .Hashing { hold, started: true } => {
             k.torrents[i].check = .Idle
             match (try k.counts(id)) {
@@ -744,7 +747,7 @@ fn Keeper.act(mut k: Keeper, order: daemon.Order, waited: bool = true) -> daemon
         },
         .Pause(id) => k.pause(id)?,
         .Resume(id) => k.resume(id)?,
-        .Recheck(id) => k.recheck(id)?,
+        .Recheck { id, own_all } => k.recheck(id, own_all)?,
         .SaveResume(id) => k.save(id, .Always)?,
         .SaveIfProgressed(id) => k.save(id, .Progressed)?,
         .Remove(id) => k.remove(id)?,
@@ -851,7 +854,7 @@ fn Keeper.pause(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { 
 fn Keeper.resume(mut k: Keeper, id: core.TorrentId) needs { std.sys.Clock, std.sys.Fs } fails { core.Error } {
     let i = k.torrent(id)?
     match k.torrents[i].check {
-        .Queued { .. } => k.torrents[i].check = .Queued { hold: false },
+        .Queued { own_all, .. } => k.torrents[i].check = .Queued { hold: false, own_all },
         .Hashing { started, .. } => k.torrents[i].check = .Hashing { hold: false, started },
         .Idle => {},
     }
@@ -861,14 +864,14 @@ fn Keeper.resume(mut k: Keeper, id: core.TorrentId) needs { std.sys.Clock, std.s
     k.report_if_finished(id)
 }
 
-fn Keeper.recheck(mut k: Keeper, id: core.TorrentId) needs { std.sys.Fs } fails { core.Error } {
+fn Keeper.recheck(mut k: Keeper, id: core.TorrentId, own_all: bool) needs { std.sys.Fs } fails { core.Error } {
     let s = try { k.status(id)? } catch { e => fail e.error() }
     let hold = s.paused
     match s.state {
-        .CheckingResumeData => k.torrents[k.torrent(id)?].check = .Queued { hold },
-        // The library is already hashing every piece and ignores a recheck.
-        .CheckingFiles if !hold => k.torrents[k.torrent(id)?].check = .Hashing { hold, started: true },
-        _ => k.start_hashing(id, hold)?,
+        .CheckingResumeData => k.torrents[k.torrent(id)?].check = .Queued { hold, own_all },
+        // The library is already hashing every piece.
+        .CheckingFiles if !hold && !own_all => k.torrents[k.torrent(id)?].check = .Hashing { hold, started: true },
+        _ => k.start_hashing(id, hold, own_all)?,
     }
 }
 

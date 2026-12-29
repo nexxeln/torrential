@@ -238,7 +238,6 @@ fn Owner.verify(mut o: Owner, id: core.TorrentId, repair: bool) -> core.Change n
             .hinted("torrential wait $name --until metadata").then("torrential wait $name --until metadata"),
     }
     if repair && o.jobs[i].selected_size() is .Some(size) { daemon.admission.check_size(size, o.jobs[i].record.cap, .Some(id))? }
-    if !repair && !o.jobs[i].blocked.is_empty() { fail daemon.admission.check_writes_over(id, o.jobs[i].blocked) }
     if o.jobs[i].verify.is_some() || o.jobs[i].observed == Observed.InEngine(.Checking) { return o.change(id, .Checking) }
     if o.jobs[i].observed is .InEngine(.Pausing | .Finishing { .. }) {
         fail core.Error.new(.JobConflict, "$name is busy saving its state").hinted("try torrential verify $name again in a few seconds")
@@ -254,7 +253,9 @@ fn Owner.verify(mut o: Owner, id: core.TorrentId, repair: bool) -> core.Change n
             id, source: .Torrent(bytes), save_path: o.jobs[i].record.dir.clone(), wanted: .Some(o.jobs[i].wanted() ?? Vec.filled(m.files.len(), true)), resume_data, paused: true, places,
         }, .Some(m))
     }
-    o.order(.Recheck(id))
+    // Of a finished download every changed byte counts as damage. One that isn't done can have a person's own file in the place of
+    // one of its files, and only `repair` may write over that.
+    o.order(.Recheck { id, own_all: repair || o.jobs[i].record.intent is .Done { .. } })
     o.jobs[i].verify = .Some(if repair { .Repair } else { .Report })
     o.jobs[i].observed = .InEngine(.Checking)
     o.publish(id)
@@ -548,7 +549,8 @@ fn Owner.checked(mut o: Owner, id: core.TorrentId, damaged: u32, verified: u64, 
             o.jobs[i].observed = .InEngine(.Paused)
         },
         ended => {
-            if damaged == 0 {
+            // The bytes of a blocked file can all be there beside it, and it still lacks its place.
+            if damaged == 0 && o.jobs[i].blocked.is_empty() {
                 let done: Intent = .Done { finished_at: match ended { .Done { finished_at } => finished_at, _ => daemon.log.now() } }
                 match (try o.store.set_intent(id, done)) { .Ok(_) => {}, .Err(e) => daemon.log.lost("save that $name is done", e.line()) }
                 o.jobs[i].record.intent = done

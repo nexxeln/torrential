@@ -69,7 +69,9 @@ pub enum Order {
     Select { id: core.TorrentId, wanted: Vec<bool> },
     Pause(core.TorrentId),
     Resume(core.TorrentId),
-    Recheck(core.TorrentId),
+    /// Hashes everything on disk again. `own_all` takes whatever has the names of the wanted files for the torrent's, so what
+    /// does not match is written over. Without it another file in the place of one is left alone.
+    Recheck { id: core.TorrentId, own_all: bool },
     SaveResume(core.TorrentId),
     SaveIfProgressed(core.TorrentId),
     Remove(core.TorrentId),
@@ -95,8 +97,8 @@ pub enum Order {
 pub fn Order.stops(o: Order) -> Option<core.TorrentId> {
     match o {
         .Add(t) => .Some(t.id),
-        .Select { id, .. } => .Some(id),
-        .Pause(id) | .Resume(id) | .Recheck(id) | .SaveResume(id) | .SaveIfProgressed(id) | .Remove(id) | .Stream(id) => .Some(id),
+        .Select { id, .. } | .Recheck { id, .. } => .Some(id),
+        .Pause(id) | .Resume(id) | .SaveResume(id) | .SaveIfProgressed(id) | .Remove(id) | .Stream(id) => .Some(id),
         _ => .None,
     }
 }

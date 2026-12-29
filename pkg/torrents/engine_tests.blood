@@ -450,7 +450,7 @@ test "a check finds a damaged piece, and downloading repairs it" {
                 let t = f.order("$root/dl", [true, true])
                 t.paused = true
                 k.does(.Add(t))
-                k.does(.Recheck(f.id))
+                k.does(.Recheck { id: f.id, own_all: true })
                 let seen = k.until({ e => is_checked(e) })
                 expect(seen[seen.len() - 1] is .Checked { damaged_pieces: 1, verified, files, .. } && verified == 70_000 - PIECE && files == [40_000 - PIECE, 30_000])
                 // A torrent that was paused is paused again, and says nothing of it.
@@ -467,7 +467,7 @@ test "a check finds a damaged piece, and downloading repairs it" {
                 k.settle(f.id)
                 expect(f.intact("$root/dl", 0) && f.intact("$root/dl", 1))
                 k.does(.Resume(f.id))
-                k.does(.Recheck(f.id))
+                k.does(.Recheck { id: f.id, own_all: true })
                 let seen = k.until({ e => is_checked(e) })
                 expect(seen[seen.len() - 1] is .Checked { damaged_pieces: 0, verified: 70_000, .. })
                 expect(k.idle(SECOND / 5).any({ e => is_finished(e) }))
@@ -490,7 +490,7 @@ test "files that 0.8.1 put outside the download's folder are checked there, and 
                 t.paused = true
                 t.places = .Some(daemon.old_places.Places { folder: "$root/dl", files: ["a.bin", "films/__/b.bin"], parts: "films" })
                 k.does(.Add(t))
-                k.does(.Recheck(f.id))
+                k.does(.Recheck { id: f.id, own_all: true })
                 let seen = k.until({ e => is_checked(e) })
                 expect(seen[seen.len() - 1] is .Checked { damaged_pieces: 0, verified: 70_000, .. })
                 k.does(.SaveResume(f.id))
@@ -544,7 +544,7 @@ test "a paused torrent that was checked reaches its peers as soon as it resumes"
                 let t = f.order("$root/dl", [true, true, true])
                 t.paused = true
                 k.does(.Add(t))
-                k.does(.Recheck(f.id))
+                k.does(.Recheck { id: f.id, own_all: true })
                 let _ = k.until({ e => is_checked(e) })
                 expect(!k.idle(SECOND / 2).any({ e => is_paused(e) || is_finished(e) }))
                 expect(k.has(f.id) == 0)
@@ -555,7 +555,7 @@ test "a paused torrent that was checked reaches its peers as soon as it resumes"
                 // One that is resumed during the check stays running.
                 k.does(.Pause(f.id))
                 let _ = k.until({ e => is_paused(e) })
-                k.does(.Recheck(f.id))
+                k.does(.Recheck { id: f.id, own_all: true })
                 k.does(.Resume(f.id))
                 let _ = k.until({ e => is_finished(e) })
                 expect(k.idle(SECOND * 3 / 2).any({ e => e is .Stats { .. } }))
@@ -591,7 +591,7 @@ test "resume data restarts a download without hashing its files, and is saved on
                 let t = f.order("$root/dl", [true, true])
                 t.resume_data = .Some(saved[0].clone())
                 k.does(.Add(t))
-                k.does(.Recheck(f.id))
+                k.does(.Recheck { id: f.id, own_all: true })
                 let seen = k.until({ e => is_checked(e) })
                 expect(seen[seen.len() - 1] is .Checked { damaged_pieces: 8, verified, .. } && verified == 16 * PIECE)
                 expect(!seen.any({ e => is_metadata(e) }))
@@ -829,7 +829,7 @@ test "orders name what is missing" {
             started("$root/state", [], { mut k =>
                 let unknown = core.TorrentId { bytes: [7; 20] }
                 let name = "0707070707070707070707070707070707070707"
-                for order in [daemon.Order.Pause(unknown), .Resume(unknown), .Recheck(unknown), .SaveResume(unknown), .Stream(unknown), .Limit { id: unknown, rate: .None }] {
+                for order in [daemon.Order.Pause(unknown), .Resume(unknown), .Recheck { id: unknown, own_all: true }, .SaveResume(unknown), .Stream(unknown), .Limit { id: unknown, rate: .None }] {
                     let said = try k.act(order)
                     expect(said is .Err(e) && e.code == core.ErrorCode.Internal && (e.message == "unknown torrent: $name" || e.message == "the engine has no torrent $name"))
                 }
@@ -1020,7 +1020,7 @@ test "a check that cannot read a file ends all the same" {
             started("$root/state", [], { mut k =>
                 k.does(.Add(f.order("$root/dl", [true, true, true])))
                 let _ = k.until({ e => is_paused(e) })
-                k.does(.Recheck(f.id))
+                k.does(.Recheck { id: f.id, own_all: true })
                 let seen = k.until({ e => is_checked(e) })
                 expect(seen[seen.len() - 1] is .Checked { damaged_pieces, verified: 0, .. } && damaged_pieces > 0)
             })

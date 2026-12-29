@@ -162,17 +162,8 @@ pub fn in_the_way(id: core.TorrentId, files: Vec<daemon.Blocked>) -> core.Error 
     let what = if one { "$name does not match what torrential saved, so torrential leaves it alone" } else { "$name do not match what torrential saved, so torrential leaves them alone" }
     core.Error.new(.PathConflict, core.text.sanitize(what))
         .detailed(core.Details { paths: .Some([f.path.clone() for f in files]), files: .Some([f.file for f in files]) })
-        .hinted("move ${if one { "it" } else { "them" }} away and run $retry to download ${if one { "it" } else { "them" }} again; ${written_over(id)}")
+        .hinted("move ${if one { "it" } else { "them" }} away and run $retry to download ${if one { "it" } else { "them" }} again; torrential verify ${short(id)} --repair writes over what is there")
         .then(retry)
-}
-
-fn written_over(id: core.TorrentId) -> str { "torrential verify ${short(id)} --repair writes over what is there" }
-
-/// Why a check that only reports is refused: after it the engine takes blocked files for the torrent's, and going on with the
-/// download would write over them.
-pub fn check_writes_over(id: core.TorrentId, files: Vec<daemon.Blocked>) -> core.Error {
-    let e = in_the_way(id, files)
-    core.Error { message: "${e.message}; after a check the download would write over ${if files.len() == 1 { "it" } else { "them" }}", ..e }
 }
 
 /// The first of `paths` that is not free, with the error when the disk could not say. Only a path the disk
