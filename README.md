@@ -66,7 +66,17 @@ docker run -d --name torrential --network host --restart unless-stopped \
 docker exec torrential torrential devices add
 ```
 
-Templates for [Unraid](docker/unraid/torrential.xml) and [TrueNAS](docker/truenas/torrential.yaml) set the same up. A newer image updates it. Its config file is `/data/config/config.yaml`.
+Templates for [Unraid](docker/unraid/torrential.xml) and [TrueNAS](docker/truenas/torrential.yaml) set the same up. Its config file is `/data/config/config.yaml`.
+
+A newer image updates it. Stop the old container first, so that torrential saves what it is downloading, and start the new one with the same `docker run` line as before:
+
+```sh
+docker pull ghcr.io/nexxeln/torrential
+docker stop -t 60 torrential
+docker rm torrential
+```
+
+With Compose, run `docker compose pull`, `docker compose stop -t 60`, then `docker compose up -d`. Don't use `docker rm -f` on a running torrential: it ends the engine before it can save.
 
 To watch away from home, install [Tailscale](https://tailscale.com) on the server and on your devices. The pairing link and QR code then use the server's tailnet name, which works from any network with no port opened. With a domain of your own, put [Caddy](https://caddyserver.com) in front, which gets the HTTPS certificate, and set `public_address` in the config file so pairing links use it:
 
