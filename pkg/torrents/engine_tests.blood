@@ -863,7 +863,7 @@ test "a file that cannot be written stops its torrent and says which file" {
             seeded(f, [], { peer => started("$root/state", [peer], { mut k =>
                 k.does(.Add(f.order("$root/dl", [true, true, true])))
                 let seen = k.until({ e => is_failed(e) })
-                expect(seen[seen.len() - 1] is .Failed { error, .. } && error.code == core.ErrorCode.StorageError && error.message == "Is a directory ($root/dl/blocked/a.bin)")
+                expect(seen[seen.len() - 1] is .Failed { error, .. } && error.code == core.ErrorCode.StorageError && error.message == "Is a directory (${btorrent.disk.below("$root/dl", "blocked/a.bin")})")
                 // Once is enough.
                 expect(!k.idle(SECOND / 2).any({ e => is_failed(e) }))
             }) })
@@ -1087,6 +1087,8 @@ fn bound(state: str, name: str, peers: Vec<std.sys.SocketAddr>, body: |mut Keepe
 }
 
 test "an engine bound to an interface downloads through it" {
+    // Windows gives the loopback interface no name of its own that holds everywhere.
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
             let f = fixture("$root/seed", "bound", [("a.bin", 40_000)], .V1)

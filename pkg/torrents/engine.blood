@@ -453,14 +453,14 @@ fn Keeper.place(k: Keeper, id: core.TorrentId, path: Option<str>) -> Option<str>
     let s = match (try k.status(id)) { .Ok(s) => s, .Err(_) => return path.clone() }
     match s.error_file {
         .Some(.File(n)) => {
-            for r in s.renamed_files { if r.0 == n { return .Some(daemon.files.join(s.save_path, r.1)) } }
-            .Some(daemon.files.join(s.save_path, path ?? ""))
+            for r in s.renamed_files { if r.0 == n { return .Some(btorrent.disk.below(s.save_path, r.1)) } }
+            .Some(btorrent.disk.below(s.save_path, path ?? ""))
         },
         .Some(.PartFile) => .Some("partfile"),
         .Some(.Metadata) => .Some("metadata"),
         .Some(.SslContext) => .Some("SSL Context"),
         .Some(.Exception) => .Some("exception"),
-        .None => match path { .Some(p) => .Some(daemon.files.join(s.save_path, p)), .None => .None },
+        .None => match path { .Some(p) => .Some(btorrent.disk.below(s.save_path, p)), .None => .None },
     }
 }
 

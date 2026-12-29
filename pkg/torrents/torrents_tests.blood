@@ -167,7 +167,8 @@ test "the upload limits hold for peers at home and on this machine too" {
 
 test "an interface is up when it has an address peers can reach" {
     provide { host.NetworkCalls } {
-        assert interface_up(if std.os.macos() { "lo0" } else { "lo" })
+        // Windows gives the loopback interface no name of its own that holds everywhere.
+        if !(std.os.target() is .Windows) { assert interface_up(if std.os.macos() { "lo0" } else { "lo" }) }
         assert !interface_up("tr-missing0")
         assert !interface_up("")
         assert !interface_up("a-name-longer-than-15-bytes")
