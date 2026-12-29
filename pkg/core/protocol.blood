@@ -420,6 +420,6 @@ pub fn next_frame(buf: [u8], at: u64) -> Option<(u64, u64)> fails { BadFrame } {
     if buf.len - at - 4 < n { .None } else { .Some((at + 4, at + 4 + n)) }
 }
 
-pub fn decode_frame<T: core.Wire>(body: [u8]) -> T fails { BadFrame } {
+pub fn decode_frame<T: core.Wire + std.Storable>(body: [u8]) -> T fails { BadFrame } {
     match (try core.json.decode_bytes<T>(body)) { .Ok(v) => v, .Err(e) => fail BadFrame.Json(e) }
 }

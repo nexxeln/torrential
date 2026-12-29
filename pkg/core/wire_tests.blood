@@ -3,7 +3,7 @@ namespace core
 const HASH: str = "9b521219bc48550140a666f74a29048ed78e933b"
 
 /// Whether `x` writes as `json` and `json` reads as `x`.
-fn both_ways<T: core.Wire + std.Eq>(x: T, json: str) -> bool fails { std.json.Bad } { core.json.encode(x) == json && core.json.decode<T>(json)? == x }
+fn both_ways<T: core.Wire + std.Eq + std.Storable>(x: T, json: str) -> bool fails { std.json.Bad } { core.json.encode(x) == json && core.json.decode<T>(json)? == x }
 
 fn has(json: str, part: str) -> bool { std.text.contains(json, part) }
 

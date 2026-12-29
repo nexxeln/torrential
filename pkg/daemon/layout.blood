@@ -46,7 +46,7 @@ pub fn numbered(move m: daemon.Metainfo) -> daemon.Metainfo needs { daemon.Disk 
         let at = daemon.files.parent(name) ?? ""
         while at != "" && taken.insert(at.clone()) { at = daemon.files.parent(at) ?? "" }
         let n: u64 = 0
-        while !taken.insert(if n == 0 { name } else { with_number(name, n) }) { n += 1 }
+        while !taken.insert(if n == 0 { name.clone() } else { with_number(name, n) }) { n += 1 }
         m.files[i].number = n
     }
     m

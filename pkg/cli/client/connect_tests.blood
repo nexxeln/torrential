@@ -51,6 +51,9 @@ test "only a denied send counts as a sandbox" {
     let none = daemon.Env.of([])
     let denied = sandbox_signal(none, { => .Some(std.sys.io(.Denied, "")) }) ?? ""
     assert denied.starts_with("sending a UDP datagram failed")
+    // A sandbox on macOS answers with EPERM.
+    let barred = sandbox_signal(none, { => .Some(std.sys.io_of(std.os.EPERM, "")) }) ?? ""
+    assert barred.starts_with("sending a UDP datagram failed")
     assert sandbox_signal(none, { => .Some(std.sys.io_of(101, "")) }) is .None
     assert sandbox_signal(none, { => .None }) is .None
 }

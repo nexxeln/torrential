@@ -131,8 +131,10 @@ test "the database an older torrential left is copied once, with its log, before
 fn old_is_kept(path: str) needs { Torrents, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Error, std.sys.IoError } {
     let store = open_at(path)?
     let saved: Result<(), core.Error> = try { store.insert(stored_job(1), .None, 100)? }
+    let left: Result<KilledState, std.sys.IoError> = try KilledState.of(path)
     store.close()
     saved?
+    left?.put_back()?
     let (old, log) = (std.sys.Fs.read(path)?, std.sys.Fs.read("$path-wal")?)
     expect(log.len() > 0)
     let _ = open_state(path)?

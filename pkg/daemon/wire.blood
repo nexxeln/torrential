@@ -285,7 +285,7 @@ fn Reader.line(mut r: Reader) -> str needs { std.sys.Net, std.sys.Poll, std.sys.
 }
 
 /// The next frame, or None when the engine closed the connection between frames.
-pub fn Reader.frame<T: core.Wire>(mut r: Reader) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+pub fn Reader.frame<T: core.Wire + std.Storable>(mut r: Reader) -> Option<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
     if r.held.len() == 0 && !r.more()? { return .None }
     loop {
         let place = try { core.next_frame(r.held.view_of(), 0)? } catch { bad => fail Failed.Unreadable { why: bad.text() } }

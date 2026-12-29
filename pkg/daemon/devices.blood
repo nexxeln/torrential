@@ -466,7 +466,7 @@ fn Devices.execute(d: Devices, sql: str, params: [bsqlite.OwnedVal]) needs { std
 
 /// Locks a device out, ending the requests it has open.
 pub fn Devices.remove(d: Devices, id: str, port: u16) -> core.DeviceList needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let list = d.state.with_try { mut s =>
+    let list = d.state.with { mut s =>
         let at: Option<u64> = s.paired.find_index { p => p.device.id == id }
         let i: u64 = match at {
             .Some(i) => i,
@@ -623,7 +623,7 @@ pub fn Devices.holds(d: Devices, asker: Asker) -> bool {
 pub fn cannot(e: std.sys.IoError) -> str {
     match e.kind {
         .NotFound => "entity not found",
-        .Denied => "permission denied",
+        .Denied | .NotPermitted => "permission denied",
         .Exists => "entity already exists",
         .NotDir => "not a directory",
         .IsDir => "is a directory",
@@ -636,7 +636,6 @@ pub fn cannot(e: std.sys.IoError) -> str {
         .Other { code } => {
             if code == std.os.EADDRINUSE { return "address in use" }
             if code == std.os.EADDRNOTAVAIL { return "address not available" }
-            if code == std.os.EPERM { return "permission denied" }
             if code == std.os.ENETUNREACH { return "network unreachable" }
             if code == std.os.EHOSTUNREACH { return "host unreachable" }
             if code == std.os.ECONNABORTED { return "connection aborted" }

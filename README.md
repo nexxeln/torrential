@@ -32,7 +32,7 @@ torrential is written in [Blood](https://github.com/anomalyco/blood). These comm
 
 ```sh
 sudo apt-get install -y git curl clang-20 lld-20 llvm-20
-curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh | sh -s -- --version 0.0.19
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.26/tools/install/install.sh | sh -s -- --version 0.0.26
 export PATH="$HOME/.blood/bin:/usr/lib/llvm-20/bin:$PATH" BLOOD_CC=clang-20
 
 git clone https://github.com/nexxeln/torrential

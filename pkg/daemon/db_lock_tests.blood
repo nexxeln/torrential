@@ -136,10 +136,25 @@ test "every part of the engine writes without a break, and the write-ahead log s
     }
 }
 
-fn leaves_a_log(db: Db, id: core.TorrentId) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+/// The database at `path` and its log as they are on the disk now. `KilledState.put_back` makes them so again after the last connection
+/// has closed and emptied the log, as when the engine had been killed instead.
+struct KilledState { path: str, main: Vec<u8>, log: Vec<u8> }
+
+fn KilledState.of(path: str) -> KilledState needs { std.sys.Fs } fails { std.sys.IoError } { KilledState { path: path.clone(), main: std.sys.Fs.read(path)?, log: std.sys.Fs.read("$path-wal")? } }
+
+fn KilledState.put_back(l: KilledState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(l.path, l.main)?
+    std.sys.Fs.write("${l.path}-wal", l.log)?
+}
+
+fn leaves_a_log(db: Db, id: core.TorrentId) needs { std.sys.Fs, std.sys.Clock } fails { core.Error, std.sys.IoError } {
     let store = Store.open(db)?
-    defer store.close()
-    store.cache_metainfo(id, [1, 2, 3], 1)?
+    let left: Result<KilledState, core.Error> = try {
+        store.cache_metainfo(id, [1, 2, 3], 1)?
+        match (try KilledState.of(db.path)) { .Ok(l) => l.clone(), .Err(e) => fail core.Error.internal(daemon.files.why(e)) }
+    }
+    store.close()
+    left?.put_back()?
 }
 
 test "a new engine empties the log the last one left" {

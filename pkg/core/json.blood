@@ -16,11 +16,11 @@ pub trait Wire {
 namespace core.json
 
 /// The value `text` holds.
-pub fn decode<T: core.Wire>(text: str) -> T fails { std.json.Bad } { decode_bytes<T>(text)? }
+pub fn decode<T: core.Wire + std.Storable>(text: str) -> T fails { std.json.Bad } { decode_bytes<T>(text)? }
 
 /// The value `bytes` holds, with nothing after it. A document that does not read is read once more, with care for which
 /// of its faults comes first.
-pub fn decode_bytes<T: core.Wire>(bytes: [u8]) -> T fails { std.json.Bad } {
+pub fn decode_bytes<T: core.Wire + std.Storable>(bytes: [u8]) -> T fails { std.json.Bad } {
     let x: T = core.Wire.blank()
     let r = Reader { careful: false }
     core.Wire.read_json(mut x, bytes, mut r)
@@ -46,7 +46,7 @@ pub fn encode_pretty<T: core.Wire>(x: T) -> str {
 }
 
 /// The value at `r`.
-pub fn read<T: core.Wire>(src: [u8], mut r: Reader) -> T {
+pub fn read<T: core.Wire + std.Storable>(src: [u8], mut r: Reader) -> T {
     let x: T = core.Wire.blank()
     core.Wire.read_json(mut x, src, mut r)
     x
@@ -141,25 +141,33 @@ fn Reader.name_at(r: Reader, src: [u8], at: u64) -> str {
 }
 
 /// Refuses what stands at `at`, where `expected` was to be.
-fn Reader.refuse_here(mut r: Reader, src: [u8], at: u64, expected: str) {
+fn Reader.refuse_here(mut r: Reader, src: [u8], at: u64, expected: str, value: bool = false) {
     let i = at
-    let found = std.json.lex(src, mut i)
+    let found = if value { valued(src, mut i) } else { std.json.lex(src, mut i) }
     r.refuse(src, at, expected, found)
 }
 
 /// Takes one token, which is refused at `r.at` when it is another than `wanted`, or where it stands when it is none.
 fn Reader.expect(mut r: Reader, src: [u8], wanted: std.json.Token, expected: str) -> bool {
     let start = r.at
-    let got = r.token(src)
+    let got = r.token(src, !(wanted is .Colon))
     if r.failed() { return false }
     if got == wanted { return true }
     r.refuse(src, start, expected, got)
     false
 }
 
-fn Reader.token(mut r: Reader, src: [u8]) -> std.json.Token {
+/// Takes the token at `at`, where a value has to be, or a name in quotes. One that the input breaks off in is its end, as `std.Json` has it.
+fn valued(src: [u8], mut at: u64) -> std.json.Token {
+    let got = std.json.lex(src, mut at)
+    if !(got is .Other) { return got }
+    let i = at
+    try { let t: std.json.Token = std.Json.from_json(src, mut i)?; t } catch { e => e.found }
+}
+
+fn Reader.token(mut r: Reader, src: [u8], value: bool = true) -> std.json.Token {
     let at = space(src, r.at)
-    let got = std.json.lex(src, mut r.at)
+    let got = if value { valued(src, mut r.at) } else { std.json.lex(src, mut r.at) }
     if got is .End | .Other { r.refuse(src, at, "a JSON value", got) }
     got
 }
@@ -220,7 +228,7 @@ fn Reader.name(mut r: Reader, src: [u8]) -> (u64, u64) {
             return (at + 1, stop)
         }
     }
-    let got = std.json.lex(src, mut r.at)
+    let got = if at < src.len && src[at] == '"' { valued(src, mut r.at) } else { std.json.lex(src, mut r.at) }
     if !(got is .Str) { r.refuse(src, at, "str", got) }
     (at + 1, 0)
 }
@@ -544,6 +552,11 @@ pub fn Reader.word(mut r: Reader, src: [u8], t: [u8]) -> u64 {
         }
         r.at = start
     }
+    let quote = space(src, r.at)
+    if quote < src.len && src[quote] != '"' {
+        r.refuse_here(src, quote, "str")
+        return END
+    }
     let name = r.text(src)
     if r.failed() || wrapped && !r.colon(src) { return END }
     let k = which(t, name)
@@ -655,7 +668,7 @@ pub fn Reader.item(mut r: Reader, src: [u8], mut going: bool) -> bool {
     if !going {
         going = true
         if c != '[' {
-            r.refuse_here(src, at, "a list")
+            r.refuse_here(src, at, "a list", true)
             return false
         }
         if r.depth >= std.json.MAX_DEPTH {
@@ -885,7 +898,7 @@ impl core.Wire for f32 {
         out.push_bytes(text[0..n])
     }
 }
-impl<T: core.Wire> core.Wire for Option<T> {
+impl<T: core.Wire + std.Storable> core.Wire for Option<T> {
     fn blank() -> Option<T> { .None }
     fn read_json(mut x: Self, src: [u8], mut r: Reader) {
         if r.null(src) { return }
@@ -895,7 +908,7 @@ impl<T: core.Wire> core.Wire for Option<T> {
     }
     fn write_json(x: Self, mut out: std.bytes.Bytes) { match x { .Some(v) => core.Wire.write_json(v, mut out), .None => put(mut out, "null") } }
 }
-impl<T: core.Wire> core.Wire for Vec<T> {
+impl<T: core.Wire + std.Storable> core.Wire for Vec<T> {
     fn blank() -> Vec<T> { [] }
     fn read_json(mut x: Self, src: [u8], mut r: Reader) {
         let going = false

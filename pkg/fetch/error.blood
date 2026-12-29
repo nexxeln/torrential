@@ -61,6 +61,7 @@ priv fn io_code(e: std.sys.IoError) -> Option<i32> {
     match e.kind {
         std.sys.IoKind.Other { code } => .Some(code)
         std.sys.IoKind.Denied => .Some(std.os.EACCES)
+        std.sys.IoKind.NotPermitted => .Some(std.os.EPERM)
         std.sys.IoKind.TimedOut => .Some(std.os.ETIMEDOUT)
         std.sys.IoKind.BrokenPipe => .Some(std.os.EPIPE)
         std.sys.IoKind.Invalid => .Some(std.os.EINVAL)
@@ -69,7 +70,7 @@ priv fn io_code(e: std.sys.IoError) -> Option<i32> {
 }
 
 priv fn is_denied(e: std.sys.IoError) -> bool {
-    e.kind is std.sys.IoKind.Denied || io_code(e) == .Some(std.os.EPERM)
+    e.kind is std.sys.IoKind.Denied || e.kind is std.sys.IoKind.NotPermitted
 }
 
 /// The failure of a TCP dial.

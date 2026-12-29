@@ -32,7 +32,8 @@ fn Connection.go(mut c: Connection, ctx: daemon.Ctx) -> Pause needs { Serving } 
         if !c.flush()? { return .Wait { writing: true, until: NEVER } }
         if c.follows is .Some(_) { return .Follow }
         if c.sending is .Some(_) { if c.send_on(ctx)? is .Some(pause) { return pause } }
-        if c.dropping is .Some(left) {
+        if c.dropping is .Some(waiting) {
+            let left = waiting
             if std.sys.Clock.now() >= left.1 || c.drop_body(mut left.0)? { return .Over }
             c.dropping = .Some(left)
             return .Wait { writing: false, until: left.1 }

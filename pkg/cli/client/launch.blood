@@ -17,7 +17,7 @@ pub enum Blocked {
 pub fn sandbox_signal(env: daemon.Env, sent: () -> Option<std.sys.IoError>) -> Option<str> {
     if env.get("CODEX_SANDBOX_NETWORK_DISABLED") == Option.Some("1") { return .Some("CODEX_SANDBOX_NETWORK_DISABLED=1") }
     match sent() {
-        .Some(e) => if e.kind is .Denied { .Some("sending a UDP datagram failed: ${daemon.files.why(e)}") } else { .None },
+        .Some(e) => if e.kind is .Denied | .NotPermitted { .Some("sending a UDP datagram failed: ${daemon.files.why(e)}") } else { .None },
         .None => .None,
     }
 }

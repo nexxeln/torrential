@@ -108,7 +108,7 @@ struct Ref { @core.Wire(rename: "ref") reference: str }
 pub fn failed(e: core.Error) -> str { core.json.encode(ErrorBody { error: e.clone() }) }
 
 /// The body of `request`, which names what the route takes.
-fn body<T: core.Wire>(request: daemon.http.Request) -> T fails { core.Error } {
+fn body<T: core.Wire + std.Storable>(request: daemon.http.Request) -> T fails { core.Error } {
     match (try core.json.decode_bytes<T>(request.body)) {
         .Ok(read) => read,
         .Err(e) => fail core.Error.new(.Usage, "the request body is not the JSON this route takes: ${core.codec.why(e, request.body)}"),

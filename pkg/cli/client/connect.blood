@@ -70,7 +70,7 @@ pub struct Conn { pub engine: Engine, token: str, version: str, pub engine_versi
 /// One frame of a streamed reply: an update while the engine works, or the reply that ends it.
 pub enum Frame<U> { Update(U), Reply(core.Response) }
 
-impl<U: core.Wire> core.Wire for Frame<U> {
+impl<U: core.Wire + std.Storable> core.Wire for Frame<U> {
     fn blank() -> Frame<U> { .Reply(core.Wire.blank()) }
     fn read_json(mut x: Self, src: [u8], mut r: core.json.Reader) {
         let start = r.place()
@@ -101,7 +101,7 @@ pub fn Conn.ask(c: Conn, request: core.Request) -> core.Response needs { std.sys
 }
 
 /// The same, with the reply read as a `T`, which may be an error of the engine's too.
-fn Conn.answer<T: core.Wire>(c: Conn, request: core.Request) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+fn Conn.answer<T: core.Wire + std.Storable>(c: Conn, request: core.Request) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
     let reader = c.follow(request)?
     let read: Result<Option<T>, daemon.wire.Failed> = try { reader.frame<T>()? }
     reader.close()
@@ -119,7 +119,7 @@ fn Conn.replied(c: Conn, move read: Result<Option<core.Response>, daemon.wire.Fa
 
 /// Sends `request`, hands each update the engine sends to `on_update`, and answers the reply that ends the stream. Each
 /// frame comes within the request's limit.
-pub fn Conn.stream<U: core.Wire>(c: Conn, request: core.Request, on_update: |U| -> ()) -> core.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
+pub fn Conn.stream<U: core.Wire + std.Storable>(c: Conn, request: core.Request, on_update: |U| -> ()) -> core.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { core.Error } {
     let reader = c.follow(request)?
     let read: Result<Option<core.Response>, daemon.wire.Failed> = try {
         let last: Option<core.Response> = .None

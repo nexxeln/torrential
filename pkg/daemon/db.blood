@@ -29,8 +29,8 @@ fn connect_with(path: str, steps: Vec<str>) -> Db needs { std.sys.Fs, std.sys.Cl
     Db { path: path.clone() }
 }
 
-/// Empties the write-ahead log. SQLite does so when the last connection closes, and bsqlite does not: each connection that opens
-/// beside a log holds a buffer for it.
+/// Empties the write-ahead log. The last connection to close does so too, but an engine that was killed leaves its log, and each
+/// connection that opens beside a log holds a buffer for it.
 const EMPTY_LOG: str = "PRAGMA wal_checkpoint(TRUNCATE)"
 
 /// A connection to the database at `path`, once it is known to be whole and has this version's schema.

@@ -226,7 +226,7 @@ fn App.settings_view(a: App) -> web.dom.Node needs { Page } {
         }
         .Versions => {
             name = "versions"
-            title = web.text.glue([match chosen { .Some(c) => c.label, .None => "Online" }, " versions"])
+            title = web.text.glue([match chosen { .Some(c) => c.label.clone(), .None => "Online" }, " versions"])
             for t in a.languages().versions { kids.push(a.track_row(t)) }
             kids.push(menu_note("A version made for another release can run early or late. Shift its timing with G and H.").keyed("note"))
         }

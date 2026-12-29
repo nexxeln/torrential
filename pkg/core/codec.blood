@@ -9,7 +9,7 @@ pub fn word<T: core.Wire>(x: T) -> str {
 }
 
 /// The value whose word is `text`.
-pub fn of_word<T: core.Wire>(text: str) -> Option<T> {
+pub fn of_word<T: core.Wire + std.Storable>(text: str) -> Option<T> {
     match (try core.json.decode<T>(core.json.encode(text))) { .Ok(v) => .Some(v), .Err(_) => .None }
 }
 
