@@ -431,7 +431,11 @@ fn Keeper.hear_of(mut k: Keeper, id: core.TorrentId, alert: btorrent.Alert) need
             let retry = "torrential resume ${short(id)}"
             k.events.push(.Failed { id, error: core.Error.new(.StorageError, "could not save the resume data: ${told(error)}").hinted(retry).then(retry) })
         },
-        .TorrentError { path, error, .. } => k.stop_with(id, storage_error(id, k.place(id, path), error)),
+        .TorrentError { path, error, .. } => {
+            let at = k.place(id, path)
+            // With no other wanted file the library can say this first, or alone.
+            if !(at is .Some(file) && k.taken(id, file, .FileOpen, error)) { k.stop_with(id, storage_error(id, at, error)) }
+        },
         .FileError { path, operation, error, .. } => {
             daemon.log.say("${short(id)} ${operation.name()} failed on $path: ${told(error)}")
             if !k.taken(id, path, operation, error) { k.stop_with(id, storage_error(id, .Some(path.clone()), error)) }

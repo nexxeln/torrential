@@ -612,6 +612,42 @@ test "a check that only reports leaves a person's own file alone after a restart
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { if asked_for() { case_a_check_leaves_a_persons_file(21, true)? } }
 }
 
+@timeout(secs: 200)
+test "a person's own file in the place of the only one is named the same way after a check" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = Fixture.new("only", [("a.bin", 1200000)], 24)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let (short, path) = (f.short(), f.downloaded(home, "a.bin"))
+        let own: Vec<u8> = [7u8 for _ in 0..1200000]
+        let said = "a.bin does not match what torrential saved, so torrential leaves it alone"
+        scope {
+            let serving = fork { seeder.serve() }
+            let _ = home.get(f.torrent_file(home))
+            let _ = home.until(f.id(), { job => verified(job) >= f.total() / 3 })
+            assert home.change("pause $short") == "paused"
+            put_bytes(home.path("own.bin"), own) ?? ()
+            std.sys.Fs.rename(home.path("own.bin"), path) ?? ()
+            for line in ["verify $short", "resume $short", "verify $short", "verify $short", "resume $short"] {
+                let _ = home.change(line)
+                let job = home.until(f.id(), { job => state(job) == "error" })
+                assert (line.clone(), at(job, "error.code"), at(job, "error.message")) == (line.clone(), "path_conflict", said.clone())
+                assert (try std.sys.Fs.read(path)) == Result.Ok(own.clone())
+            }
+            home.stop()
+            assert at(home.job(f.id()), "error.message") == said
+            assert home.change("verify $short --repair") == "checking"
+            assert home.ask("wait $short").code == 0
+            assert f.all_intact(home)
+            seeder.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
 /// All bytes of the small file come with the pieces of its neighbours, so none of its pieces is missing.
 @timeout(secs: 200)
 test "a small file of a person's own keeps the download from being done, also after a check" {
