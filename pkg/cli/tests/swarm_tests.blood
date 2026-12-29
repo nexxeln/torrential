@@ -612,6 +612,45 @@ test "a check that only reports leaves a person's own file alone after a restart
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { if asked_for() { case_a_check_leaves_a_persons_file(21, true)? } }
 }
 
+/// All bytes of the small file come with the pieces of its neighbours, so none of its pieces is missing.
+@timeout(secs: 200)
+test "a small file of a person's own keeps the download from being done, also after a check" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = Fixture.new("small", [("a.bin", 600000), ("b.txt", 3000), ("c.bin", 600000)], 22)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let (short, path) = (f.short(), f.downloaded(home, "b.txt"))
+        let own: Vec<u8> = [7u8 for _ in 0..3000]
+        scope {
+            let serving = fork { seeder.serve() }
+            let _ = home.get(f.torrent_file(home))
+            let _ = home.until(f.id(), { job => verified(job) > 0 })
+            assert home.change("pause $short") == "paused"
+            put_bytes(home.path("own.txt"), own) ?? ()
+            std.sys.Fs.rename(home.path("own.txt"), path) ?? ()
+            let _ = home.change("resume $short")
+            for look in 0..4 {
+                let job = home.until(f.id(), { job => state(job) == "error" || state(job) == "done" })
+                assert (look, state(job), at(job, "error.code")) == (look, "error", "path_conflict")
+                assert (try std.sys.Fs.read(path)) == Result.Ok(own.clone())
+                assert f.intact(home, "a.bin") && f.intact(home, "c.bin")
+                if look == 3 { break }
+                assert home.change("verify $short") == "checking"
+                let _ = home.until(f.id(), { job => state(job) != "checking" })
+            }
+            std.sys.Fs.rename(path, home.path("own.txt")) ?? ()
+            assert home.change("resume $short") == "resumed"
+            assert home.ask("wait $short").code == 0
+            assert f.all_intact(home)
+            seeder.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
 @timeout(secs: 200)
 test "a failed check outlives the engine and resume repairs the damage" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
