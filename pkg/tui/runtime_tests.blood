@@ -41,7 +41,8 @@ layer Terminal.Desk(desk: std.sync.Shared<std.sync.Mutex<Desk>>): tui.term.Termi
         let from = std.sys.Clock.now()
         std.sys.Clock.sleep(std.time.millis(1))
         let idle = std.sync.Shared.with_mutex(desk, { mut d => d.idle += std.sys.Clock.now() - from; d.idle })
-        if idle > 5_000_000_000 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+        // A message covers the line below it for up to 8 seconds, so this is longer.
+        if idle > 20_000_000_000 { fail std.os.Errno { code: std.os.ETIMEDOUT } }
         tui.term.Woke {}
     }
     fn read(tty: tui.term.Tty, mut into: [u8]) -> u64 {

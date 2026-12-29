@@ -20,8 +20,8 @@ fn fitting(wanted: u64) -> u64 needs { std.os.Libc } { std.num.min<u64>(wanted, 
 fn is_prompt(ctx: Ctx, path: str, range: str, expected: str) needs { Served } {
     let asked = std.sys.Clock.now()
     let a = asks(ctx, "GET", path, ["Range: bytes=$range"], "")
-    expect(a.status == 206 && a.body == expected)
-    expect(std.sys.Clock.now() - asked < PROMPT)
+    assert a.status == 206 && a.body == expected
+    assert std.sys.Clock.now() - asked < PROMPT
 }
 
 @timeout(ms: 60000)
@@ -98,20 +98,20 @@ fn paused_players(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     for _ in 0..fitting(120) {
         let player = Page.to(ctx, LOCAL)
         player.send("GET", path, [], "")
-        expect(player.head().status == 200)
+        assert player.head().status == 200
         paused.push_linear(move player)
     }
     is_prompt(ctx, path, "100-199", text[100..200].clone())
     let last = true
     for one in move paused {
         if last {
-            expect(one.need(size))
-            expect(std.text.from_utf8_lossy(one.rx.view_range(0, size)) == text)
+            assert one.need(size)
+            assert std.text.from_utf8_lossy(one.rx.view_range(0, size)) == text
         }
         last = false
         one.close()
     }
     let until = soon()
     while plays(ctx) && std.sys.Clock.now() < until { nap(10) }
-    expect(!plays(ctx))
+    assert !plays(ctx)
 }
