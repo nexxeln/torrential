@@ -172,7 +172,17 @@ pub fn download_file_rows(s: tui.State, job: core.Job, viewport: u16) -> (u64, b
 
 fn confirm_lines(s: tui.State, job: core.Job) -> u16 { if s.confirm != Option.Some(job.id) { 0 } else if narrow(s) { 2 } else { 1 } }
 
-fn error_lines(job: core.Job) -> u16 { match job.status { .Error { error } => if error.hint.is_some() { 2 } else { 1 }, _ => 0 } }
+/// Why the download stopped, or else goes on without some of its files.
+pub fn trouble(job: core.Job) -> Option<core.Error> {
+    if job.status is .Error { error } { return .Some(error.clone()) }
+    if job.file_errors.is_empty() { return .None }
+    let first = job.file_errors[0].error.clone()
+    let more = job.file_errors.len() - 1
+    if more > 0 { first.message.push(" · and ${core.units.count(more, "more file")}") }
+    .Some(first)
+}
+
+fn error_lines(job: core.Job) -> u16 { match trouble(job) { .Some(error) => if error.hint.is_some() { 2 } else { 1 }, .None => 0 } }
 
 fn download_detail_height(s: tui.State, job: core.Job, viewport: u16) -> u16 {
     let (files, more) = download_file_rows(s, job, viewport)

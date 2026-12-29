@@ -124,7 +124,7 @@ fn App.bar_up(mut a: App, ev: web.js.Val) needs { Page } {
 /// Asks the engine for the file's own piece map about once a second while the download runs. The job's torrent-wide map
 /// serves while the engine does not answer.
 fn App.pieces_settle(mut a: App) needs { Page } {
-    let polls = !(a.playing_job() is .Some(j) && j.status is .Done { .. })
+    let polls = !a.is_here()
     if polls == a.stage.polling { return }
     a.stage.polling = polls
     if polls {
@@ -150,7 +150,7 @@ fn App.pieces_heard(mut a: App, reply: web.api.Reply) needs { Page } {
 fn App.downloaded(a: App) -> Vec<f64> {
     let play = match a.playing() { .Some(p) => p, .None => return [1.0] }
     let job = match a.playing_job() { .Some(j) => j, .None => return [1.0] }
-    if job.status is .Done { .. } { return [1.0 for _ in 0..web.api.PIECE_RUNS] }
+    if a.is_here() { return [1.0 for _ in 0..web.api.PIECE_RUNS] }
     if a.stage.pieces is .Some(own) { return own.clone() }
     web.pieces.coarse(job, play.video.size.to_f64(), play.video.offset.to_f64(), play.total_size.to_f64())
 }

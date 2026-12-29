@@ -759,6 +759,108 @@ test "a crash keeps the progress and the piece map of the last save, and done dr
     }
 }
 
+/// Three episodes, and somebody's own file in the place of the second.
+fn season(r: Rig, n: u8) -> (daemon.fake.TorrentFile, Vec<Blocked>) {
+    (made(n, "season", [("e1.mkv", GI), ("e2.mkv", GI), ("e3.mkv", GI)]), [Blocked { file: 1, path: "${r.downloads()}/season/e2.mkv" }])
+}
+
+const LEFT_ALONE: str = "e2.mkv does not match what torrential saved, so torrential leaves it alone"
+
+fn stream_of(h: Hub, t: daemon.fake.TorrentFile, index: u32) -> Result<StreamFile, core.Error> { try h.ask<StreamFile>({ move reply => .StreamFile { id: t.info_hash.id(), index, reply: move reply } }) }
+
+fn case_a_changed_file_shows_its_error_alone(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let (set, theirs) = season(r, 34)
+        let _ = r.get(h, by_file(set), [])?
+        let _ = h.until("it began", { jobs => jobs[0].progress.verified > 0 })
+        expect(h.jobs()[0].file_errors.is_empty())
+        swarm.block(set.info_hash.id(), theirs)
+        let job = h.until("the error shows", { jobs => !jobs[0].file_errors.is_empty() })[0]
+        expect(job.status == core.JobStatus.Downloading && job.file_errors.len() == 1)
+        let left = job.file_errors[0].clone()
+        expect(left.index == 1 && left.path == "e2.mkv" && left.error.code == core.ErrorCode.PathConflict && left.error.message == LEFT_ALONE)
+        expect(left.error.hint == Option.Some("move it away and run torrential resume 222222 to download it again; torrential verify 222222 --repair writes over what is there"))
+        // It is not waited for by whoever plays it, and the others play.
+        expect(match stream_of(h, set, 1) { .Err(e) => e.message == LEFT_ALONE, .Ok(_) => false })
+        expect(stream_of(h, set, 0).is_ok() && stream_of(h, set, 2).is_ok())
+        // After a check that only reports, the engine would write over it.
+        let refused = failure<Vec<(str, str)>>(try h.verify(named(set), false))
+        expect(refused.code == core.ErrorCode.PathConflict && refused.message == "$LEFT_ALONE; after a check the download would write over it")
+        // Resuming a running download looks again.
+        expect(h.resume([named(set)], false)? == [("222222", "resumed")])
+        let _ = h.until("the error shows again", { jobs => jobs[0].file_errors.len() == 1 })
+        swarm.block(set.info_hash.id(), [])
+        expect(h.resume([], true)? == [("222222", "resumed")])
+        let _ = h.until("the error is gone", { jobs => jobs[0].file_errors.is_empty() })
+        expect(h.resume([named(set)], false)? == [("222222", "already_running")])
+        swarm.set_rate(100 * GI)
+        expect(h.until_all(["done"])[0].progress.verified == 3 * GI)
+    }) })
+}
+
+test "a file that somebody changed shows its error alone, and the others download on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(GI / 4, { root, swarm => case_a_changed_file_shows_its_error_alone(root, swarm)? })? }
+    }
+}
+
+fn case_a_download_stops_once_only_a_changed_file_is_missing(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let (set, theirs) = season(r, 35)
+        swarm.block(set.info_hash.id(), theirs)
+        let _ = r.get(h, by_file(set), [])?
+        let job = h.until_all(["error"])[0]
+        expect(stopped_by(job).code == core.ErrorCode.PathConflict && stopped_by(job).message == LEFT_ALONE)
+        expect(job.progress.verified == 2 * GI && job.file_errors.len() == 1)
+        nap(200)
+    }) })
+    // What stopped it is on record, with the file.
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let (set, _) = season(r, 35)
+        let job = h.jobs()[0]
+        expect(stopped_by(job).message == LEFT_ALONE && job.file_errors.len() == 1 && job.file_errors[0].index == 1)
+        expect(failure<Vec<(str, str)>>(try h.verify(named(set), false)).code == core.ErrorCode.PathConflict)
+        // The others are whole: they play from disk, and the download stays as it is.
+        expect(match stream_of(h, set, 0) { .Ok(f) => f.complete, .Err(_) => false })
+        expect(stopped_by(r.play(h, by_id(set), [0, 2])?).message == LEFT_ALONE)
+        // Playing the changed one looks again.
+        expect(r.play(h, by_id(set), [1])?.status != job.status)
+        expect(h.until_all(["error"])[0].progress.verified == 2 * GI)
+        let _ = h.resume([named(set)], false)?
+        expect(h.until_all(["error"])[0].progress.verified == 2 * GI)
+        swarm.block(set.info_hash.id(), [])
+        let _ = h.resume([named(set)], false)?
+        let job = h.until_all(["done"])[0]
+        expect(job.progress.verified == 3 * GI && job.file_errors.is_empty())
+    }) })
+}
+
+test "a download stops once only a file that somebody changed is missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => case_a_download_stops_once_only_a_changed_file_is_missing(root, swarm)? })? }
+    }
+}
+
+fn case_pressing_play_looks_at_a_changed_file_again(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
+    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
+        let (set, theirs) = season(r, 36)
+        swarm.block(set.info_hash.id(), theirs)
+        let _ = r.get(h, by_file(set), [])?
+        let _ = h.until("the error shows", { jobs => jobs[0].file_errors.len() == 1 })
+        // Playing another one leaves it as it is.
+        expect(r.play(h, by_id(set), [0])?.file_errors.len() == 1)
+        swarm.block(set.info_hash.id(), [])
+        expect(r.play(h, by_id(set), [1])?.file_errors.is_empty())
+        expect(stream_of(h, set, 1).is_ok())
+    }) })
+}
+
+test "pressing play looks at a changed file again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
+        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => case_pressing_play_looks_at_a_changed_file_again(root, swarm)? })? }
+    }
+}
+
 fn case_a_paused_download_keeps_its_file_bytes_across_a_restart(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error } {
     let set = made(33, "set", [("a.bin", GI), ("b.bin", GI / 3), ("c.bin", GI / 5)])
     let paused: Vec<u64> = []

@@ -25,6 +25,8 @@ pub struct Stats {
     pub verified: u64 = 0
     pub piece_map: Option<core.PieceMap> = .None
     pub missing: Option<Missing> = .None
+    /// How many bytes of blocked files are missing.
+    pub blocked: u64 = 0
     pub down_rate: u64 = 0
     pub up_rate: u64 = 0
     pub peers: u32 = 0
@@ -33,6 +35,15 @@ pub struct Stats {
 
 @derive(Copy, Eq, Show)
 pub struct Missing { pub pieces: u32, pub unavailable: u32 }
+
+/// A file of a download that the engine leaves alone and goes on without, because it is not the one it wrote.
+@derive(Eq, Show)
+pub struct Blocked {
+    /// Its number in the torrent's list.
+    pub file: u32
+    /// Where it is on disk.
+    pub path: str
+}
 
 @derive(Eq, Show)
 pub enum EngineEvent {
@@ -44,6 +55,8 @@ pub enum EngineEvent {
     ResumeData { id: core.TorrentId, data: Vec<u8>, verified: Option<u64>, piece_map: Option<core.PieceMap>, files: Option<Vec<u64>> },
     Checked { id: core.TorrentId, damaged_pieces: u32, verified: u64, piece_map: Option<core.PieceMap>, files: Vec<u64> },
     Failed { id: core.TorrentId, error: core.Error },
+    /// These are all the blocked files the download has now.
+    Blocked { id: core.TorrentId, files: Vec<Blocked> },
     Removed { id: core.TorrentId },
     /// Torrents reach peers only through this network interface, which went down or came back.
     Interface { name: str, up: bool },

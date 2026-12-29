@@ -72,6 +72,8 @@ pub struct Details {
     @core.Wire(omit_empty: true) pub sandbox: Option<Sandbox> = .None
     @core.Wire(omit_empty: true) pub versions: Option<Versions> = .None
     @core.Wire(omit_empty: true) pub paths: Option<Vec<str>> = .None
+    /// The numbers of the torrent's files at `paths`, when it is about those.
+    @core.Wire(omit_empty: true) pub files: Option<Vec<u32>> = .None
     /// The releases a title play tried, and why each did not start.
     @core.Wire(omit_empty: true) pub tried: Option<Vec<Tried>> = .None
 }

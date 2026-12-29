@@ -283,6 +283,7 @@ fn count_down(conn: Conn, playing: Playing, wakes: std.sync.Channel<Wake>, mut l
         let have: u64 = 0
         for f in file_list(conn, .Prefix(id.clone()))?.files { if f.index == video.index { have = f.verified; break } }
         let jobs = match conn.ask(.Status { refs: [id.clone()] })? { .Jobs { jobs } => jobs, other => fail unexpected(other) }
+        if !jobs.is_empty() && jobs[0].error_of(video.index) is .Some(error) { fail error }
         let rate = rates.mean(std.sys.Clock.now(), if jobs.is_empty() { 0 } else { jobs[0].progress.down_rate })
         let why = match hold(runtime, video.size, have, rate) { .Some(why) => why, .None => return runtime }
         let header = cli.output.Doc { next: .None, ..play_doc(playing, runtime.known()) }.human()

@@ -17,12 +17,17 @@ fn readout(job: core.Job) -> web.dom.Node needs { Page } {
         .Queued => say("div", "", "Waiting for a download slot"),
         .Checking => say("div", "", "Checking files on disk"),
         .Paused => say("div", "", "Download paused"),
+        // Only other files are missing.
+        .Error { .. } if job.lacks_only_blocked() => none(),
         .Error { error } => say("div", "text-error", web.format.sentence(error.message)),
         .Done { .. } => none(),
     }
 }
 
-fn App.playing_readout(a: App) -> web.dom.Node needs { Page } { match a.playing_job() { .Some(j) => readout(j), .None => none() } }
+fn App.playing_readout(a: App) -> web.dom.Node needs { Page } {
+    if a.left_alone() is .Some(error) { return say("div", "max-w-[40ch] text-pretty text-error", web.format.sentence(error.message)) }
+    match a.playing_job() { .Some(j) => readout(j), .None => none() }
+}
 
 /// The title at the top left, over a scrim, with the way back and the download's state.
 fn top_bar(heading: (str, str), state: Option<web.dom.Node>, move back: Msg) -> web.dom.Node needs { Page } {
@@ -101,7 +106,10 @@ fn App.buffering_view(a: App) -> web.dom.Node needs { Page } {
     if !a.stage.impatient { return none() }
     let job = match a.playing_job() { .Some(j) => j, .None => return none() }
     let quiet = a.player.recovery is .Switching { .. } || a.player.switching.under_way()
-    let says = if quiet || job.status is .Done { .. } { none() } else {
+    let error = a.left_alone()
+    let says = if quiet || a.is_here() { none() } else if error is .Some(error) {
+        div("flex max-w-[40ch] flex-col gap-1 text-sm text-pretty", [say("p", "text-white/90", web.format.sentence(error.message)), hint_of(error, "text-ink/75")])
+    } else {
         say("p", "max-w-[40ch] text-sm text-pretty text-white/90 tabular-nums", if !(job.status is .Downloading) {
             "This part of the video has not downloaded, and the download is not running."
         } else if a.stage.starved {
@@ -171,7 +179,7 @@ fn App.problem(a: App, title: [u8], error: Option<web.api.Error>, says: web.dom.
 /// Why the source on screen cannot go on, one of three.
 fn App.problems(a: App) -> Vec<web.dom.Node> needs { Page } {
     let failed = none()
-    if a.stage.failure is .Some(error) { failed = a.problem("The video stopped", .Some(error.clone()), none(), "", [], a.on_stage(.Retry)) }
+    if a.stage.failure is .Some(error) { failed = a.problem("The video stopped", .Some(a.left_alone() ?? error.clone()), none(), "", [], a.on_stage(.Retry)) }
     let id = a.stage.id
     let command = say("code", "font-mono", web.text.glue(["torrential play ", id[0..std.num.min<u64>(SHORT_ID, id.len())]]))
     let no_ffmpeg = none()

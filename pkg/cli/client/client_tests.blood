@@ -335,6 +335,44 @@ test "wait until done, timeout, error and stop" {
     provide { std.sys.SystemFs } { assert against("wait_until_done_timeout_error_and_stop", out)? == "" }
 }
 
+/// Why a download goes on without `path`, its second file.
+fn left_file(path: str) -> core.FileError {
+    core.FileError {
+        index: 1, path: path.clone(),
+        error: core.Error.new(.PathConflict, "$path does not match what torrential saved, so torrential leaves it alone").hinted("move it away and run torrential resume 9b5212"),
+    }
+}
+
+test "a file that a download goes on without is said of, and the download stays as it is" {
+    let running = iso(.Downloading, downloading())
+    let missing = core.Job { file_errors: [left_file("e2.mkv")], ..running.clone() }
+    let said = ["9b5212 error[path_conflict]: e2.mkv does not match what torrential saved, so torrential leaves it alone", "hint: move it away and run torrential resume 9b5212"]
+    let (all, without) = (jobs_doc([missing.clone()]), jobs_doc([running.clone()]))
+    assert all.summary == ["1 download · 1 downloading", said[0].clone(), said[1].clone()] && all.next == without.next
+    let one = job_doc(missing)
+    assert one.summary == said && one.next == Option.Some("torrential wait 9b5212")
+    assert evaluate(followed([missing.clone()]), .Done).is_none()
+    assert wait_end(.Timeout, 100, followed([missing.clone()])).0 == ["still running after 100s · eta 49s", said[0].clone(), said[1].clone()]
+    // Once it stops for that, it is said once.
+    let stopped = core.Job { status: .Error { error: left_file("e2.mkv").error }, ..missing.clone() }
+    assert left_alone(stopped, "9b5212").is_empty() && jobs_doc([stopped]).summary.len() == 2
+}
+
+test "the files of a download name the one it goes on without" {
+    let left = left_file("e2.mkv").error
+    let reply = core.FilesReply {
+        id: ARCH, name: .Some("season"), total_size: 3 * GIB, metadata_source: .Download, elapsed_ms: 3,
+        files: [
+            core.TorrentFile { selected: true, verified: GIB, ..file(0, "e1.mkv", GIB) },
+            core.TorrentFile { selected: true, error: .Some(left), ..file(1, "e2.mkv", GIB) },
+            core.TorrentFile { selected: true, verified: 0, ..file(2, "e3.mkv", GIB) },
+        ],
+    }
+    let doc = files_doc(reply, .None)
+    match doc.body { .Table { rows, .. } => assert [r[1].text.clone() for r in rows] == ["100%", "error", "0.0%"], .Fields { .. } => assert false }
+    assert doc.summary.len() == 3 && doc.summary[1] == "error[path_conflict]: e2.mkv does not match what torrential saved, so torrential leaves it alone"
+}
+
 test "heartbeats scale with the timeout within bounds" {
     assert [heartbeat_ms(.Some(100_000)), heartbeat_ms(.Some(45 * 60_000)), heartbeat_ms(.Some(110 * 60_000)), heartbeat_ms(.None)] == [60_000, 135_000, 240_000, 240_000]
 }

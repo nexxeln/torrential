@@ -20,6 +20,7 @@ pub fn jobs_doc(jobs: Vec<core.Job>) -> cli.output.Doc {
             .None => { names.push(name); counts.push(1) }
         }
         if jobs[i].status is .Error { error } { failed.push("${ids[i]} error[${error.code.word()}]: ${core.text.sanitize(error.message)}") }
+        for line in left_alone(jobs[i], ids[i]) { failed.push(line.clone()) }
         if is_active(jobs[i].status) { active.push(ids[i].clone()) }
         if is_restartable(jobs[i].status) { restart.push(ids[i].clone()) }
         if jobs[i].status is .Paused { paused.push(ids[i].clone()) }
@@ -77,6 +78,7 @@ pub fn job_doc(job: core.Job) -> cli.output.Doc {
         }
         _ => {}
     }
+    for line in left_alone(job, id) { summary.push(line.clone()) }
     let next: Option<str> = if is_active(job.status) { .Some("torrential wait $id") } else { next_for_stopped(job.status, id) }
     cli.output.Doc { body: .Fields { title: [], fields }, summary, next }
 }

@@ -192,6 +192,23 @@ test "a failed download says why in a few words at every width" {
     assert row_of(failed_with(.MetadataTimeout, (40, 19)), "openwebtext-2019") == "│ openwebtext-2019     no metadata  36%"
 }
 
+test "a file that a download goes on without is marked, and the others are not" {
+    let state = with_downloads((100, 30))
+    let error = core.Error.new(.PathConflict, "e2.mkv does not match what torrential saved, so torrential leaves it alone").hinted("move it away and run torrential resume 6f2c81")
+    state.downloads[0].file_errors = [core.FileError { index: 1, path: "e2.mkv", error }]
+    let episodes = [core.TorrentFile { index: n.to_u32(), ..file("e${n + 1}.mkv", GIB, GIB / 2, false) } for n in 0..3u64]
+    press(mut state, "gg")
+    files(mut state, .Download(id("6f2c81")), files_reply("6f2c81", "season", 3 * GIB, episodes))
+    let buf = render(state)
+    let said = shot(state)
+    assert said.contains("e2.mkv does not match what torrential saved, so torrential leaves it alone") && said.contains("move it away and run torrential resume 6f2c81")
+    assert row_of(buf, "e1.mkv").contains("50%") && row_of(buf, "e3.mkv").contains("50%") && !row_of(buf, "e1.mkv").contains("left alone")
+    let at = find(buf, "left alone")
+    assert cell(buf, at.0, at.1).fg == tui.theme.ERROR && line(buf, at.1).contains("e2.mkv") && !line(buf, at.1).contains("50%")
+    // The download itself runs on.
+    assert row_of(buf, "wikipedia-en-2026-09-text").contains("22%      30m left")
+}
+
 test "a download getting bytes shows where its pieces sit" {
     let state = wikipedia_with(.Downloading, .Some(SCATTERED))
     let buf = render(state)

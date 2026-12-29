@@ -359,6 +359,7 @@ fn test_source(ctx: daemon.Ctx, a: Trying, release: core.Release, asked: u64, ho
             .Ok(jobs) => if jobs.is_empty() { fail .Failed { error: core.Error.new(.NotFound, "the download is gone") } } else { jobs[0].clone() },
             .Err(error) => fail .Failed { error },
         }
+        if now.error_of(playable.video) is .Some(error) { fail .Failed { error } }
         let bytes = ctx.file_bytes(job.id, playable.video)
         if first_bytes(now.status, bytes, std.sys.Clock.now() - begun, within)? { return (now, playable.video) }
         let slept: Option<()> = try std.tasks.sleep(std.time.nanos(LOOK_EVERY))

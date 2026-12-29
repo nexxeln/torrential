@@ -326,7 +326,7 @@ fn result_row(r: core.Release, row: Row, action: web.dom.Node) -> web.dom.Node n
 const SHOWN: u64 = 6
 const RECENT: str = "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-1.5 rounded-lg px-3 py-2.5 hover:bg-white/5"
 
-fn unfinished_row(p: web.storage.Position) -> web.dom.Node needs { Page } {
+fn unfinished_row(p: web.storage.Position, blocked: bool) -> web.dom.Node needs { Page } {
     let name = web.release.readable(web.release.file_name(p.path))
     box("li", "group/row relative", [
         link(web.route.watch(p.id, .Some(p.file)), "$RECENT pr-12", [], [
@@ -334,7 +334,9 @@ fn unfinished_row(p: web.storage.Position) -> web.dom.Node needs { Page } {
                 div("truncate text-base font-medium text-ink sm:text-sm", [txt(web.text.glue([name.title, " "])), say("span", "font-normal text-pencil", name.tags)]),
                 meter(p.time / p.duration, "Watched", false),
             ]),
-            say("div", "text-sm text-soft tabular-nums", web.text.glue([web.format.clock(p.duration - p.time), " left"])),
+            if blocked { say("div", "text-sm text-error", "Left alone") } else {
+                say("div", "text-sm text-soft tabular-nums", web.text.glue([web.format.clock(p.duration - p.time), " left"]))
+            },
         ]),
         press("absolute top-1/2 right-0 hit-area flex size-7 -translate-y-1/2 items-center justify-center rounded-md hover:bg-white/10", .Torrents(.Forget { id: p.id.clone(), file: p.file }), [
             set("aria-label", web.text.glue(["Forget where ", name.title, " stopped"])), set("title", "Forget this position"),
@@ -366,7 +368,7 @@ fn recent_view(a: App) -> web.dom.Node needs { Page } {
         })
     }
     let videos: Vec<web.dom.Node> = []
-    for i in 0..kept.len() { if i < SHOWN { videos.push(unfinished_row(kept[i]).keyed(web.text.glue([kept[i].id, ":", web.text.whole(kept[i].file.to_u64())]))) } }
+    for i in 0..kept.len() { if i < SHOWN { videos.push(unfinished_row(kept[i], match a.job(kept[i].id) { .Some(j) => j.error_of(kept[i].file).is_some(), .None => false }).keyed(web.text.glue([kept[i].id, ":", web.text.whole(kept[i].file.to_u64())]))) } }
     let downloads: Vec<web.dom.Node> = []
     for i in 0..others.len() {
         if i >= SHOWN { break }
