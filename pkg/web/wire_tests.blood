@@ -48,7 +48,7 @@ test "a download reads with the files it goes on without" {
         assert read is .Some(j) && j.error_of(1) is .Some(e) && e.message == "e2.mkv is not ours" && e.hint == Option.Some("move it away") && j.error_of(0).is_none()
     }
     // One that stopped says whether it lacks only those.
-    let stopped = core.Job { status: .Error { error: core.Error { details: .Some(core.Details { files: .Some([1]) }), ..error } }, ..job.clone() }
+    let stopped = core.Job { status: .Error { error: core.Error { files: .Some([1]), ..error } }, ..job.clone() }
     let full = core.Job { status: .Error { error: core.Error.new(.DiskFull, "the disk is full") }, ..job.clone() }
     provide { web.js.Js.Fake } {
         assert read<core.Job>(core.json.encode(stopped)) is .Some(j) && j.lacks_only_blocked()

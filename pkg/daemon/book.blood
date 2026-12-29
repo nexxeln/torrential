@@ -112,7 +112,7 @@ pub fn JobEntry.new(move record: JobRecord, move metainfo: Option<Metainfo>, obs
 
 /// The blocked files that stopped a download, as its record keeps them.
 fn blocked_in(intent: Intent) -> Vec<Blocked> {
-    if intent is .Failed { error } && error.details is .Some(d) && d.files is .Some(files) && d.paths is .Some(paths) && files.len() == paths.len() {
+    if intent is .Failed { error } && error.files is .Some(files) && error.details is .Some(d) && d.paths is .Some(paths) && files.len() == paths.len() {
         return [Blocked { file: files[n], path: paths[n].clone() } for n in 0..files.len()]
     }
     []

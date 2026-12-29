@@ -57,6 +57,18 @@ fn intents(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
 
 test "downloads round-trip through every intent" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => intents(path)? })? } }
 
+/// 0.8.1 takes an error's `details` for damaged unless they have exactly one member, and skips what it does not know beside them.
+test "an error over files in the way is kept as 0.8.1 can read it, and still says which files" {
+    let blocked: Vec<Blocked> = [Blocked { file: 1, path: "/dl/season/e2.mkv" }, Blocked { file: 2, path: "/dl/season/e3.mkv" }]
+    let error = daemon.admission.in_the_way(id_of(1), blocked)
+    let text = core.json.encode(error)
+    assert text.contains("\"details\":{\"paths\":[\"/dl/season/e2.mkv\",\"/dl/season/e3.mkv\"]},")
+    assert text.ends_with(",\"files\":[1,2]}")
+    let record = stored_job(1)
+    record.intent = .Failed { error: core.json.decode<core.Error>(text)? }
+    assert JobEntry.new(record, .None, .Absent).blocked == blocked
+}
+
 fn links_kept(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let link = core.TitleLink { title: core.TitleId.parse("tt9999901")?, span: core.Span.parse("s1")?, release: .Some(.Torrent(id_of(1))) }
     let store = open_at(path)?

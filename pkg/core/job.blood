@@ -43,7 +43,7 @@ pub fn Job.error_of(j: Job, index: u32) -> Option<Error> {
 }
 
 /// Whether it stopped with every selected file whole but those it goes on without.
-pub fn Job.lacks_only_blocked(j: Job) -> bool { j.status is .Error { error } && error.details is .Some(d) && d.files.is_some() }
+pub fn Job.lacks_only_blocked(j: Job) -> bool { j.status is .Error { error } && error.files.is_some() }
 
 /// A job as it is read from the wire, with the status's own members beside the job's. They are not a flattened
 /// `StatusWire`, and the one default is a plain word, since the derived reader goes over any other record twice.

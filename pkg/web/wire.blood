@@ -321,11 +321,9 @@ impl Wire for core.InfoHash {
 }
 impl Wire for core.Error {
     fn of(mut r: Reader, v: u32) -> core.Error {
-        core.Error { code: .Internal, message: need(mut r, v, "message"), hint: maybe(mut r, v, "hint"), details: maybe(mut r, v, "details"), next: maybe(mut r, v, "next") }
+        core.Error { code: .Internal, message: need(mut r, v, "message"), hint: maybe(mut r, v, "hint"), details: .None, next: maybe(mut r, v, "next"), files: maybe(mut r, v, "files") }
     }
 }
-/// Only what the app looks at.
-impl Wire for core.Details { fn of(mut r: Reader, v: u32) -> core.Details { core.Details { files: maybe(mut r, v, "files") } } }
 impl Wire for web.api.Error {
     fn of(mut r: Reader, v: u32) -> web.api.Error { web.api.Error { code: need(mut r, v, "code"), message: need(mut r, v, "message"), hint: maybe(mut r, v, "hint") } }
 }

@@ -72,8 +72,6 @@ pub struct Details {
     @core.Wire(omit_empty: true) pub sandbox: Option<Sandbox> = .None
     @core.Wire(omit_empty: true) pub versions: Option<Versions> = .None
     @core.Wire(omit_empty: true) pub paths: Option<Vec<str>> = .None
-    /// The numbers of the torrent's files at `paths`, when it is about those.
-    @core.Wire(omit_empty: true) pub files: Option<Vec<u32>> = .None
     /// The releases a title play tried, and why each did not start.
     @core.Wire(omit_empty: true) pub tried: Option<Vec<Tried>> = .None
 }
@@ -85,6 +83,9 @@ pub struct Error {
     @core.Wire(omit_empty: true) pub hint: Option<str>
     @core.Wire(omit_empty: true) pub details: Option<Details>
     @core.Wire(omit_empty: true) pub next: Option<str>
+    /// The numbers of the torrent's files at the `paths` of `details`, when it is about those. It is not one of the details:
+    /// 0.8.1 reads an error with two of them as damaged, and does not start on a state that holds one.
+    @core.Wire(omit_empty: true) pub files: Option<Vec<u32>> = .None
 }
 
 pub fn Error.new(code: ErrorCode, message: str) -> Error {
