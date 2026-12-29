@@ -84,6 +84,14 @@ pub fn parts(m: daemon.Metainfo, dir: str) -> str needs { daemon.Disk } { daemon
 /// The parts file as 0.8.1 named it.
 pub fn parts_before(m: daemon.Metainfo, dir: str) -> str needs { daemon.Disk } { daemon.Disk.on_disk_before(daemon.files.join(dir, parts_file(m.info_hash))) }
 
+/// What the engine keeps for itself in the download folder while a download is unfinished: its parts file, and its notes on which
+/// files it made.
+pub fn beside(m: daemon.Metainfo, dir: str) -> Vec<str> needs { daemon.Disk } {
+    let parts = parts(m, dir)
+    let notes = "${parts[0..parts.len() - ".parts".len()]}.notes"
+    [parts, notes]
+}
+
 /// The parts file is named after the torrent's v2 hash cut to 20 bytes, or after its v1 hash when it has no
 /// v2 one, and is in the download folder.
 fn parts_file(hash: core.InfoHash) -> str {

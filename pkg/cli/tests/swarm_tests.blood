@@ -648,6 +648,66 @@ test "a person's own file in the place of the only one is named the same way aft
     }
 }
 
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } { match (try std.sys.Fs.list(dir)) { .Ok(all) => [e.name.clone() for e in all], .Err(_) => [] } }
+
+@timeout(secs: 200)
+test "rm --delete leaves nothing of an unfinished download, nor does a finished one" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = big(25)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let short = f.short()
+        scope {
+            let serving = fork { seeder.serve() }
+            for stopped in [false, true] {
+                let _ = home.get(f.torrent_file(home))
+                let _ = home.until(f.id(), { job => verified(job) >= f.total() / 3 })
+                if stopped { assert home.change("pause $short") == "paused"; home.stop() }
+                assert home.change("rm $short --delete") == "removed"
+                assert eventually(10, { => names_in(home.dl()).is_empty() })
+            }
+            let _ = home.get(f.torrent_file(home))
+            assert home.ask("wait $short").code == 0
+            assert eventually(10, { => names_in(home.dl()) == ["big"] })
+            seeder.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+        assert f.all_intact(home)
+    }
+}
+
+@timeout(secs: 200)
+test "rm --delete keeps a person's own file in a download's place" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = big(26)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let (short, path) = (f.short(), f.downloaded(home, "a.bin"))
+        scope {
+            let serving = fork { seeder.serve() }
+            let _ = home.get(f.torrent_file(home))
+            let _ = home.until(f.id(), { job => verified(job) >= f.total() / 3 })
+            assert home.change("pause $short") == "paused"
+            put_bytes(home.path("own.bin"), [7u8; 5000].to_vec()) ?? ()
+            std.sys.Fs.rename(home.path("own.bin"), path) ?? ()
+            assert home.change("resume $short") == "resumed"
+            let _ = home.until(f.id(), { job => at(job, "file_errors.0.path") == "a.bin" || state(job) == "error" })
+            let change = part(home.doc("rm $short --delete"), "changes.0") ?? std.json.Value.Null
+            assert (at(change, "result"), at(change, "kept.0.path"), at(change, "kept.0.reason")) == ("removed", path.clone(), "it does not match what torrential saved")
+            assert eventually(10, { => names_in(home.dl()) == ["big"] && names_in("${home.dl()}/big") == ["a.bin"] })
+            assert (try std.sys.Fs.read(path)) == Result.Ok([7u8; 5000].to_vec())
+            seeder.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
 /// All bytes of the small file come with the pieces of its neighbours, so none of its pieces is missing.
 @timeout(secs: 200)
 test "a small file of a person's own keeps the download from being done, also after a check" {
