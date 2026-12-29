@@ -39,14 +39,14 @@ pkg/assets/embed.sh "$work/web"
 # The headers and libraries of Alpine's musl, and the four files of its gcc that a static link needs.
 musl() {
   root=$work/musl-$1
-  [ -f "$root/usr/lib/$1-linux-musl/libgcc_eh.a" ] || docker run --rm -v "$work:/work" -e ARCH="$1" -e OWNER="$(id -u):$(id -g)" alpine:3.24 sh -euc '
+  [ -f "$root/usr/include/$1-linux-musl/stdlib.h" ] || docker run --rm -v "$work:/work" -e ARCH="$1" -e OWNER="$(id -u):$(id -g)" alpine:3.24 sh -euc '
     root=/work/musl-$ARCH
     rm -rf "$root" /all
     apk add --quiet --root /all --initdb --arch "$ARCH" --keys-dir "/usr/share/apk/keys/$ARCH" \
       --repositories-file /etc/apk/repositories --no-scripts musl-dev linux-headers gcc >&2
     lib=$root/usr/lib/$ARCH-linux-musl
-    mkdir -p "$lib"
-    cp -R /all/usr/include "$root/usr/include"
+    mkdir -p "$lib" "$root/usr/include"
+    cp -R /all/usr/include "$root/usr/include/$ARCH-linux-musl"
     cp /all/usr/lib/*crt*.o "$lib/"
     for name in c m dl pthread rt util; do cp "/all/usr/lib/lib$name.a" "$lib/"; done
     for file in crtbeginT.o crtend.o libgcc.a libgcc_eh.a; do
