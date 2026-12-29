@@ -71,17 +71,17 @@ fn check_rules(path: str, mut conn: bsqlite.Database) needs { std.sys.Fs } fails
     }
 }
 
-/// How long a new connection waits for another that is writing, until `configure` says otherwise.
-const OPEN_WAIT: u64 = 5 * SECOND
+/// How long a connection waits for others that are writing. A slow disk takes over a second for a few writes of theirs.
+const WAIT: u64 = 5 * SECOND
 
 /// A new connection. bsqlite reads the database as it opens it, and fails at once while another connection writes to it. It walks
 /// every page too, and keeps counts of them, unless the file is `checked` already.
 fn unlocked(path: str, checked: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let deadline = std.sys.Clock.now() + OPEN_WAIT
+    let deadline = std.sys.Clock.now() + WAIT
     loop {
         match move (if checked { try bsqlite.Database.open_rw_trusted(path) } else { try bsqlite.Database.open_rw(path) }) {
             .Ok(conn) => {
-                conn.set_busy_timeout(std.time.nanos(OPEN_WAIT))
+                conn.set_busy_timeout(std.time.nanos(WAIT))
                 return move conn
             }
             .Err(e) => {
@@ -277,7 +277,6 @@ pub fn Db.fault(db: Db, e: bsqlite.Error) -> core.Error { sql_error(db.path, e) 
 
 /// Sets up a connection as 0.8.1 does. SQLite caches 2 MB by default, and bsqlite more.
 fn configure(path: str, mut conn: bsqlite.Database) needs { std.sys.Fs } fails { core.Error } {
-    conn.set_busy_timeout(std.time.seconds(1))
     match (try conn.exec("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -2000;")) { .Ok(_) => {}, .Err(e) => fail sql_error(path, e) }
 }
 
