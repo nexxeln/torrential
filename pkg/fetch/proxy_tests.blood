@@ -26,6 +26,8 @@ test "a proxy without a scheme is an http one" {
 }
 
 test "upper case comes first, even when it is empty" {
+    // Both are one variable on Windows.
+    if std.os.target() is .Windows { return }
     let p = with_vars([("HTTP_PROXY", ""), ("http_proxy", "http://low.er")])
     assert through(p, "http://example.com")? == ""
 }
