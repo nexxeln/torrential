@@ -152,6 +152,12 @@ impl Paths {
         self.state.join("http-port")
     }
 
+    /// Holds the hash of the password a browser may sign in with in place of a code, which only this
+    /// user can read. There is none until `torrential devices password` sets one.
+    pub fn web_password(&self) -> PathBuf {
+        self.state.join("web-password")
+    }
+
     /// Holds the port the engine serves on now and the token that lets this user's torrential in,
     /// which only this user can read. It stays while the engine restarts for an update.
     pub fn engine_token(&self) -> PathBuf {

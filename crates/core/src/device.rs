@@ -1,5 +1,7 @@
 //! Phones, tablets, and TV browsers that watch from this machine's engine over the home network.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// A browser on the home network that this machine let in. It holds a token in a cookie, which
@@ -53,4 +55,32 @@ pub struct DeviceList {
     /// Why no device can reach this machine while one should, in one sentence. `None` while
     /// they can.
     pub unreachable: Option<String>,
+    /// Whether a browser may also let itself in with the password `torrential devices password`
+    /// set, in place of a code.
+    #[serde(default)]
+    pub password: bool,
+}
+
+/// The password a browser may sign in with in place of a code. Nothing prints it: not `Debug`,
+/// logs, errors, or `--json` output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Password(String);
+
+impl Password {
+    /// `None` for an empty password.
+    pub fn new(password: &str) -> Option<Self> {
+        (!password.is_empty()).then(|| Self(password.to_string()))
+    }
+
+    /// The password itself, for the hash that keeps it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Password(<redacted>)")
+    }
 }

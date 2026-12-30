@@ -10,6 +10,7 @@ expression: value
     "devices": [],
     "offer": null,
     "unreachable": null,
+    "password": false,
     "next": "torrential devices add"
   }
 }

@@ -1,11 +1,11 @@
 //! `torrential devices`: the phones and TVs that watch from this computer over the home network.
 
-use std::io::Write;
+use std::io::{BufRead, IsTerminal, Write};
 
 use torrential_core::protocol::Request;
 use torrential_core::time::now;
 use torrential_core::units::{self, count};
-use torrential_core::{DeviceList, Error, PairingOffer};
+use torrential_core::{DeviceList, Error, ErrorCode, PairingOffer, Password};
 
 use super::connect::Conn;
 use super::emit;
@@ -20,6 +20,8 @@ pub fn run(mut conn: Conn, command: Option<DevicesCommand>, mode: Mode) -> Resul
         None | Some(DevicesCommand::List) => Request::Devices,
         Some(DevicesCommand::Add) => Request::AddDevice,
         Some(DevicesCommand::Remove { id }) => Request::RemoveDevice { id },
+        Some(DevicesCommand::Password { off: true }) => Request::SetPassword { password: None },
+        Some(DevicesCommand::Password { off: false }) => Request::SetPassword { password: Some(ask_password()?) },
     };
     let adding = request == Request::AddDevice;
     let list: DeviceList = conn.ask(&request)?;
@@ -57,9 +59,76 @@ fn list_doc(list: &DeviceList, now: i64) -> Doc {
             summary.push(format!("away from home, a device on your tailnet opens {tailnet}"));
         }
     }
+    if list.password {
+        summary.push("a browser may also sign in at the pairing page with the password".to_string());
+    }
     summary.extend(list.unreachable.clone());
     let next = list.devices.is_empty().then(|| "torrential devices add".to_string());
     Doc { body: Body::Table { header: vec!["ID", "NAME", "ADDED", "SEEN", "FROM"], rows }, summary, next }
+}
+
+/// The new password: asked for twice with the typing hidden on a terminal, else the first line of
+/// standard input.
+fn ask_password() -> Result<Password, Error> {
+    let usage = |message: &str| Error::new(ErrorCode::Usage, message.to_string());
+    let read = |prompt: &str| -> Result<String, Error> {
+        let stdin = std::io::stdin();
+        let terminal = stdin.is_terminal();
+        if terminal {
+            eprint!("{prompt}");
+            let _ = std::io::stderr().flush();
+        }
+        let _hidden = terminal.then(Hidden::new);
+        let mut line = String::new();
+        stdin.lock().read_line(&mut line).map_err(|e| Error::internal(format!("cannot read the password: {e}")))?;
+        if terminal {
+            eprintln!();
+        }
+        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    };
+    let password = read("New password: ")?;
+    if std::io::stdin().is_terminal() && read("Again: ")? != password {
+        return Err(usage("the two passwords differ, so enter the same one twice"));
+    }
+    Password::new(&password).ok_or_else(|| usage("the password is empty, so enter one"))
+}
+
+/// Stops the terminal showing what is typed, until dropped.
+struct Hidden {
+    #[cfg(unix)]
+    was: Option<libc::termios>,
+}
+
+impl Hidden {
+    #[cfg(unix)]
+    fn new() -> Self {
+        let mut was = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr fills `was` when it returns 0, and only then is it read.
+        let was = (unsafe { libc::tcgetattr(libc::STDIN_FILENO, was.as_mut_ptr()) } == 0)
+            .then(|| unsafe { was.assume_init() });
+        if let Some(was) = was {
+            let mut quiet = was;
+            quiet.c_lflag &= !libc::ECHO;
+            // SAFETY: `quiet` is a whole termios the line above copied.
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) };
+        }
+        Self { was }
+    }
+
+    #[cfg(not(unix))]
+    fn new() -> Self {
+        Self {}
+    }
+}
+
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(was) = &self.was {
+            // SAFETY: `was` is the termios tcgetattr returned.
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, was) };
+        }
+    }
 }
 
 pub(super) fn offer_doc(offer: &PairingOffer, unreachable: Option<&str>, now: i64) -> Doc {
@@ -145,6 +214,7 @@ mod tests {
             ],
             offer: Some(offer()),
             unreachable: None,
+            password: false,
         };
         assert_eq!(
             list_doc(&list, NOW).plain(),

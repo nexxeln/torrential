@@ -1,12 +1,14 @@
 //! Phones and TVs on the home network. This Mac lets a device in with a short code it shows, and
-//! the device holds a token in a cookie from then on. A TV that plays a cast keeps no cookie, so it
+//! the device holds a token in a cookie from then on, as it does when it signs in with the password
+//! `torrential devices password` sets. A TV that plays a cast keeps no cookie, so it
 //! fetches its one file through a grant in the URL instead. This user's torrential sends the token
 //! the engine writes for it when it starts. The HTTP guard asks this who sent each request.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -14,19 +16,22 @@ use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::time::Instant;
-use torrential_core::{Device, DeviceList, Error, ErrorCode, PairingOffer, TorrentId};
+use torrential_core::{Device, DeviceList, Error, ErrorCode, PairingOffer, Password, TorrentId};
 
 use super::db::{Db, sql_error};
 use super::names::{Names, Tailnet};
 use crate::config::Exposure;
+use crate::fsutil::write_private;
 
 /// How long a pairing code works.
 pub(crate) const OFFER: Duration = Duration::from_secs(10 * 60);
 /// Wrong codes after which an offer stops working, so guessing six digits has a 5 in a million
 /// chance.
 const WRONG_CODES: u32 = 5;
-/// Pairing tries one address may make in a minute.
+/// Pairing and sign-in tries one address may make in a minute.
 const TRIES_PER_MINUTE: u32 = 10;
+/// PBKDF2-HMAC-SHA256 rounds for a new password hash, as OWASP advises.
+const PASSWORD_ROUNDS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
 /// Tokens that open nothing one address may offer in a minute, in cookies or to the command line's
 /// route, before the engine checks none from it until the minute ends. A removed phone's open page
 /// offers its old cookie a few times before it shows the pairing page.
@@ -116,6 +121,13 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    text.as_bytes().chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect()
+}
+
 /// Why a pairing try did not let the device in.
 #[derive(Debug)]
 pub enum Refused {
@@ -124,6 +136,9 @@ pub enum Refused {
     WrongCode,
     /// The code stopped working after too many wrong ones.
     Burned,
+    /// No password is set, so none signs in.
+    NoPassword,
+    WrongPassword,
     Failed(Error),
 }
 
@@ -131,8 +146,9 @@ impl Refused {
     pub fn status(&self) -> &'static str {
         match self {
             Self::TooManyTries => "429 Too Many Requests",
-            Self::NoOffer | Self::Burned => "410 Gone",
+            Self::NoOffer | Self::Burned | Self::NoPassword => "410 Gone",
             Self::WrongCode => "400 Bad Request",
+            Self::WrongPassword => "401 Unauthorized",
             Self::Failed(_) => "500 Internal Server Error",
         }
     }
@@ -147,6 +163,10 @@ impl Refused {
             Self::Burned => {
                 "that code stopped working after too many wrong tries, so make a new one with Add a device on the computer running torrential"
             }
+            Self::NoPassword => {
+                "signing in with a password is off, so enter the code that Add a device shows on the computer running torrential"
+            }
+            Self::WrongPassword => "that is not the password, so check it and enter it again",
             Self::Failed(error) => return error,
         };
         Error::new(ErrorCode::NotPaired, message)
@@ -174,6 +194,47 @@ impl Offer {
     }
 }
 
+/// What the engine keeps of the password: a salted PBKDF2-HMAC-SHA256 hash, written as
+/// `pbkdf2-sha256$<rounds>$<salt hex>$<hash hex>`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct PasswordHash {
+    rounds: NonZeroU32,
+    salt: [u8; 16],
+    hash: [u8; 32],
+}
+
+impl PasswordHash {
+    fn new(password: &Password) -> Result<Self, Error> {
+        let mut salt = [0; 16];
+        random(&mut salt)?;
+        let mut hash = [0; 32];
+        let algorithm = aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256;
+        aws_lc_rs::pbkdf2::derive(algorithm, PASSWORD_ROUNDS, &salt, password.expose().as_bytes(), &mut hash);
+        Ok(Self { rounds: PASSWORD_ROUNDS, salt, hash })
+    }
+
+    /// Compares in constant time.
+    fn verify(&self, password: &str) -> bool {
+        let algorithm = aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256;
+        aws_lc_rs::pbkdf2::verify(algorithm, self.rounds, &self.salt, password.as_bytes(), &self.hash).is_ok()
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.trim().split('$');
+        if parts.next()? != "pbkdf2-sha256" {
+            return None;
+        }
+        let rounds = NonZeroU32::new(parts.next()?.parse().ok()?)?;
+        let salt = unhex(parts.next()?)?.try_into().ok()?;
+        let hash = unhex(parts.next()?)?.try_into().ok()?;
+        parts.next().is_none().then_some(Self { rounds, salt, hash })
+    }
+
+    fn line(&self) -> String {
+        format!("pbkdf2-sha256${}${}${}\n", self.rounds, hex(&self.salt), hex(&self.hash))
+    }
+}
+
 struct Grant {
     id: TorrentId,
     index: u32,
@@ -184,6 +245,7 @@ struct State {
     paired: HashMap<Key, Paired>,
     offer: Option<Offer>,
     grants: HashMap<Key, Grant>,
+    password: Option<PasswordHash>,
     tries: Tries,
     /// Tokens that opened nothing, by address.
     misses: Tries,
@@ -207,7 +269,7 @@ pub struct Addressing {
 
 impl State {
     fn reach(&self) -> Reach {
-        let open = self.offer.as_ref().is_some_and(Offer::open);
+        let open = self.offer.as_ref().is_some_and(Offer::open) || self.password.is_some();
         let wanted = open || !self.paired.is_empty() || !self.grants.is_empty();
         if wanted || self.exposure.server { Reach::Network } else { Reach::Loopback }
     }
@@ -249,7 +311,7 @@ impl State {
                 "no phone or TV can reach this computer yet, because torrential cannot listen on the home network on port {port} ({why}) and keeps trying"
             )
         });
-        DeviceList { devices, offer: self.offer(port), unreachable }
+        DeviceList { devices, offer: self.offer(port), unreachable, password: self.password.is_some() }
     }
 }
 
@@ -289,11 +351,27 @@ pub struct Devices {
     revocations: watch::Sender<u64>,
     /// The token this user's torrential sends, new each time the engine starts.
     local: Token,
+    /// Where the password's hash is kept, if this engine keeps one.
+    password_file: Option<PathBuf>,
 }
 
 impl Devices {
-    /// The devices paired before, reached as `exposure` says.
-    pub fn open(db: &Db, exposure: Exposure) -> Result<Self, Error> {
+    /// The devices paired before, reached as `exposure` says, and the password set before, whose
+    /// hash `password_file` holds.
+    pub fn open(db: &Db, exposure: Exposure, password_file: Option<&Path>) -> Result<Self, Error> {
+        let password = match password_file.map(std::fs::read_to_string) {
+            None => None,
+            Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => None,
+            Some(Err(e)) => {
+                let path = password_file.unwrap_or(Path::new("")).display();
+                return Err(Error::new(ErrorCode::StateCorrupt, format!("cannot read {path}: {e}")));
+            }
+            Some(Ok(text)) => Some(PasswordHash::parse(&text).ok_or_else(|| {
+                let path = password_file.unwrap_or(Path::new("")).display();
+                Error::new(ErrorCode::StateCorrupt, format!("{path} holds no password hash torrential can read"))
+                    .with_hint("run torrential devices password to set the password again")
+            })?),
+        };
         let (conn, path) = (db.open()?, db.path());
         let paired = {
             let mut stmt = conn
@@ -325,6 +403,7 @@ impl Devices {
             paired,
             offer: None,
             grants: HashMap::new(),
+            password,
             tries: Tries::default(),
             misses: Tries::default(),
             names: Names::read(),
@@ -340,6 +419,7 @@ impl Devices {
             reach,
             revocations: watch::Sender::new(0),
             local: Token::new()?,
+            password_file: password_file.map(Path::to_path_buf),
         })
     }
 
@@ -502,6 +582,69 @@ impl Devices {
             self.publish(&state);
             return Err(Refused::Burned);
         }
+        let admitted = self.admit(&mut state, agent, from, now)?;
+        state.offer = None;
+        self.publish(&state);
+        Ok(admitted)
+    }
+
+    /// Sets the password a browser may sign in with, or with `None` turns signing in with one off.
+    /// The hash is written where only this user can read it. Devices already in stay in.
+    pub fn set_password(&self, password: Option<&Password>, port: u16) -> Result<DeviceList, Error> {
+        let path = self
+            .password_file
+            .as_deref()
+            .ok_or_else(|| Error::new(ErrorCode::LocalOnly, "this engine keeps no password, so none can be set"))?;
+        let hash = password.map(PasswordHash::new).transpose()?;
+        let written = match &hash {
+            Some(hash) => write_private(path, hash.line().as_bytes()),
+            None => std::fs::remove_file(path)
+                .or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+        };
+        written.map_err(|e| Error::new(ErrorCode::StorageError, format!("cannot write {}: {e}", path.display())))?;
+        let mut state = self.state();
+        state.password = hash;
+        self.publish(&state);
+        Ok(state.list(port))
+    }
+
+    /// Lets a browser in when `password` is the one set, and returns the token for its cookie.
+    /// The hash is checked without holding the lock, since it takes a moment on purpose.
+    pub fn sign_in(
+        &self,
+        password: &str,
+        agent: Option<&str>,
+        from: IpAddr,
+        now: i64,
+    ) -> Result<(Device, String), Refused> {
+        let hash = {
+            let mut state = self.state();
+            if !state.tries.count(from, now, TRIES_PER_MINUTE) {
+                return Err(Refused::TooManyTries);
+            }
+            state.password.clone().ok_or(Refused::NoPassword)?
+        };
+        if !hash.verify(password) {
+            return Err(Refused::WrongPassword);
+        }
+        let mut state = self.state();
+        // Turned off or changed while the hash was checked.
+        if state.password.as_ref() != Some(&hash) {
+            return Err(Refused::NoPassword);
+        }
+        let admitted = self.admit(&mut state, agent, from, now)?;
+        self.publish(&state);
+        Ok(admitted)
+    }
+
+    /// Pairs a new device, and returns it with the token for its cookie.
+    fn admit(
+        &self,
+        state: &mut State,
+        agent: Option<&str>,
+        from: IpAddr,
+        now: i64,
+    ) -> Result<(Device, String), Refused> {
         let token = Token::new().map_err(Refused::Failed)?;
         let mut id = [0u8; 4];
         let id = loop {
@@ -511,7 +654,7 @@ impl Devices {
                 break id;
             }
         };
-        let name = unique_name(&state, device_name(agent));
+        let name = unique_name(state, device_name(agent));
         let device = Device { id, name, added_at: now, seen_at: now, seen_from: Some(from.to_string()) };
         self.conn()
             .execute(
@@ -519,9 +662,7 @@ impl Devices {
                 params![device.id, token.key().0.as_slice(), device.name, now, device.seen_from],
             )
             .map_err(|e| Refused::Failed(self.fail(e)))?;
-        state.offer = None;
         state.paired.insert(token.key(), Paired { device: device.clone(), written: now });
-        self.publish(&state);
         Ok((device, token.hex()))
     }
 

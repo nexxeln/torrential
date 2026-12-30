@@ -1,5 +1,5 @@
-//! The pairing page a stranger on the home network gets, and the API this Mac adds and removes
-//! devices with.
+//! The pairing page a stranger on the home network gets, where it enters a code or signs in with
+//! the password, and the API this Mac adds and removes devices with.
 
 use std::io;
 
@@ -9,7 +9,7 @@ use torrential_core::time::now;
 use torrential_core::{Device, DeviceList, Error, ErrorCode, PairingOffer};
 
 use super::super::ctx::Ctx;
-use super::super::devices::{Asker, COOKIE};
+use super::super::devices::{Asker, COOKIE, Refused};
 use super::super::http::{Connection, Method, Request};
 use super::{ErrorBody, body, value};
 use crate::qr::qr;
@@ -18,8 +18,11 @@ use crate::qr::qr;
 pub const PAIR: &str = "/pair";
 const PAGE: &str = include_str!("pair.html");
 const LEAD: &str = "Enter the code that Add a device shows on the computer running torrential.";
+const PASSWORD_LEAD: &str =
+    "Sign in with the password, or enter the code that Add a device shows on the computer running torrential.";
 const REMOVED_LEAD: &str =
     "This device was removed, so enter a new code from Add a device on the computer running torrential.";
+const REMOVED_PASSWORD_LEAD: &str = "This device was removed, so sign in with the password again, or enter a new code from Add a device on the computer running torrential.";
 const NOT_PAIRED: &str =
     "this device is not paired with torrential, so open /pair and enter the code that Add a device shows";
 const REMOVED: &str = "this device was removed from torrential, so open /pair and enter a new code from Add a device";
@@ -41,12 +44,21 @@ pub fn set_cookie(token: &str, secure: bool) -> String {
 pub async fn stranger(conn: &mut Connection<'_>, request: &Request, removed: bool) -> io::Result<bool> {
     match (request.method, request.path.as_str()) {
         (Method::Post, "/api/pair") => pair(conn, request).await,
+        (Method::Post, "/api/sign-in") => sign_in(conn, request).await,
         (_, path) if path.starts_with("/api/") => {
             let error = Error::new(ErrorCode::NotPaired, if removed { REMOVED } else { NOT_PAIRED });
             conn.json("401 Unauthorized", &ErrorBody { error: &error }, request).await
         }
         (Method::Get | Method::Head, PAIR) => {
-            let page = PAGE.replace("{{lead}}", if removed { REMOVED_LEAD } else { LEAD });
+            let password = conn.ctx.devices.list(conn.ctx.http_port).password;
+            let lead = match (removed, password) {
+                (true, true) => REMOVED_PASSWORD_LEAD,
+                (true, false) => REMOVED_LEAD,
+                (false, true) => PASSWORD_LEAD,
+                (false, false) => LEAD,
+            };
+            let page =
+                PAGE.replace("{{lead}}", lead).replace("{{password}}", if password { "password" } else { "code" });
             conn.send("200 OK", "text/html; charset=utf-8", PAGE_HEADERS, page.as_bytes(), request).await
         }
         (Method::Get | Method::Head, _) => {
@@ -67,7 +79,35 @@ async fn pair(conn: &mut Connection<'_>, request: &Request) -> io::Result<bool> 
         Ok(Pair { code }) => code,
         Err(error) => return conn.json("400 Bad Request", &ErrorBody { error: &error }, request).await,
     };
-    match conn.ctx.devices.pair(&code, request.agent.as_deref(), conn.peer.ip(), now()) {
+    let admitted = conn.ctx.devices.pair(&code, request.agent.as_deref(), conn.peer.ip(), now());
+    paired(conn, request, admitted).await
+}
+
+#[derive(Deserialize)]
+struct SignIn {
+    password: String,
+}
+
+async fn sign_in(conn: &mut Connection<'_>, request: &Request) -> io::Result<bool> {
+    let password = match body::<SignIn>(request) {
+        Ok(SignIn { password }) => password,
+        Err(error) => return conn.json("400 Bad Request", &ErrorBody { error: &error }, request).await,
+    };
+    let (devices, agent, from) = (conn.ctx.devices.clone(), request.agent.clone(), conn.peer.ip());
+    // The hash takes a moment on purpose, so it is checked off the async threads.
+    let signed_in = tokio::task::spawn_blocking(move || devices.sign_in(&password, agent.as_deref(), from, now()))
+        .await
+        .map_err(io::Error::other)?;
+    paired(conn, request, signed_in).await
+}
+
+/// The answer to a pairing or a sign-in: the device, with the cookie that lets it in.
+async fn paired(
+    conn: &mut Connection<'_>,
+    request: &Request,
+    admitted: Result<(Device, String), Refused>,
+) -> io::Result<bool> {
+    match admitted {
         Ok((device, token)) => {
             let body = serde_json::to_vec(&Paired { device }).map_err(io::Error::other)?;
             let secure = conn.ctx.devices.addressing().exposure.secure(request.host());
@@ -81,7 +121,7 @@ async fn pair(conn: &mut Connection<'_>, request: &Request) -> io::Result<bool> 
     }
 }
 
-/// `POST /api/pair`: the device a code paired.
+/// `POST /api/pair` and `POST /api/sign-in`: the device a code or the password let in.
 #[derive(Serialize)]
 struct Paired {
     device: Device,
@@ -141,6 +181,8 @@ pub(super) struct Shown {
     devices: Vec<Device>,
     offer: Option<Offer>,
     unreachable: Option<String>,
+    /// Whether a browser may sign in with the password.
+    password: bool,
 }
 
 #[derive(Serialize)]
@@ -153,7 +195,7 @@ pub(super) struct Offer {
 }
 
 /// The list as the web app shows it, with the offer's QR code.
-fn shown(DeviceList { devices, offer, unreachable }: DeviceList) -> Result<Value, Error> {
+fn shown(DeviceList { devices, offer, unreachable, password }: DeviceList) -> Result<Value, Error> {
     let offer = offer.map(|offer| Offer { qr: qr(&offer.url), offer });
-    value(Shown { devices, offer, unreachable })
+    value(Shown { devices, offer, unreachable, password })
 }

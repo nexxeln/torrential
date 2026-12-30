@@ -811,7 +811,7 @@ async fn this_mac_alone_adds_and_removes_devices_and_loopback_keeps_its_checks()
     assert_eq!(mac.get("/api/me").await.json(), serde_json::json!({ "asker": "mac" }));
     assert_eq!(
         mac.get("/api/devices").await.json(),
-        serde_json::json!({ "devices": [], "offer": null, "unreachable": null })
+        serde_json::json!({ "devices": [], "offer": null, "unreachable": null, "password": false })
     );
     let opened = mac.send("POST", "/api/devices/add", &[], "{}").await.json();
     let rows = opened["offer"]["qr"].as_array().unwrap();
@@ -852,4 +852,49 @@ async fn this_mac_alone_adds_and_removes_devices_and_loopback_keeps_its_checks()
 
 fn mac_again(port: u16) -> Browser {
     Browser { ip: IpAddr::V4(Ipv4Addr::LOCALHOST), port, host: format!("127.0.0.1:{port}"), cookie: None }
+}
+
+/// Signing in with the password through Caddy at the public address, as pairing does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_signs_in_with_the_password_through_a_proxy_and_gets_the_same_cookie_a_code_gives() {
+    let public_address = PublicAddress::parse("https://tv.example.com");
+    let exposure = Exposure { server: false, public_address };
+    let h = Harness::with_outside(fake::Search::new(fake::isos()), Outside { exposure, ..Outside::default() });
+    let port = h.running.ctx.http_port;
+    let mut phone = Browser { ip: IpAddr::V4(Ipv4Addr::LOCALHOST), port, host: "tv.example.com".into(), cookie: None };
+    let forwarded = "X-Forwarded-For: 198.51.100.4";
+    let origin = "Origin: https://tv.example.com";
+    let agent = format!("User-Agent: {IPHONE}");
+    let sign_in = |password: &str| format!(r#"{{"password":"{password}"}}"#);
+
+    let page = phone.send("GET", "/pair", &[forwarded], "").await;
+    assert!(page.text().contains(r#"data-way="code""#), "no password, no sign-in form");
+    let off = phone.send("POST", "/api/sign-in", &[forwarded, origin], &sign_in("hunter2")).await;
+    assert_eq!((off.status, off.error().1), (410, "not_paired".to_string()));
+
+    let password = torrential_core::Password::new("correct horse");
+    assert!(devices(&h, Request::SetPassword { password }).await.password);
+    // A password opens the engine to the network, as an open code does.
+    listening(&h, lan(), true).await;
+    let page = phone.send("GET", "/pair", &[forwarded], "").await;
+    assert!(page.text().contains(r#"data-way="password""#));
+    assert!(page.text().contains(r#"autocomplete="current-password""#), "a password manager can fill it");
+
+    let wrong = phone.send("POST", "/api/sign-in", &[forwarded, origin, &agent], &sign_in("hunter2")).await;
+    assert_eq!(
+        wrong.error(),
+        (401, "not_paired".to_string(), "that is not the password, so check it and enter it again".to_string())
+    );
+    assert_eq!(wrong.header("set-cookie"), None);
+    let form = phone.send("POST", "/api/sign-in", &[forwarded, "Content-Type: text/plain"], "").await;
+    assert_eq!(form.status, 415, "a cross-site form cannot send JSON");
+
+    let signed_in = phone.send("POST", "/api/sign-in", &[forwarded, origin, &agent], &sign_in("correct horse")).await;
+    assert_eq!(signed_in.status, 200);
+    assert_eq!(signed_in.json()["device"]["name"], "iPhone");
+    let cookie = signed_in.header("set-cookie").unwrap();
+    assert!(cookie.ends_with("; HttpOnly; SameSite=Strict; Secure"), "{cookie}");
+    phone.cookie = Some(cookie.split(';').next().unwrap().to_string());
+    assert_eq!(phone.send("GET", "/api/jobs", &[forwarded], "").await.status, 200);
+    assert_eq!(devices(&h, Request::Devices).await.devices.len(), 1);
 }

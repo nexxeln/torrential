@@ -18,13 +18,21 @@ struct Home {
 impl Home {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let devices =
-            Arc::new(Devices::open(&db::connect(&dir.path().join("state.db")).unwrap(), Exposure::default()).unwrap());
+        let devices = Arc::new(
+            Devices::open(
+                &db::connect(&dir.path().join("state.db")).unwrap(),
+                Exposure::default(),
+                Some(&dir.path().join("web-password")),
+            )
+            .unwrap(),
+        );
         Self { dir, devices }
     }
 
     fn reopened(&self) -> Devices {
-        Devices::open(&db::connect(&self.dir.path().join("state.db")).unwrap(), Exposure::default()).unwrap()
+        let password = self.dir.path().join("web-password");
+        Devices::open(&db::connect(&self.dir.path().join("state.db")).unwrap(), Exposure::default(), Some(&password))
+            .unwrap()
     }
 
     fn code(&self) -> String {
@@ -274,6 +282,7 @@ fn an_offer_leads_with_the_public_address_then_a_servers_tailnet_then_the_local_
             paired: HashMap::new(),
             offer: Some(offer),
             grants: HashMap::new(),
+            password: None,
             tries: Tries::default(),
             misses: Tries::default(),
             names: Names {
@@ -326,4 +335,73 @@ fn an_offer_leads_with_the_public_address_then_a_servers_tailnet_then_the_local_
             "http://box.tail1234.ts.net:47919"
         ]
     );
+}
+
+fn password(text: &str) -> Password {
+    Password::new(text).unwrap()
+}
+
+#[test]
+fn a_browser_signs_in_with_the_password_and_the_engine_keeps_only_its_hash() {
+    let home = Home::new();
+    assert_eq!(refusal(home.devices.sign_in("hunter2", Some(IPHONE), PHONE, NOW)), "NoPassword");
+    assert!(!home.devices.list(PORT).password);
+    assert_eq!(*home.devices.reach().borrow(), Reach::Loopback);
+
+    assert!(home.devices.set_password(Some(&password("correct horse")), PORT).unwrap().password);
+    assert_eq!(*home.devices.reach().borrow(), Reach::Network, "a phone must reach the page to sign in");
+    let file = home.dir.path().join("web-password");
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(kept.starts_with("pbkdf2-sha256$600000$"), "{kept}");
+    assert!(!kept.contains("correct horse"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    assert_eq!(refusal(home.devices.sign_in("correct horsE", Some(IPHONE), PHONE, NOW)), "WrongPassword");
+    let (device, token) = home.devices.sign_in("correct horse", Some(IPHONE), PHONE, NOW + 5).unwrap();
+    assert_eq!((device.name.as_str(), device.added_at), ("iPhone", NOW + 5));
+    assert_eq!(home.devices.holder(&token, PHONE, NOW + 10).map(|d| d.id), Some(device.id.clone()));
+
+    let restarted = home.reopened();
+    assert!(restarted.list(PORT).password, "the password outlives the engine");
+    assert!(restarted.sign_in("correct horse", Some(IPHONE), PHONE, NOW + 20).is_ok());
+
+    let list = home.devices.set_password(None, PORT).unwrap();
+    assert!(!list.password);
+    assert!(!file.exists());
+    assert_eq!(refusal(home.devices.sign_in("correct horse", Some(IPHONE), PHONE, NOW + 30)), "NoPassword");
+    assert_eq!(home.devices.holder(&token, PHONE, NOW + 40).map(|d| d.id), Some(device.id), "devices stay in");
+}
+
+#[test]
+fn signing_in_shares_the_tries_a_minute_with_pairing() {
+    let home = Home::new();
+    home.devices.set_password(Some(&password("correct horse")), PORT).unwrap();
+    for _ in 0..TRIES_PER_MINUTE {
+        assert_eq!(refusal(home.pair("000000", IPHONE, NOW)), "NoOffer");
+    }
+    assert_eq!(refusal(home.devices.sign_in("correct horse", Some(IPHONE), PHONE, NOW)), "TooManyTries");
+    assert!(home.devices.sign_in("correct horse", Some(IPHONE), PHONE, NOW + 60).is_ok(), "the next minute");
+}
+
+#[test]
+fn a_password_file_torrential_cannot_read_stops_the_engine_rather_than_opening_it() {
+    let home = Home::new();
+    std::fs::write(home.dir.path().join("web-password"), "hunter2\n").unwrap();
+    let path = home.dir.path().join("web-password");
+    let opened =
+        Devices::open(&db::connect(&home.dir.path().join("state.db")).unwrap(), Exposure::default(), Some(&path));
+    assert_eq!(opened.err().map(|e| e.code), Some(ErrorCode::StateCorrupt));
+}
+
+#[test]
+fn a_password_hash_reads_back_as_it_was_written() {
+    let hash = PasswordHash { rounds: NonZeroU32::new(3).unwrap(), salt: [7; 16], hash: [9; 32] };
+    assert_eq!(PasswordHash::parse(&hash.line()), Some(hash.clone()));
+    for text in ["", "pbkdf2-sha256$0$00$00", "sha1$3$0707$0909", &format!("{}$extra", hash.line().trim())] {
+        assert_eq!(PasswordHash::parse(text), None, "{text}");
+    }
 }

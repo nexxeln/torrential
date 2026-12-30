@@ -72,6 +72,15 @@ pub async fn handle(ctx: &Ctx, request: Request) -> Response {
             ctx.devices.add(ctx.http_port, torrential_core::time::now()).map(|list| Response::Devices { list })
         }
         Request::RemoveDevice { id } => ctx.devices.remove(&id, ctx.http_port).map(|list| Response::Devices { list }),
+        Request::SetPassword { password } => {
+            let devices = ctx.devices.clone();
+            let port = ctx.http_port;
+            // Hashing takes a moment on purpose, so off the async threads.
+            match tokio::task::spawn_blocking(move || devices.set_password(password.as_ref(), port)).await {
+                Ok(set) => set.map(|list| Response::Devices { list }),
+                Err(e) => Err(Error::internal(format!("setting the password stopped: {e}"))),
+            }
+        }
         Request::Tvs { fresh } => Ok(Response::Tvs { list: ctx.casts.search(fresh).await }),
         Request::CastControl { tv, action } => {
             ctx.casts.control(tv.as_deref(), action).await.map(|cast| Response::Cast { cast: Box::new(cast) })
