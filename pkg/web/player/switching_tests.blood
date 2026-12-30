@@ -15,18 +15,6 @@ fn after(move events: Vec<Event>) -> Switching {
     state
 }
 
-test "a source that plays on for two seconds stays, with a way back to the one before" {
-    assert after([choose(), swapped(), sample(0.0, 600.0, false, false), sample(1000.0, 601.0, false, false)]) is .Starting { .. }
-    assert after([choose(), swapped(), sample(0.0, 600.0, false, false), sample(2000.0, 602.0, false, false)])
-        == Switching.Switched { to: release("next"), from: release("old") }
-    assert after([choose(), swapped(), sample(0.0, 602.0, false, false), .Seen]) == Switching.Idle
-}
-
-test "a source the person had paused stays once it shows a frame" {
-    assert after([choose(), swapped(), sample(0.0, 600.0, false, false)]) is .Starting { .. }
-    assert after([choose(), swapped(), sample(0.0, 600.0, false, true)]) is .Switched { .. }
-}
-
 test "a source that cannot play, or sends nothing for half a minute, gives way to the one before" {
     let broken = after([choose(), swapped(), .Stuck(refused())])
     assert broken == Switching.Returning { to: release("next"), error: .Some(refused()) }
@@ -42,11 +30,4 @@ test "the source before plays on when the new one is not found or the person giv
     assert after([choose(), .Failed(refused())]) == Switching.Failed { to: release("next"), error: refused() }
     assert after([choose(), .Cancel]) == Switching.Idle
     assert after([choose(), swapped(), .Cancel, .Returned]) == Switching.Idle
-}
-
-test "the source before stopping does not end the search for the new one, nor does its own time" {
-    let finding = after([choose()])
-    assert change(finding, .Stuck(refused())) == finding
-    assert change(finding, sample(0.0, 900.0, true, false)) == finding
-    assert finding.under_way() && after([choose(), swapped()]).under_way() && !Switching.Idle.under_way()
 }

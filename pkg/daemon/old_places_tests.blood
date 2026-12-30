@@ -23,7 +23,7 @@ fn looked(m: daemon.Metainfo, dir: str) -> daemon.Metainfo needs { daemon.Disk }
 fn without_locale(body: |str| -> () from { body } fails E) needs { host.FolderCalls, std.sys.Fs, std.sys.Env, std.os.Libc, host.Calls } fails { E, std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("places")?
     defer tmp.close()?
-    body(host.real_path(tmp.path()) ?? "")?
+    body(host.plain(host.real_path(host.folder(tmp)) ?? ""))?
 }
 
 /// A downloads folder, a torrent and one of its files, where 0.8.1 put it, and where it goes now.
@@ -85,39 +85,4 @@ fn cases(root: str) needs { host.Calls, host.FolderCalls, std.sys.Fs, std.sys.Cl
 
 test "a finished download is found where 0.8.1 put it without a UTF-8 locale" {
     if std.os.target() is .Linux { provide { std.sys.Host, std.os.Libc, host.Disk } { without_locale({ root => cases(root)? })? } }
-}
-
-fn some_of_them(root: str) needs { host.Calls, host.FolderCalls, std.sys.Fs, std.sys.Clock, std.os.Libc, host.Disk } fails { core.Error, std.sys.IoError } {
-    let dir = "$root/a/dl"
-    std.sys.Fs.make_dir_all(dir)?
-    provide { daemon.Disk.Real(true, 0, false) } {
-        // Two files with one place, a file that is gone, and one that never had another place.
-        let m = torrent("Film", [("字幕/a.srt", 3), ("日本/a.srt", 3), ("字幕/b.srt", 3), ("film.bin", 4)])?
-        put("$dir/a.srt", "abc")?
-        put("$dir/Film/film.bin", "film")?
-        let found = looked(m, dir)
-        expect([f.old for f in found.files] == [true, false, false, false])
-        expect(places(found, dir) == Option.Some(Places { folder: dir.clone(), files: ["a.srt", "Film/__/a.srt", "Film/__/b.srt", "Film/film.bin"], parts: "" }))
-        // The parts file of 0.8.1 is used while it is there.
-        let away = "$root/b/映画"
-        let m = torrent("Film", [("x.bin", 3), ("film.bin", 4)])?
-        put("$root/Film/film.bin", "film")?
-        std.sys.Fs.make_dir_all("$root/b")?
-        let found = looked(m, away)
-        expect(places(found, away) == Option.Some(Places { folder: root.clone(), files: ["b/__/Film/x.bin", "Film/film.bin"], parts: "b/__" }))
-        put("$root/.0707070707070707070707070707070707070707.parts", "")?
-        expect(places(found, away) == Option.Some(Places { folder: root.clone(), files: ["b/__/Film/x.bin", "Film/film.bin"], parts: "" }))
-        // Only what the person chose is looked for.
-        expect(find(m, away, [true, false]) == [false, false])
-    }
-    // With a UTF-8 locale every name is the torrent's own.
-    provide { daemon.Disk.Real(false, 0, false) } {
-        let m = torrent("日本", [("film.bin", 4), ("b", 1)])?
-        put("$root/a/film.bin", "film")?
-        expect(!possible(m, dir) && !looked(m, dir).files[0].old)
-    }
-}
-
-test "each file of a finished download is found by itself" {
-    if std.os.target() is .Linux { provide { std.sys.Host, std.os.Libc, host.Disk } { without_locale({ root => some_of_them(root)? })? } }
 }

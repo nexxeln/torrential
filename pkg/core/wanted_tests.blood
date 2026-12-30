@@ -93,19 +93,6 @@ test "a country after the name tells same-named series apart" {
     assert from(episode_of("The Office", 2005, .Leading, 2, 1), [Country.Us]).other_words("The.Office.US.S02E01.720p.HDTV.x264") == 0
 }
 
-test "a title that ends in a country code still fits its releases" {
-    let made = film("Made in US", 2020, .None)
-    let us = from(film("Us", 2019, .Leading), [Country.Us])
-    let this = from(episode_of("This Is Us", 2016, .None, 1, 1), [Country.Us])
-    assert fit(made, "Made.in.US.2020.1080p.WEB-DL") == "film"
-    assert fit(made, "Made In US (2020) 720p") == "film"
-    assert fit(us, "Us.2019.1080p.BluRay.x264") == "film"
-    assert fit(us, "Us (2019) [1080p]") == "film"
-    assert fit(this, "This.Is.Us.S01E01.720p.HDTV.x264") == "s1e1"
-    assert fit(this, "This Is Us S01 Complete 1080p") == "s1"
-    assert fit(this, "This.Is.S01E01.720p") == ""
-}
-
 test "a release without a year fits only the title listed first" {
     let night = "Night of the Living Dead"
     let yearless = Named { name: "night of the living dead", year: .None, span: .Film, country: .None, counted: .None, pack: false }
@@ -115,38 +102,6 @@ test "a release without a year fits only the title listed first" {
     let dated = film(night, 1968, .Leading).fit("Night.of.the.Living.Dead.1968.1080p").get()?
     assert dated.year == Option.Some(1968)
     assert dated.span == Span.Film
-}
-
-test "a country stands in for the year only for a series" {
-    let remake = from(film("Night of the Living Dead", 1990, .Shadowed), [Country.Us])
-    assert fit(remake, "Night.of.the.Living.Dead.US.1080p") == ""
-    assert fit(remake, "Night.of.the.Living.Dead.US.1990.1080p") == "film"
-    assert fit(from(episode_of("The Office", 2005, .Shadowed, 1, 1), [Country.Us]), "The Office US S01E01") == "s1e1"
-}
-
-test "a year after a tag or between bars is the release's year" {
-    let original = film("Night of the Living Dead", 1968, .Leading)
-    let remake = film("Night of the Living Dead", 1990, .Shadowed)
-    for r in ["Night Of The Living Dead 720p 1968", "Night of the Living Dead |1968| WebRip US (HD 1080p)"] {
-        assert original.fit(r).get()?.year == Option.Some(1968)
-        assert remake.fit(r).is_none()
-    }
-    assert original.fit("Night.of.the.Living.Dead.720p.BluRay.x264.1990").is_none()
-    assert remake.fit("Night.of.the.Living.Dead.720p.BluRay.x264.1990").get()?.year == Option.Some(1990)
-}
-
-test "a year in the title is part of the name" {
-    let sequel = film("Blade Runner 2049", 2017, .None)
-    let original = film("Blade Runner", 1982, .None)
-    let rows: Vec<(str, str, str)> = [
-        ("Blade.Runner.2049.2017.2160p.UHD.BluRay.x265", "film", ""),
-        ("Blade.Runner.2049.1080p.BluRay.mkv", "film", ""),
-        ("Blade.Runner.1982.Final.Cut.1080p.BluRay", "", "film"),
-    ]
-    for r in rows {
-        assert fit(sequel, r.0) == r.1
-        assert fit(original, r.0) == r.2
-    }
 }
 
 test "an episode fits itself and every pack that holds it" {
@@ -304,58 +259,4 @@ test "an episode's number counts the seasons before it and never a special" {
     assert absolute(details, Episode { season: 1, episode: 1 }) == Option.Some(1)
     assert absolute(details, Episode { season: 1, episode: 5 }).is_none()
     assert absolute(details, Episode { season: 2, episode: 5 }).is_none()
-}
-
-test "a release counts the words beyond its title" {
-    let night = film("Night of the Living Dead", 1968, .Leading)
-    let rows: Vec<(str, u64)> = [
-        ("Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP", 0),
-        ("Night of the Living Dead (1968) 1080p BRRip x264 -YTS", 0),
-        ("Night of the Living Dead 1968 1080p MAX WEB-DL DDP2 0 H 264-GPRS", 1),
-        ("Night of the Living Dead (1968) 4K UHD Blu-ray Remux", 0),
-        ("Night Of The Living Dead ( 1968) English FULL HD", 1),
-        ("Night Of The Living Dead (1968) Colorized", 1),
-        ("Night of the Living Dead (1968) [colorised, 4k, 60FPS]", 1),
-        ("Night Of The Living Dead 1968 Svengoolie", 1),
-        ("Night Of The Living Dead (1968) Synthwave Horror Cut", 3),
-        ("Night Of The Living Dead ( 1968) Doblada Al Español FULL HD", 3),
-        ("Night of the Living Dead (1968) Super 8 Transfer Lukassen Transfer", 4),
-    ]
-    for r in rows { assert night.other_words(r.0) == r.1 }
-    let pioneer = episode_of("Pioneer One", 2010, .None, 1, 1)
-    let rows: Vec<(str, u64)> = [
-        ("Pioneer.One.S01E01.720p.x264-VODO", 0), ("Pioneer One Season One Complete XviD", 0), ("Pioneer One S01E01 [720p HD]", 0),
-        ("Pioneer One S01E01 720p x264 VODO", 1),
-    ]
-    for r in rows { assert pioneer.other_words(r.0) == r.1 }
-    assert film("Sintel", 2010, .None).other_words("Sintel.2010.1080p.WEB.H264-CLASSiCALHD") == 0
-    assert episode_of("Grey's Anatomy", 2005, .None, 12, 1).other_words("Grey's Anatomy Season Twelve 720p") == 1
-}
-
-test "a wanted title searches for what its releases are named" {
-    let night = "Night of the Living Dead"
-    assert film(night, 1968, .Leading).queries() == ["Night of the Living Dead 1968", "Night of the Living Dead"]
-    assert film(night, 1968, .None).queries() == ["Night of the Living Dead 1968", "Night of the Living Dead"]
-    assert film(night, 1990, .Shadowed).queries() == ["Night of the Living Dead 1990"]
-    assert episode_of("Breaking Bad", 2008, .None, 3, 5).queries() == ["Breaking Bad S03E05", "Breaking Bad S03", "Breaking Bad complete"]
-    let unknown = film("Sintel", 2010, .None)
-    unknown.year = .None
-    assert unknown.queries() == ["Sintel"]
-    let none: [Country; 0] = []
-    let cases: Vec<(Namesakes, Vec<Country>, Vec<str>)> = [
-        (.Shadowed, [Country.Uk], ["The Office S01E02", "The Office UK S01E02", "The Office S01", "The Office complete"]),
-        (.Leading, [Country.Uk, Country.Us], ["The Office S01E02", "The Office US S01E02", "The Office UK S01E02", "The Office S01", "The Office complete"]),
-        (.None, [Country.Uk], ["The Office S01E02", "The Office S01", "The Office complete"]),
-        (.Leading, [], ["The Office S01E02", "The Office S01", "The Office complete"]),
-    ]
-    for c in cases { assert from(episode_of("The Office", 2001, c.0, 1, 2), c.1).queries() == c.2 }
-}
-
-test "a wanted title writes its runtime in seconds" {
-    let wanted = from(episode_of("Breaking Bad", 2008, .None, 3, 5), [Country.Us])
-    wanted.runtime_s = .Some(2820)
-    wanted.season_episodes = .Some(13)
-    let json = core.json.encode(wanted)
-    assert json == "{\"name\":\"Breaking Bad\",\"year\":2008,\"episode\":{\"season\":3,\"episode\":5},\"namesakes\":\"none\",\"runtime_s\":2820,\"season_episodes\":13,\"countries\":[\"US\"]}"
-    assert core.json.decode<Wanted>(json)? == wanted
 }

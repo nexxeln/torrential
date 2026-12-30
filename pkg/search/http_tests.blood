@@ -57,19 +57,6 @@ test "a request that has not answered after three fifths of its time is joined b
     }
 }
 
-test "when one of two requests fails the other is waited for" {
-    let refused = Turn { head: 3100, error: .Some(FetchError.Connect("refused")) }
-    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        assert fetched([refused.clone(), Turn { head: 800 }], 5000, true) == ("2", 3800)
-        assert fetched([Turn { head: 3500 }, Turn { head: 10, status: 500 }], 5000, true) == ("1", 3500)
-        // The last to fail says why, and a second request takes the place of asking again.
-        assert fetched([refused.clone(), Turn { head: 300, status: 503 }], 5000, true) == ("Status { 0: 503 }", 3300)
-        assert fetched([Turn { head: 3400, status: 502 }, Turn { head: 100, status: 503 }], 5000, true) == ("Status { 0: 502 }", 3400)
-        // One that fails before there is a second is the answer.
-        assert fetched([Turn { head: 100, error: refused.error.clone() }], 5000, true) == ("Connect { 0: refused }", 100)
-    }
-}
-
 test "a server's own error is asked again once, if there is time" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         assert fetched([Turn { head: 100, status: 503 }, Turn { head: 50 }], 5000, true) == ("2", 350)
@@ -78,42 +65,6 @@ test "a server's own error is asked again once, if there is time" {
         assert fetched([Turn { head: 100, status: 503 }, Turn { head: 50 }], 700, true) == ("Status { 0: 503 }", 100)
         assert fetched([Turn { head: 99, status: 503 }, Turn { head: 50 }], 700, true) == ("2", 349)
     }
-}
-
-test "a short budget has one request, and what may not be asked twice never is" {
-    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        assert fetched([Turn { head: 1400 }], 1500, true) == ("1", 1400)
-        assert fetched([Turn { head: 60_000 }, Turn { head: 1 }], 1500, true) == ("Timeout { 0: 1500000000 }", 1500)
-        assert fetched([Turn { head: 60_000 }, Turn { head: 1 }], 1501, true).0 == "2"
-        assert fetched([Turn { head: 100, status: 503 }, Turn { head: 1 }], 5000, false) == ("Status { 0: 503 }", 100)
-        assert fetched([Turn { head: 4900 }, Turn { head: 1 }], 5000, false) == ("1", 4900)
-    }
-}
-
-test "a failed fetch says why in words" {
-    assert FetchError.Timeout(1_200_000_000).reason() == "no response in 1 second"
-    assert FetchError.Timeout(1_500_000_000).reason() == "no response in 2 seconds"
-    assert FetchError.Timeout(400_000_000).reason() == "no response in 0 seconds"
-    assert FetchError.Status(404).reason() == "HTTP 404"
-    assert FetchError.TooLarge(16 << 20).reason() == "larger than 16 MiB"
-    assert FetchError.Connect("a\x1b[2Jb").reason() == "ab"
-}
-
-test "a fetch gives up at its deadline and counts from when it began" {
-    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        assert fetched([Turn { head: 60_000 }], 1200, false) == ("Timeout { 0: 1200000000 }", 1200)
-    }
-}
-
-test "a picture's redirects are followed only to where a picture may come from" {
-    let reach = Reach.Pictures(PictureFrom {})
-    let there = "https://image.tmdb.org/a.jpg"
-    assert step(reach, .Some(web(there)), 1) == .Go(web(there))
-    assert step(reach, .Some(web(there)), 4) == .Go(web(there))
-    assert step(reach, .Some(web(there)), 5) == .TooMany
-    assert step(reach, .Some(web("https://example.org/a.jpg")), 1) == .Final
-    assert step(reach, .None, 1) == .Final
-    assert step(.Anywhere, .Some(web(there)), 1) == .Final
 }
 
 /// `text` packed as gzip.

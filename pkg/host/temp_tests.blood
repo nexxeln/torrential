@@ -1,0 +1,10 @@
+/// The folders tests work in.
+namespace host
+
+/// `path` without the `\\?\` that Windows puts before it, behind which it takes no /.
+pub fn plain(path: str) -> str { if std.os.target() is .Windows { path.strip_prefix(r"\\?\") ?? path.clone() } else { path.clone() } }
+
+/// `path` with the \ that Windows puts between its parts.
+pub fn native(path: str) -> str { if std.os.target() is .Windows { path.replace("/", "\\") } else { path.clone() } }
+
+pub fn folder(dir: std.r#test.TempDir) -> str { plain(dir.path()) }

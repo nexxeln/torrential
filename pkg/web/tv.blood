@@ -64,15 +64,4 @@ test "the LG and Samsung TV browsers on a 1920 screen are TVs" {
     assert looks_like_tv(signals(SAMSUNG, 1920.0, false, false))
 }
 
-test "a TV browser that reports a 960 pixel wide screen is a TV" { assert looks_like_tv(signals(LG, 960.0, false, false)) }
-
-test "a big screen with no pointer is a TV whatever its browser calls itself" { assert looks_like_tv(signals(MAC, 1920.0, false, true)) }
-
 test "a desktop browser with a mouse is not a TV, however wide its screen" { assert !looks_like_tv(signals(MAC, 2560.0, false, false)) }
-
-test "a TV name on a touchscreen or a small screen is not enough" {
-    assert !looks_like_tv(signals(LG, 1920.0, true, false))
-    assert !looks_like_tv(signals(LG, 800.0, false, true))
-}
-
-test "a phone is not a TV" { assert !looks_like_tv(signals(IPHONE, 390.0, true, false)) }

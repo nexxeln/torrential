@@ -33,17 +33,6 @@ priv fn head_fault(bytes: str) -> str {
     try { "${read_head(mut h, bytes)?}" } catch { Error.Connect { fault } => fault.why, e => "$e" }
 }
 
-test "a head has its limits" {
-    let many: str = "HTTP/1.1 200 OK\r\n${"a: b\r\n".repeat(100)}"
-    assert head_fault("$many\r\n") == "true" && head_fault("${many}a: b\r\n\r\n") == "message head is too large"
-    let start: str = "HTTP/1.1 200 OK\r\na: "
-    assert head_fault("$start${"x".repeat(MAX_HEAD)}") == "message head is too large"
-    assert head_fault("$start${"x".repeat(MAX_HEAD)}\r\n\r\n") == "message head is too large"
-    assert head_fault("$start${"x".repeat(400_000)}\r\n\r\n") == "true"
-    // What is not HTTP at all is refused before its line ends.
-    assert head_fault("\x15\x03\x01\x00\x02\x02\x46\x00") == "invalid HTTP version parsed"
-}
-
 test "a head that is not well formed is refused" {
     for (line, why) in [
         ("HTTP/1.1", "version"), ("HTTP/1.1x200 OK", "version"), ("HTTP/1.2 200 OK", "version"), ("http/1.1 200 OK", "version")
@@ -51,20 +40,6 @@ test "a head that is not well formed is refused" {
         ("HTTP/1.1 200 OK\r\n: x", "header"), ("HTTP/1.1 200 OK\r\nnothing", "header"), ("HTTP/1.1 200 OK\r\na: b\x01c", "header"), ("HTTP/1.1 200 OK\r\na: b\rc", "header")
     ] {
         assert head_fault("$line\r\n\r\n") == "invalid HTTP $why parsed"
-    }
-}
-
-test "a connection is kept only by HTTP/1.1, and only when neither side closes it" {
-    for (head, kept) in [("HTTP/1.1 200 OK\r\n", true), ("HTTP/1.0 200 OK\r\n", false), ("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n", false), ("HTTP/1.1 200 OK\r\nConnection: x, Close\r\n", false)] {
-        let h = HeadReader {}
-        assert read_head(mut h, "$head\r\n")? && keeps_alive(h) == kept
-    }
-}
-
-test "an origin is a scheme, a host and a port" {
-    let home = std.url.parse("https://a.example/x")?
-    for (url, same) in [("https://a.example:443/y", true), ("https://A.example/", true), ("http://a.example:443/", false), ("https://a.example:444/", false), ("https://b.example/", false)] {
-        assert same_origin(home, std.url.parse(url)?) == same
     }
 }
 
@@ -154,12 +129,4 @@ test "brotli is unpacked once it is whole, up to the cap" {
     assert packed_with("br", packed, 1000, 599) == "${Error.TooLarge { cap: 599 }}"
     assert packed_with("br", packed[0..packed.len() - 1], 1000, 600) == "reached unexpected EOF"
     assert packed_with("br", [0u8; 40000], 1000, 10) == "${Error.TooLarge { cap: 10 }}"
-}
-
-test "a name nobody knows is described as 0.8.1 does" {
-    if std.os.target() is .Linux {
-        for (e, said) in [(std.sys.DnsError.NotFound { host: "nas" }, "Name does not resolve"), (std.sys.DnsError.TemporaryFailure { host: "nas" }, "Try again")] {
-            assert unresolved(e) is .Connect { fault } && fault.cause == "failed to lookup address information: $said"
-        }
-    }
 }

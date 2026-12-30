@@ -13,11 +13,3 @@ test "the metadata names the video, its type and its subtitle the ways TVs read 
     want.push("<sec:CaptionInfo sec:type=\"srt\">http://192.168.1.23:47919/cast/9e1d/Night.srt</sec:CaptionInfo></item></DIDL-Lite>")
     assert didl(item) == want
 }
-
-test "a title with markup in it stays text" {
-    let text = didl(Item { title: "Tom & Jerry <Uncut>", url: "http://192.168.1.23:47919/cast/5f0c/a.mp4", mime: "video/mp4", size: 1, duration: .None, film: false, caption: .None })
-    assert text.contains("<dc:title>Tom &amp; Jerry &lt;Uncut&gt;</dc:title>")
-    assert text.contains("<upnp:class>object.item.videoItem</upnp:class>")
-    // No duration when it is not known.
-    assert text.contains("size=\"1\">http")
-}

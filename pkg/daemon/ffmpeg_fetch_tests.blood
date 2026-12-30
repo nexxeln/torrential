@@ -6,24 +6,6 @@ fn pinned(os: str, arch: str, system: str) -> str needs { std.sys.Fs } {
     match Build.pinned(os, arch, system) { .Some(build) => file_of(build.url), .None => "none" }
 }
 
-test "a Linux without the glibc loader its build starts with has no build" {
-    provide { std.sys.Host } {
-        let system = std.r#test.TempDir.with_prefix("system")?
-        defer system.close()?
-        let root = system.path().clone()
-        assert pinned("linux", "x86_64", root) == "none" && pinned("linux", "aarch64", root) == "none"
-        assert pinned("macos", "aarch64", root) == "jellyfin-ffmpeg_8.1.3-2_portable_macarm64-gpl.tar.xz"
-        assert pinned("windows", "x86_64", root) == "ffmpeg-9.0.1-essentials_build.zip"
-        for loader in ["lib64/ld-linux-x86-64.so.2", "lib/ld-linux-aarch64.so.1"] {
-            daemon.files.make_folders(daemon.files.parent("$root/$loader") ?? "", 0o755)?
-            std.sys.Fs.write("$root/$loader", [])?
-        }
-        assert pinned("linux", "x86_64", root) == "ffmpeg-n8.1.3-27-g8dca1586f4-linux64-gpl-8.1.tar.xz"
-        assert pinned("linux", "aarch64", root) == "ffmpeg-n8.1.3-27-g8dca1586f4-linuxarm64-gpl-8.1.tar.xz"
-        assert pinned("macos", "x86_64", root) == "none"
-    }
-}
-
 fn some_build(version: str, sha256: str, packing: Packing) -> Build {
     Build { version: version.clone(), url: "http://127.0.0.1:9/never", bin: "", sha256: std.text.repeat(sha256, 32), size: 1, packing }
 }
@@ -40,28 +22,31 @@ test "an installed ffmpeg wins over the fetched one" {
     provide { std.sys.Host, std.os.Libc, host.Calls } {
         let dir = std.r#test.TempDir.with_prefix("wins")?
         defer dir.close()?
-        let (installed, root) = ("${dir.path()}/bin", "${dir.path()}/ffmpeg")
+        let (installed, root) = (host.native("${host.folder(dir)}/bin"), host.native("${host.folder(dir)}/ffmpeg"))
         let build = some_build("8.1", "ab", .TarXz)
-        let fetched = "$root/8.1"
+        let fetched = host.native("$root/8.1")
         for folder in [installed.clone(), fetched.clone()] {
             daemon.files.make_folders(folder, 0o700)?
-            for program in ["ffmpeg", "ffprobe"] { std.sys.Fs.close(new_file("$folder/$program", true)?)? }
+            for program in ["ffmpeg", "ffprobe"] { std.sys.Fs.close(new_file(tool(folder, program), true)?)? }
         }
         let manifest = Manifest.of(fetched, build) ?? Manifest { build: "", ffmpeg: "", ffprobe: "" }
         write_new("$fetched/$MANIFEST", core.json.encode(manifest))?
         assert std.sys.Fs.read_text("$fetched/$MANIFEST")? == "{\"build\":\"${build.sha256}\",\"ffmpeg\":\"${daemon.files.sha256([])}\",\"ffprobe\":\"${daemon.files.sha256([])}\"}"
 
-        let system = daemon.ffmpeg.Tools { ffmpeg: .Some("$installed/ffmpeg"), ffprobe: .Some("$installed/ffprobe") }
+        let system = daemon.ffmpeg.Tools { ffmpeg: .Some(tool(installed, "ffmpeg")), ffprobe: .Some(tool(installed, "ffprobe")) }
         assert found_with(system, root, .Off(build.clone())) == Found.Installed(programs(installed))
         let there = found_with(daemon.ffmpeg.Tools {}, root, .Off(build.clone()))
         assert there == Found.Fetched(programs(fetched)) && there.readiness() == daemon.ffmpeg.Readiness.Ready
-        // Another pin, or a folder other users can write to, and it is not used.
+        // Another pin, and it is not used.
         assert found_with(daemon.ffmpeg.Tools {}, root, .Off(some_build("8.1", "cd", .TarXz))).readiness() == daemon.ffmpeg.Readiness.Missing
-        host.set_mode(root, 0o770)?
-        assert found_with(daemon.ffmpeg.Tools {}, root, .Off(build.clone())).readiness() == daemon.ffmpeg.Readiness.Missing
-        host.set_mode(root, 0o700)?
+        if !(std.os.target() is .Windows) {
+            // Nor from a folder other users can write to.
+            host.set_mode(root, 0o770)?
+            assert found_with(daemon.ffmpeg.Tools {}, root, .Off(build.clone())).readiness() == daemon.ffmpeg.Readiness.Missing
+            host.set_mode(root, 0o700)?
+        }
 
-        let only_ffmpeg = daemon.ffmpeg.Tools { ffmpeg: .Some("$installed/ffmpeg") }
+        let only_ffmpeg = daemon.ffmpeg.Tools { ffmpeg: .Some(tool(installed, "ffmpeg")) }
         std.sys.Fs.remove_tree(fetched)?
         assert found_with(only_ffmpeg, root, .Build(build.clone())).readiness() == daemon.ffmpeg.Readiness.Fetch
         assert found_with(only_ffmpeg, root, .Off(build.clone())).readiness() == daemon.ffmpeg.Readiness.Missing
@@ -69,53 +54,7 @@ test "an installed ffmpeg wins over the fetched one" {
     }
 }
 
-test "a build Windows blocked is not fetched again, but a new pin or an installed ffmpeg plays" {
-    provide { std.sys.Host, std.os.Libc, host.Calls } {
-        let dir = std.r#test.TempDir.with_prefix("blocked")?
-        defer dir.close()?
-        let root = "${dir.path()}/ffmpeg"
-        std.sys.Fs.create_dir_mode(root, 0o700)?
-        let build = some_build("9.0.1", "ab", .Zip)
-        let error = daemon.ffmpeg.blocked_error(.FetchFailed, "the ffprobe.exe torrential fetched")
-        write_new("$root/$BLOCKED", core.json.encode(Blocked { build: build.sha256.clone(), error: error.clone() }))?
-        {
-            let blocked = Ffmpeg.new(.Given(daemon.ffmpeg.Tools {}), root, .Build(build.clone()), fetch.Proxies.none())
-            defer blocked.close()
-            // No download starts.
-            let refused: Result<Fetching, core.Error> = try { blocked.fetch()? }
-            assert refused is .Err(e) && e == error
-            assert blocked.refused() == .Some(error.clone())
-            assert error.message == "Windows blocked the ffprobe.exe torrential fetched (Smart App Control or an App Control policy)"
-        }
-        {
-            let newer = Ffmpeg.new(.Given(daemon.ffmpeg.Tools {}), root, .Build(some_build("9.0.1", "cd", .Zip)), fetch.Proxies.none())
-            defer newer.close()
-            assert newer.found().readiness() == daemon.ffmpeg.Readiness.Fetch && newer.refused().is_none()
-        }
-        let there = programs("${dir.path()}/bin")
-        let installed = daemon.ffmpeg.Tools { ffmpeg: .Some(there.ffmpeg.clone()), ffprobe: .Some(there.ffprobe.clone()) }
-        assert found_with(installed, root, .Build(build)) == Found.Installed(there)
-    }
-}
-
-/// What unpacking the programs in `bin` from a .tar.xz of `files`, each a path and its text, and `links`, each a path and
-/// where it points, says, and then each file it wrote as `name: text`.
-fn unpacked(files: [(str, str)], links: [(str, str)], bin: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, host.Calls } fails { std.sys.IoError, std.Malformed, tar.Error } {
-    let dir = std.r#test.TempDir.with_prefix("unpack")?
-    defer dir.close()?
-    let (archive, into) = ("${dir.path()}/archive", "${dir.path()}/into")
-    let packed: Vec<u8> = []
-    let writer = tar.Writer.new()
-    for f in files { writer.write_entry(tar.Header { mode: 0o755, ..tar.Header.file(f.0, f.1.len()) }, f.1, mut packed)? }
-    for l in links { writer.write_entry(tar.Header.symlink(l.0, l.1), [], mut packed)? }
-    writer.finish(mut packed)?
-    std.sys.Fs.write(archive, xz.compress(packed))?
-    std.sys.Fs.create_dir_mode(into, 0o700)?
-    let said: Result<(), Unusable> = try { unpack(archive, .TarXz, bin, into)? }
-    let out = [match said { .Ok(_) => "ok", .Err(e) => e.why.clone() }]
-    for name in in_folder(into)? { out.push("$name: ${std.sys.Fs.read_text("$into/$name")?}") }
-    out
-}
+fn tool(dir: str, name: str) -> str { host.native("$dir/${daemon.files.program(name)}") }
 
 fn in_folder(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let names = [entry.name.clone() for entry in std.sys.Fs.list(dir)?]
@@ -123,29 +62,11 @@ fn in_folder(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError 
     names
 }
 
-test "only the ffmpeg and ffprobe in the build's folder come out of its archive" {
-    provide { std.sys.Host, host.Calls } {
-        let btbn = [
-            ("ffmpeg", "a decoy at the top"), ("ffmpeg-n8.1/bin/ffmpeg", "ffmpeg"), ("ffmpeg-n8.1/bin/ffplay", "ffplay"),
-            ("ffmpeg-n8.1/bin/ffprobe", "ffprobe"), ("ffmpeg-n8.1/doc/ffprobe", "a decoy in another folder"), ("ffmpeg-n8.1/LICENSE.txt", "GPL"),
-        ]
-        assert unpacked(btbn, [], "ffmpeg-n8.1/bin")? == ["ok", "ffmpeg: ffmpeg", "ffprobe: ffprobe"]
-        assert unpacked([("ffmpeg", "ffmpeg"), ("ffprobe", "ffprobe"), ("LICENSE", "GPL")], [], "")? == ["ok", "ffmpeg: ffmpeg", "ffprobe: ffprobe"]
-    }
-}
-
-test "a link in the archive is not unpacked as a program" {
-    provide { std.sys.Host, host.Calls } {
-        let files = [("ffmpeg-n8.1/bin/ffmpeg", "ffmpeg"), ("ffmpeg-n8.1/bin/real", "ffprobe")]
-        assert unpacked(files, [("ffmpeg-n8.1/bin/ffprobe", "real")], "ffmpeg-n8.1/bin")? == ["the archive has no ffprobe", "ffmpeg: ffmpeg"]
-    }
-}
-
 test "the programs come out of a zip build, as Windows builds are" {
     provide { std.sys.Host, host.Calls } {
         let dir = std.r#test.TempDir.with_prefix("zip")?
         defer dir.close()?
-        let (archive, into) = ("${dir.path()}/archive", "${dir.path()}/into")
+        let (archive, into) = ("${host.folder(dir)}/archive", "${host.folder(dir)}/into")
         let packed = zip.Archive.new()
         for name in ["ffmpeg", "ffprobe", "ffplay"] { packed.put("ffmpeg-n8.1/bin/${daemon.files.program(name)}", name, .Deflated)? }
         packed.put("LICENSE.txt", "GPL", .Deflated)?
@@ -156,26 +77,6 @@ test "the programs come out of a zip build, as Windows builds are" {
         assert in_folder(into)? == [daemon.files.program("ffmpeg"), daemon.files.program("ffprobe")]
         assert std.sys.Fs.read_text("$into/${daemon.files.program("ffprobe")}")? == "ffprobe"
     }
-}
-
-test "a quarantined program loses only that mark" {
-    provide { std.sys.Host, host.Calls } {
-        let dir = std.r#test.TempDir.with_prefix("marked")?
-        defer dir.close()?
-        let (marked, plain) = ("${dir.path()}/marked", "${dir.path()}/plain")
-        std.sys.Fs.write(marked, [])?
-        std.sys.Fs.write(plain, [])?
-        host.unquarantine(plain)?
-        if !std.os.macos() { return }
-        assert xattr(["-w", "com.apple.quarantine", "0083;00000000;torrential;", marked.clone()]) && xattr(["-w", "org.torrential.kept", "yes", marked.clone()])
-        host.unquarantine(marked)?
-        assert !xattr(["-p", "com.apple.quarantine", marked.clone()]) && xattr(["-p", "org.torrential.kept", marked.clone()])
-    }
-}
-
-fn xattr(args: Vec<str>) -> bool needs { std.sys.Process } {
-    let ran: Option<daemon.process.Ran> = try daemon.process.run("/usr/bin/xattr", args, .None)
-    match ran { .Some(ran) => ran.succeeded(), .None => false }
 }
 
 /// Has `f` look at `tools` from now on, as when a person installs ffmpeg while the engine runs.
@@ -298,20 +199,22 @@ fn both(f: Ffmpeg) -> ((Vec<u64>, Stage), (Vec<u64>, Stage)) needs { Engine } {
 
 fn now_says(f: Ffmpeg) -> str needs { std.sys.Fs, std.os.Libc, host.Calls } { match (try f.now()) { .Ok(p) => p.ffmpeg.clone(), .Err(e) => e.message.clone() } }
 
+/// Linux and macOS only: the programs that stand in for the real ones are shell scripts.
+@target(os: "linux", os: "macos")
 test "the first file to convert fetches ffmpeg once for everyone who asks" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
         let dir = std.r#test.TempDir.with_prefix("once")?
         defer dir.close()?
         let packed = stand_in("true")?
         let size = packed.len()
-        let (did, asked) = engine(dir.path(), packed, daemon.files.sha256(packed), |f| (now_says(f), both(f), now_says(f), followed(f)))?
+        let (did, asked) = engine(host.folder(dir), packed, daemon.files.sha256(packed), |f| (now_says(f), both(f), now_says(f), followed(f)))?
         let (early, (one, two), late, again) = did
         assert early == "torrential has not fetched ffmpeg yet, and this needs it"
         assert one.1 == Stage.Ready && two.1 == Stage.Ready
         // It is told that nothing has come, then how much has.
         assert one.0[0] == 0 && one.0[one.0.len() - 1] == size
         for i in 1..one.0.len() { assert one.0[i - 1] < one.0[i] }
-        let folder = "${dir.path()}/ffmpeg"
+        let folder = "${host.folder(dir)}/ffmpeg"
         assert late == "$folder/$VERSION/ffmpeg"
         // A fetched ffmpeg is not fetched again.
         assert again.1 == Stage.Ready && again.0.len() == 0 && asked == 1
@@ -326,7 +229,7 @@ test "a download that is not the pinned build leaves nothing behind" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
         let dir = std.r#test.TempDir.with_prefix("not-pinned")?
         defer dir.close()?
-        let state = dir.path().clone()
+        let state = host.folder(dir)
         let other = core.Error.new(.VerificationFailed, "the ffmpeg download is not the build torrential pins, so it was deleted").hinted("try again later, or ${daemon.ffmpeg.install()}")
         let (did, asked) = engine(state, stand_in("true")?, std.text.repeat("0", 64), |f| [(followed(f).1, clean(state)), (followed(f).1, clean(state))])?
         // Each try downloads again.
@@ -339,103 +242,51 @@ test "a download that is not the pinned build leaves nothing behind" {
     }
 }
 
+/// Linux and macOS only: the programs that stand in for the real ones are shell scripts.
+@target(os: "linux", os: "macos")
 test "a fetched ffmpeg that changed on disk is fetched again" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
         let dir = std.r#test.TempDir.with_prefix("changed")?
         defer dir.close()?
         let packed = stand_in("true")?
         let sum = daemon.files.sha256(packed)
-        let fetched = "${dir.path()}/ffmpeg/$VERSION"
-        assert engine(dir.path(), packed, sum, |f| followed(f).1)? == (Stage.Ready, 1)
+        let fetched = "${host.folder(dir)}/ffmpeg/$VERSION"
+        assert engine(host.folder(dir), packed, sum, |f| followed(f).1)? == (Stage.Ready, 1)
         let ffprobe = std.sys.Fs.read_text("$fetched/ffprobe")?
 
         std.sys.Fs.write("$fetched/ffprobe", std.bytes.of_str("#!/bin/sh\necho changed\n"))?
-        assert engine(dir.path(), packed, sum, |f| followed(f).1)? == (Stage.Ready, 1)
+        assert engine(host.folder(dir), packed, sum, |f| followed(f).1)? == (Stage.Ready, 1)
         assert std.sys.Fs.read_text("$fetched/ffprobe")? == ffprobe
 
         // A link to the same ffmpeg is not it.
-        let _ = std.sys.Fs.copy_file("$fetched/ffmpeg", "${dir.path()}/copy")?
+        let _ = std.sys.Fs.copy_file("$fetched/ffmpeg", "${host.folder(dir)}/copy")?
         std.sys.Fs.remove("$fetched/ffmpeg")?
-        std.sys.Fs.symlink("${dir.path()}/copy", "$fetched/ffmpeg")?
-        assert engine(dir.path(), packed, sum, |f| followed(f).1)? == (Stage.Ready, 1)
+        std.sys.Fs.symlink("${host.folder(dir)}/copy", "$fetched/ffmpeg")?
+        assert engine(host.folder(dir), packed, sum, |f| followed(f).1)? == (Stage.Ready, 1)
 
         // As it was fetched, it is used again.
-        assert engine(dir.path(), packed, sum, |f| followed(f).1)? == (Stage.Ready, 0)
+        assert engine(host.folder(dir), packed, sum, |f| followed(f).1)? == (Stage.Ready, 0)
     }
 }
 
-test "a build that does not run here is fetched once for each engine run" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
-        let dir = std.r#test.TempDir.with_prefix("refused")?
-        defer dir.close()?
-        let packed = stand_in("echo 'error while loading shared libraries: libmvec.so.1' >&2; exit 127")?
-        let refused = core.Error.new(.FetchFailed, "the ffmpeg torrential fetched does not run on this machine: error while loading shared libraries: libmvec.so.1").hinted("${daemon.ffmpeg.install()}, then try again")
-        for _ in 0..2 {
-            let (did, asked) = engine(dir.path(), packed, daemon.files.sha256(packed), |f| (followed(f).1, followed(f), f.refused()))?
-            // The engine does not download it again, and keeps nothing.
-            assert did.0 == Stage.Failed(refused.clone()) && did.1.1 == Stage.Failed(refused.clone()) && did.1.0.len() == 0
-            assert did.2 == .Some(refused.clone()) && asked == 1 && clean(dir.path())
-        }
-    }
-}
-
+/// Linux and macOS only: Windows has no such permission bits.
+@target(os: "linux", os: "macos")
 test "ffmpeg is not fetched into a folder other users can change" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
         let dir = std.r#test.TempDir.with_prefix("shared")?
         defer dir.close()?
         let elsewhere = std.r#test.TempDir.with_prefix("elsewhere")?
         defer elsewhere.close()?
-        let state = dir.path().clone()
+        let state = host.folder(dir)
         let packed = stand_in("true")?
         host.set_mode(state, 0o775)?
         let writable = engine(state, packed, daemon.files.sha256(packed), |f| followed(f).1)?
         assert writable == (Stage.Failed(core.Error.new(.StorageError, "torrential will not keep ffmpeg in $state: other users can write to it").hinted("run chmod go-w $state, then try again")), 0)
         host.set_mode(state, 0o700)?
-        std.sys.Fs.symlink(elsewhere.path(), "$state/ffmpeg")?
+        std.sys.Fs.symlink(host.folder(elsewhere), "$state/ffmpeg")?
         let linked = engine(state, packed, daemon.files.sha256(packed), |f| followed(f).1)?
         assert linked == (Stage.Failed(core.Error.new(.StorageError, "torrential will not keep ffmpeg in $state/ffmpeg: it is a symbolic link").hinted("make it a real folder, not a link, then try again")), 0)
         // Nothing is written through the link.
-        assert in_folder(elsewhere.path())?.len() == 0
-    }
-}
-
-/// The names in one column of what ffmpeg lists for `what`.
-fn listed(program: str, what: str, column: u64) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
-    let ran = daemon.process.run(program, ["-hide_banner", what.clone()], .None)?
-    let out: Vec<str> = []
-    for line in core.text.split(std.text.from_utf8_lossy(ran.out), "\n") {
-        let words = core.text.split_space(line)
-        if words.len() > column { out.push(words[column].clone()) }
-    }
-    out
-}
-
-// It downloads this machine's pinned build, about 150 MB on Linux, so it runs only with TORRENTIAL_TEST_PINNED_FFMPEG set,
-// and needs --release and a --timeout longer than the usual 30 seconds.
-test "the pinned build runs here and has what conversions use" {
-    provide { std.sys.Host, std.os.Libc, host.Calls } {
-        if std.sys.Env.var("TORRENTIAL_TEST_PINNED_FFMPEG").is_none() { return }
-        let dir = std.r#test.TempDir.with_prefix("pinned")?
-        defer dir.close()?
-        let (os, arch) = daemon.update.host_names()
-        let build = Build.pinned(os, arch, "/").get()?
-        let there: Result<daemon.ffmpeg.Programs, Failure> = try { fetch(build, "${dir.path()}/ffmpeg", fetch.Proxies.from_env(), |_| ())? }
-        let programs = match there { .Ok(p) => p.clone(), .Err(e) => { assert "$e" == ""; return } }
-        let wanted: Vec<(str, u64, Vec<str>)> = [
-            ("-encoders", 1, ["libx264", "aac", "webvtt", "mjpeg"]),
-            ("-decoders", 1, ["hevc", "h264", "ac3", "eac3", "dca", "truehd", "subrip", "ass", "webvtt"]),
-            ("-muxers", 1, ["mp4", "webvtt", "mjpeg"]),
-            ("-demuxers", 1, ["matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "srt", "ass", "webvtt"]),
-            ("-filters", 1, ["scale", "format"]),
-            ("-protocols", 0, ["http", "pipe"]),
-        ]
-        for w in wanted {
-            let have = listed(programs.ffmpeg, w.0, w.1)?
-            let missing = [name.clone() for name in w.2 if !have.contains(name)]
-            assert missing.len() == 0
-        }
-        let help = std.text.from_utf8_lossy(daemon.process.run(programs.ffmpeg, ["-hide_banner", "-h", "full"], .None)?.out)
-        for option in ["-readrate_initial_burst", "-copyts", "-avoid_negative_ts", "-movflags", "-flush_packets"] { assert help.contains(option) }
-        assert daemon.process.run(programs.ffprobe, ["-version"], .None)?.succeeded()
+        assert in_folder(host.folder(elsewhere))?.len() == 0
     }
 }

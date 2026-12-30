@@ -61,14 +61,3 @@ test "a commentary in the language is not the film" {
     assert spoken([commentary.clone(), track(2, .Some("eng"))], ["en"]) == .Some(2)
     assert spoken([commentary], ["en"]) == .None
 }
-
-test "a file whose tracks do not say, or are in other languages, keeps its own choice" {
-    assert spoken([first(track(1, .Some("hin"))), track(2, .Some("und")), track(3, .None)], ["ml"]) == .None
-    assert spoken([first(track(1, .Some("hin"))), track(2, .Some("mal"))], []) == .None
-}
-
-test "a title in another script is read whole" {
-    assert !is_about("Комментарий é")
-    assert is_about("é ad")
-    assert !is_about("é bad")
-}

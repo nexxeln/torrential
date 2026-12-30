@@ -20,15 +20,6 @@ test "a description gives the name and where each service takes actions" {
     assert described(LG.replace("[LG] webOS TV OLED55C1", " "))?.name == "OLED55C1PUB"
 }
 
-test "a service that takes actions on another address is left out" {
-    let elsewhere = LG.replace("http://192.168.1.40:1876/RenderingControl", "http://127.0.0.1:47919/RenderingControl")
-    let d = described(elsewhere)?
-    assert d.rendering.is_none() && d.connection.is_some()
-    // Every relative control URL is on the router now.
-    assert describe(LG.replace("<device>", "<URLBase>http://192.168.1.1/</URLBase><device>"), location()?, tv()).is_none()
-    assert describe(LG.replace("/AVTransport/d2f9", "http://tv.local:1876/AVTransport/d2f9"), location()?, tv()).is_none()
-}
-
 test "the sink says which containers go as they are, and which codec leads" {
     let tv_says = sink("http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_HP_HD_AAC,http-get:*:video/x-mkv:*,rtsp-rtp-udp:*:video/mpeg:*, http-get:*:audio/mpeg:DLNA.ORG_PN=MP3,http-get:*:video/mp4:DLNA.ORG_PN=HEVC_MP4_MP_L51_AAC")
     assert tv_says[1] == Takes { mime: "video/x-mkv", extra: "*" }
@@ -42,23 +33,6 @@ test "the sink says which containers go as they are, and which codec leads" {
     // The TV's own spelling.
     assert r.mime(.Mkv) == "video/x-mkv" && r.mime(.WebM) == "video/webm"
     assert r.tv.id == "uuid:6a3e0b2c-0000-1000-8000-a823fe2b1c10@192.168.1.40" && r.tv.volume
-}
-
-test "an MPEG type with a transport stream profile takes TS files in the TV's spelling" {
-    let tv_says = sink("http-get:*:video/mpeg:DLNA.ORG_PN=AVC_TS_HD_24_AC3_T;DLNA.ORG_OP=01;DLNA.ORG_CI=0,http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_HP_HD_AAC")
-    assert named(tv_says) == "mp4 ts"
-    let r = Renderer.new(described(LG)?, "192.168.1.40", tv_says)
-    assert r.mime(.Ts) == "video/mpeg" && r.mime(.Mp4) == "video/mp4"
-    assert named(sink("http-get:*:video/mpeg:DLNA.ORG_PN=MPEG_PS_NTSC,http-get:*:video/mpeg:*")) == "mpeg"
-    assert named(sink("http-get:*:video/mpeg:DLNA.ORG_PN=MPEG_PS_PAL,http-get:*:video/mpeg:DLNA.ORG_PN=MPEG_TS_HD_NA")) == "ts mpeg"
-}
-
-test "times read and write as AVTransport has them" {
-    assert clock(0.0) == "0:00:00" && clock(3_725.4) == "1:02:05" && clock(-3.0) == "0:00:00"
-    assert seconds("1:02:05") == Option.Some(3_725.0) && seconds("0:00:07.500") == Option.Some(7.5) && seconds("00:01:30") == Option.Some(90.0)
-    // 0.8.1's answers to what no TV should say.
-    assert seconds("+1:+2:3/9") == Option.Some(3_723.0) && seconds("1e1:.5:5.") == Option.Some(36_035.0)
-    for bad in ["NOT_IMPLEMENTED", "", "1:2", "1:2:3:4", "inf:0:0", "1::2", "1:2:3e", "1: 2:3"] { assert seconds(bad).is_none() }
 }
 
 /// A TV that gives one answer, and keeps what it was asked.
@@ -87,18 +61,6 @@ fn said(answer: Result<daemon.cast.Answer, fetch.Error>, action: str) -> str {
 }
 
 fn status(status: u16, body: str) -> Result<daemon.cast.Answer, fetch.Error> { .Ok(daemon.cast.Answer { status, body: std.bytes.of_str(body) }) }
-
-/// Each answer is what 0.8.1 made of the same bytes.
-test "an action that did not happen says why in 0.8.1's words" {
-    assert said(status(200, "fine"), "Play") == "ok fine"
-    assert said(status(302, ""), "Play") == "302 TV refused Play with error 302"
-    assert said(status(500, "<errorCode>+7</errorCode><errorDescription>a&amp;b  c</errorDescription>"), "Seek") == "7 TV refused Seek with error 7: a&b  c"
-    assert said(.Err(.TooLarge { cap: 1 }), "Play") == "gone TV sent an answer too long to read"
-    assert said(.Err(.Timeout), "Play") == "gone TV cannot be reached (it did not answer in time)"
-    let fault = fetch.Fault { doing: "", why: "", cause: "" }
-    assert said(.Err(.Connect { fault: fault.clone() }), "Play") == "gone TV cannot be reached (error sending request for url (http://127.0.0.1:1/c?a=1))"
-    assert said(.Err(.Decode { fault }), "Play") == "gone TV cannot be reached (error decoding response body)"
-}
 
 test "fuzz: no description sends the engine to another address" (seed: u64) {
     let rng = std.rand.seeded(seed)

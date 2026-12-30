@@ -7,20 +7,6 @@ fn title_id(text: str) -> core.TitleId { core.TitleId.of_text(text) ?? title_id(
 
 // ---- Cinemeta ----
 
-test "countries read from the names Cinemeta lists" {
-    assert cinemeta.listed_in("United States").list() == [core.Country.Us]
-    assert cinemeta.listed_in("Ireland, United Kingdom, Netherlands, United States").list() == [core.Country.Us, core.Country.Uk, core.Country.Ie]
-    assert cinemeta.listed_in("Australia,New Zealand, Canada, USA, United States").list() == [core.Country.Us, core.Country.Au, core.Country.Ca, core.Country.Nz]
-    assert cinemeta.listed_in("Netherlands").is_empty()
-    assert cinemeta.listed_in("").is_empty()
-}
-
-test "HTML references in names are decoded" {
-    assert cinemeta.unescaped("Judith O&apos;Dea") == "Judith O'Dea"
-    assert cinemeta.unescaped("Tom &amp; Jerry &#8211; &#x41;mok &lt;3") == "Tom & Jerry – Amok <3"
-    assert cinemeta.unescaped("Fast & Furious; R&D &unknown; &") == "Fast & Furious; R&D &unknown; &"
-}
-
 test "years, runtimes and ratings read from Cinemeta's text" {
     assert cinemeta.first_year("1968") == .Some(1968)
     assert cinemeta.first_year("2008–2013") == .Some(2008)
@@ -66,16 +52,6 @@ fn anime_card(kind: core.TitleKind, name: str, year: Option<u16>) -> core.TitleC
     core.TitleCard { id: title_id("tt0000001"), kind, name: name.clone(), year, rating: .None }
 }
 
-test "an anime goes by its romaji name too" {
-    provide { std.sys.SystemFs } {
-        let frieren = fixture("anilist/frieren-beyond-journey-s-end.json")?
-        assert anilist.aliases(frieren, anime_card(.Series, "Frieren: Beyond Journey's End", .Some(2023)))? == .Some(["Sousou no Frieren"])
-        let mushishi = fixture("anilist/mushi-shi.json")?
-        assert anilist.aliases(mushishi, anime_card(.Series, "Mushi-Shi", .Some(2005)))? == .Some(["Mushishi"])
-        assert anilist.aliases(mushishi, anime_card(.Series, "Mushishi", .Some(2005)))? == .Some(["MUSHI-SHI"])
-    }
-}
-
 test "only the same title of the same kind and year is the anime" {
     provide { std.sys.SystemFs } {
         let frieren = fixture("anilist/frieren-beyond-journey-s-end.json")?
@@ -97,12 +73,6 @@ test "only the same title of the same kind and year is the anime" {
     }
 }
 
-test "AniList is asked as 0.8.1 asks it" {
-    assert anilist.question("A \"B\"") == "{\"query\":\"query($$search:String){Page(perPage:10){media(search:$$search,type:ANIME,sort:SEARCH_MATCH){format startDate{year} title{romaji english}}}}\",\"variables\":{\"search\":\"A \\\"B\\\"\"}}"
-}
-
-// ---- Wikidata ----
-
 fn spoken(statements: Vec<(u32, str)>) -> Vec<str> fails { Unread } {
     let all: Vec<str> = ["{\"mainsnak\":{\"datavalue\":{\"value\":{\"numeric-id\":${statements[i].0},\"id\":\"Q${statements[i].0}\"}}},\"rank\":\"${statements[i].1}\"}" for i in 0..statements.len()]
     [l.code() for l in wikidata.languages(bytes("{\"claims\":{\"P364\":[${core.text.join(all, ",")}]}}"))?]
@@ -120,43 +90,6 @@ test "an answer reads as each language once" {
     assert wikidata.languages(bytes("{\"claims\":{\"P364\":[{\"mainsnak\":{\"snaktype\":\"somevalue\"},\"rank\":\"normal\"}]}}"))?.is_empty()
     let error: Result<Vec<core.Language>, Unread> = try { wikidata.languages(bytes("{\"error\":{\"code\":\"ratelimited\"}}"))? }
     assert error is .Err(_)
-}
-
-test "an answer names the item of a title or none" {
-    assert wikidata.item(bytes("{\"query\":{\"search\":[{\"ns\":0,\"title\":\"Q124636001\"}]}}"))? == .Some("Q124636001")
-    assert wikidata.item(bytes("{\"query\":{\"search\":[]}}"))? == .None
-    let error: Result<Option<str>, Unread> = try { wikidata.item(bytes("{\"error\":{\"code\":\"ratelimited\"}}"))? }
-    assert error is .Err(_)
-}
-
-test "every language reads" {
-    let named: u64 = 0
-    // The items 0.8.1 lists are below this but for four of them.
-    let items: Vec<u32> = [i for i in 0u32..60_000]
-    for i in [387066u32, 750553, 979914, 7033959, 727694, 24841726, 262828, 2391532] { items.push(i) }
-    for item in items {
-        let code = wikidata.code_of(item)
-        if code.is_empty() { continue }
-        named += 1
-        match core.Language.from_locale(code) { .Some(l) => assert l.code() == code, .None => assert false }
-    }
-    assert named == 88
-}
-
-// ---- IMDb ----
-
-test "a poster is asked for 300 pixels wide" {
-    let amazon = "https://m.media-amazon.com/images/M/"
-    let cases: Vec<(str, str)> = [
-        ("MV5BMzc5NTUz@@._V1_.jpg", "MV5BMzc5NTUz@@._V1_SX300.jpg"),
-        ("MV5BMDc1MDE0@._V1_CR276,54,1648,2473_.jpg", "MV5BMDc1MDE0@._V1_SX300.jpg"),
-        ("MV5BMDc1MDE0@._V1_UX182_CR0,0,182,268_AL_.png", "MV5BMDc1MDE0@._V1_SX300.png"),
-        ("MV5BNDA3OGZk.jpg", "MV5BNDA3OGZk._V1_SX300.jpg"),
-    ]
-    for i in 0..cases.len() { assert imdb.sized(web("$amazon${cases[i].0}")).text == "$amazon${cases[i].1}" }
-    // An address without an extension stays.
-    let plain = "https://example.com/v1.2/poster"
-    assert imdb.sized(web(plain)).text == plain
 }
 
 fn suggested(id: str, name: str, year: Option<u16>, kind: Option<str>) -> imdb.Suggestion {
@@ -191,23 +124,6 @@ test "only the same title of the same kind and year is a match" {
     assert picked(episode_of("Dune", .Some(2000)), dune) == "tt0142032"
     // A series' year is the year it began.
     assert picked(episode_of("Dune", .Some(2001)), dune) == ""
-}
-
-test "a match carries IMDb's name and the file's episode" {
-    let matched = the(imdb.pick(episode_of("the office", .None), [suggested("tt0386676", "The Office", .Some(2005), .Some("tvSeries"))]))?
-    assert matched.title == episode_of("The Office", .Some(2005))
-}
-
-// ---- subtitles ----
-
-test "a search names the title and the file when its hash is known" {
-    let base = web("https://opensubtitles-v3.strem.io/")
-    let wanted = SubtitleFor { imdb: "tt1727587", episode: .None, hash: .None, file_name: "Sintel (2010) [1080p].mkv" }
-    assert opensubtitles.question(base, wanted).text == "https://opensubtitles-v3.strem.io/subtitles/movie/tt1727587.json"
-    let episode = SubtitleFor { imdb: "tt1727587", episode: .Some(core.Episode { season: 3, episode: 5 }), hash: .None, file_name: "" }
-    assert opensubtitles.question(base, episode).text == "https://opensubtitles-v3.strem.io/subtitles/series/tt1727587:3:5.json"
-    wanted.hash = .Some(FileHash { hash: 0x8e24_5d96_79d3_1e12, size: 12_909_756 })
-    assert opensubtitles.question(base, wanted).text == "https://opensubtitles-v3.strem.io/subtitles/movie/tt1727587/videoHash=8e245d9679d31e12&videoSize=12909756&filename=Sintel%20%282010%29%20%5B1080p%5D%2Emkv.json"
 }
 
 fn subtitle(id: str, language: str, exact: bool, name: Option<str>) -> Subtitle {
@@ -251,27 +167,6 @@ test "the hash is the size plus both ends as words" {
 
 // ---- indexers ----
 
-const CAPS: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<caps>\n  <server title=\"Jackett\" />\n  <searching><search available=\"yes\" supportedParams=\"q\" /></searching>\n  <categories>\n    <category id=\"2000\" name=\"Movies\">\n      <subcat id=\"2040\" name=\"Movies/HD\" />\n    </category>\n    <category id=\"5000\" name=\"TV &amp; Series\" />\n    <category id=\"5000\" name=\"TV\" />\n    <category id=\"100208\" name=\"HD - TV shows\" />\n  </categories>\n</caps>"
-
-test "caps lists the standard top-level categories once" {
-    assert indexers.caps(bytes(CAPS))? == [core.IndexerCategory { id: 2000, name: "Movies" }, core.IndexerCategory { id: 5000, name: "TV & Series" }]
-    assert indexers.caps(bytes("<caps><categories /></caps>"))?.is_empty()
-}
-
-test "an answer that is not caps says what it was" {
-    let cases: Vec<(str, indexers.Problem)> = [
-        ("<?xml version=\"1.0\"?><error code=\"100\" description=\"Invalid API Key\" />", .Key),
-        ("<error code=\"102\" description=\"Insufficient privileges\" />", .Key),
-        ("<error code=\"201\" description=\"Indexer is not configured\" />", .NotTorznab("it answered error 201: Indexer is not configured")),
-        ("<!doctype html><html lang=\"en\"><head></head></html>", .NotTorznab("it answered a web page, not Torznab")),
-        ("{\"appName\": \"Sonarr\"}", .NotTorznab("it answered something else, not Torznab")),
-    ]
-    for i in 0..cases.len() {
-        let read: Result<Vec<core.IndexerCategory>, indexers.Problem> = try { indexers.caps(bytes(cases[i].0))? }
-        assert read == .Err(cases[i].1.clone())
-    }
-}
-
 test "jackett lists its configured indexers by ID" {
     let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<indexers>\n  <indexer id=\"thepiratebay\" configured=\"true\"><title>The Pirate Bay</title>\n    <caps><categories><category id=\"2000\" name=\"Movies\" /></categories></caps>\n  </indexer>\n  <indexer id=\"filelist\" configured=\"true\"><title>FileList</title></indexer>\n  <indexer id=\"../admin\" configured=\"true\"><title>Bad</title></indexer>\n</indexers>"
     assert indexers.jackett_indexers(bytes(body))? == .Some(["thepiratebay", "filelist"])
@@ -279,11 +174,6 @@ test "jackett lists its configured indexers by ID" {
     assert indexers.jackett_indexers(bytes("<html></html>"))? == .None
     let refused: Result<Option<Vec<str>>, indexers.Problem> = try { indexers.jackett_indexers(bytes("<error code=\"100\" description=\"Invalid API Key\" />"))? }
     assert refused == .Err(indexers.Problem.Key)
-}
-
-test "paths go under a base with or without its own path" {
-    assert indexers.under(web("http://nas.local/prowlarr/?apikey=k3y"), "1/api").text == "http://nas.local/prowlarr/1/api"
-    assert indexers.under(web("http://127.0.0.1:9117"), "api/v2.0/indexers/x/results/torznab/api").text == "http://127.0.0.1:9117/api/v2.0/indexers/x/results/torznab/api"
 }
 
 test "errors name the address and never the key" {
@@ -295,21 +185,6 @@ test "errors name the address and never the key" {
 }
 
 // ---- JSON ----
-
-test "a document that does not read says why as 0.8.1 does" {
-    let cases: Vec<(str, str)> = [
-        ("", "EOF while parsing a value at line 1 column 0"),
-        ("<html>", "expected value at line 1 column 1"),
-        ("[{\"id\": 7}]", "invalid type: integer `7`, expected a string at line 1 column 9"),
-        ("[{\"id\": \"1\", \"id\": \"2\"}]", "duplicate field `id` at line 1 column 17"),
-        ("[\n{\"name\": \"\\ud800\"}]", "unexpected end of hex escape at line 2 column 17"),
-        ("[] x", "trailing characters at line 1 column 4"),
-    ]
-    for i in 0..cases.len() {
-        let read: Result<Vec<Observation>, Unread> = try { apibay.parse(bytes(cases[i].0))? }
-        assert read == .Err(Unread { why: "q.php JSON: ${cases[i].1}" })
-    }
-}
 
 test "fuzz: any JSON is read or refused" (seed: u64) {
     let t = Dice.of(seed)

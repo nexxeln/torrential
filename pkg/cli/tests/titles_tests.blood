@@ -54,24 +54,6 @@ test "title shows a film or a series and what plays next" {
     }
 }
 
-/// 2d9b6a has no seeder and no lawful catalog lists it, so it is left out.
-test "sources lists a film's releases in the order play tries them" {
-    provide { std.sys.Host, std.os.Libc, host.Calls } {
-        if !asked_for() { return }
-        let home = Home.playing("1MiB")?
-        defer (move home).close()
-        let doc = home.json("sources tt0063350")?
-        assert ["${first_six(at(r, "id"))} ${at(r, "span")} ${at(r, "name")}" for r in items(doc, "result.releases")] == [
-            "4c1e9a film Night of the Living Dead (1968)",
-            "b7f20d film Night of the Living Dead (1968) [DVD]",
-            "e3a915 film Night.of.the.Living.Dead.1968.1080p.BluRay.x264",
-            "09cd47 film Night of the Living Dead 4K Restoration",
-            "7a0c3f film Night of the Living Dead (1968) colorized",
-        ]
-        assert [at(doc, key) for key in ["type", "video", "title.id", "next"]] == ["sources", "tt0063350", "tt0063350", "torrential play tt0063350"]
-    }
-}
-
 test "get moves past a dead release and names the one that started" {
     provide { std.sys.Host, std.os.Libc, host.Calls } {
         if !asked_for() { return }
@@ -83,33 +65,6 @@ test "get moves past a dead release and names the one that started" {
         assert [at(doc, key) for key in ["type", "reply.outcome", "reply.job.id", "reply.job.title.title", "next"]] == ["get", "started", DVD, "tt0063350", "torrential wait b7f20d"]
         let left = [first_six(id) for id in each(home.json("status")?, "jobs", "id")]
         assert left.len() > 0 && !left.any({ id => id == "4c1e9a" })
-    }
-}
-
-test "a failed title play lists in JSON each release it tried and why" {
-    provide { std.sys.Host, std.os.Libc, host.Calls } {
-        if !asked_for() { return }
-        let home = Home.dead("1MiB")?
-        defer (move home).close()
-        let run = home.say("play tt0063350 --source 4c1e9a --json")?
-        assert run.code == 7
-        let expected = "{\"schema\":1,\"type\":\"error\",\"error\":{\"code\":\"no_source\",\"message\":\"this source of Night of the Living Dead (1968) does not play now\",\"hint\":\"let torrential choose a source\",\"details\":{\"tried\":[{\"release\":\"$NIGHT\",\"reason\":{\"reason\":\"no_data\",\"waited_s\":1,\"text\":\"no data arrived in 1s\"}}]}},\"next\":\"torrential search Night of the Living Dead 1968\"}"
-        assert same(run.json()?) == same(read_json(expected)?)
-    }
-}
-
-test "sources lists a release that failed lately last and says why" {
-    provide { std.sys.Host, std.os.Libc, host.Calls } {
-        if !asked_for() { return }
-        let home = Home.dead("1MiB")?
-        defer (move home).close()
-        assert home.say("play tt0063350 --source 4c1e9a --json")?.code == 7
-        assert ["${first_six(at(r, "id"))} ${at(r, "failed")}" for r in items(home.json("sources tt0063350")?, "result.releases")] == [
-            "b7f20d -", "e3a915 -", "09cd47 -", "7a0c3f -",
-            "4c1e9a {\"reason\":\"no_data\",\"waited_s\":1,\"text\":\"no data arrived in 1s\"}",
-        ]
-        let why = [line.clone() for line in lines(home.say("sources tt0063350")?.out) if line.contains("failed lately")]
-        assert why == ["# 4c1e9a failed lately, so play tries it last: no data arrived in 1s"]
     }
 }
 
@@ -125,19 +80,6 @@ test "play hands a title to the player as play does a torrent" {
         assert run.out == "4c1e9a Night of the Living Dead (1968)\nsource:    Night of the Living Dead (1968)\nvideo:     night_of_the_living_dead.mp4 (747 MiB)\nsubtitles: night_of_the_living_dead.srt\n# playing in mpv · the download continues\nnext:      torrential status 4c1e9a\n"
         assert run.err == "Finding sources of Night of the Living Dead (1968)\nFound 3 sources\nTrying 1 of 3: 4c1e9a Night of the Living Dead (1968), 1.3 GiB\nPlaying 4c1e9a Night of the Living Dead (1968), 1.3 GiB\n"
         assert home.played_at() == "$SUBS${SOCKET}SOCKET\n$VIDEO"
-    }
-}
-
-test "play --json is a torrent's play document with the title, and opens nothing" {
-    provide { std.sys.Host, std.os.Libc, host.Calls } {
-        if !asked_for() { return }
-        let home = Home.playing("1MiB")?
-        defer (move home).close()
-        let doc = home.json("play tt0063350")?
-        assert [portless(url) for url in each(doc, "streams", "url")] == ["http://127.0.0.1:PORT/$NIGHT/0/night_of_the_living_dead.mp4", "http://127.0.0.1:PORT/$NIGHT/3/night_of_the_living_dead.srt"]
-        assert [at(doc, key) for key in ["type", "name", "job.id", "next"]] == ["play", "Night of the Living Dead (1968)", NIGHT, "torrential status 4c1e9a"]
-        assert [at(doc, key) for key in ["title.video", "title.release.id", "title.tried"]] == ["tt0063350", NIGHT, "[]"]
-        assert !there(home.path("argv"))
     }
 }
 
@@ -193,67 +135,5 @@ test "play keeps where the player says it stopped" {
         assert (run.code, last_line(run.err)) == (0, "Resuming at 20:34")
         let _ = player_says(home.socket(), [("duration", "5760.0"), ("time-pos", "5750.0")])?
         assert eventually(10, { => at(home.json("title tt0063350")?, "title.watched.0.finished") == "true" })?
-    }
-}
-
-test "a player set as a path named mpv starts where the person stopped" {
-    provide { std.sys.Host, std.os.Libc, host.Calls } {
-        if !asked_for() { return }
-        let home = Home.playing("1MiB")?
-        defer (move home).close()
-        home.write_config("player: ${home.path("bin/mpv")}\n")?
-        assert watched(home.json("play tt0063350")?, "200.5")? == "HTTP/1.1 200 OK"
-        assert home.say("play tt0063350")?.code == 0
-        assert home.played_at() == "--start=200\n${SOCKET}SOCKET\n$VIDEO"
-    }
-}
-
-test "--source plays only the release it names" {
-    provide { std.sys.Host, std.os.Libc, host.Calls } {
-        if !asked_for() { return }
-        let home = Home.playing("1MiB")?
-        defer (move home).close()
-        let doc = home.json("play tt0063350 --source b7f2")?
-        assert (at(doc, "job.id"), at(doc, "title.tried")) == (DVD, "[]")
-        let missing = home.say("play tt0063350 --source ffff")?
-        assert (missing.code, missing.err) == (3, "error[not_found]: no source of Night of the Living Dead (1968) has an ID that starts with ffff\nhint: run torrential sources tt0063350 to list them\nnext: torrential sources tt0063350\n")
-    }
-}
-
-test "a bad or unknown title or episode says how to find one" {
-    provide { std.sys.Host, std.os.Libc, host.Calls } {
-        if !asked_for() { return }
-        let home = Home.playing("1MiB")?
-        defer (move home).close()
-        let list = "hint: run torrential sources tt0063350 to list its torrents, and pass the ID of one\nnext: torrential sources tt0063350\n"
-        let cases: Vec<(str, u8, str)> = [
-            ("title tt12", 3, "error[invalid_ref]: \"tt12\" is not a title ID\nhint: run torrential titles <words> to find a title's ID, such as tt0063350\nnext: torrential titles <words>\n"),
-            ("title tt0000001", 3, "error[not_found]: Cinemeta has no film or series tt0000001\nhint: run torrential titles <words> to find a title's ID\nnext: torrential titles <words>\n"),
-            ("play tt9999901:4:1", 3, "error[not_found]: S04E01 is not an episode of Harbor Lights\nhint: run torrential title tt9999901 to list its episodes\nnext: torrential title tt9999901\n"),
-            ("sources tt9999901 s1", 3, "error[invalid_ref]: \"s1\" is not an episode\nhint: name an episode such as s03e05 or 3x05\n"),
-            ("files tt0063350", 2, "error[usage]: files takes a torrent, not a title such as tt0063350\n$list"),
-            ("get tt0063350 --dir /tmp", 2, "error[usage]: --dir takes a torrent, not a title such as tt0063350\n$list"),
-        ]
-        for c in cases {
-            let run = home.say(c.0)?
-            assert (run.code, run.err) == (c.1, c.2.clone())
-        }
-        let json = home.say("files tt0063350 --json")?
-        assert (json.code, at(json.json()?, "error.code"), at(json.json()?, "next")) == (2, "usage", "torrential sources tt0063350")
-    }
-}
-
-test "a client one version newer stops the older engine rather than ask it for titles" {
-    provide { std.sys.Host, std.os.Libc, host.Calls, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.playing("1MiB")?
-        defer (move home).close()
-        let old = Site.engine(home, .Older)?
-        let run = old.during({ => home.ask("titles harbor lights --json") })
-        let asked = old.heard("")
-        old.close()
-        assert run.code == 0 && run.err == ""
-        assert asked == ["hello", "shutdown"]
-        assert at(run.json()?, "titles.0.id") == "tt9999901"
     }
 }

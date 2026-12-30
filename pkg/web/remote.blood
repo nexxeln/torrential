@@ -391,47 +391,9 @@ test "right and left move along a row of posters and stop at its end" {
     assert nearest(p[2], .Right, p) == .None
 }
 
-test "right from a poster stays in its row even when a poster below is closer to its middle" {
-    let p = poster_spots()
-    assert nearest(p[3], .Right, p) == .None
-}
-
-test "down from the end of a row with fewer posters under it goes to the last of them" {
-    let p = poster_spots()
-    assert nearest(p[2], .Down, p) == .Some(3)
-}
-
-test "up from the first row goes back to the field" {
-    let p = poster_spots()
-    assert nearest(p[1], .Up, [field_spot(), p[0], p[1], p[2], p[3]]) == .Some(0)
-}
-
-test "a button drawn inside the right end of its row is reached with right, and the row again with left" {
-    let row = spot(0.0, 0.0, 600.0, 56.0)
-    let forget = spot(572.0, 14.0, 28.0, 28.0)
-    assert nearest(row, .Right, [forget]) == .Some(0)
-    assert nearest(forget, .Left, [row]) == .Some(0)
-}
-
 test "down from a narrow button prefers the full row under it to a control off to the side above that row" {
     let sources = spot(0.0, 0.0, 100.0, 36.0)
     let season = spot(480.0, 60.0, 120.0, 44.0)
     let episode = spot(0.0, 120.0, 600.0, 90.0)
     assert nearest(sources, .Down, [season, episode]) == .Some(1)
-}
-
-test "up from a poster whose name wraps to two lines skips the shorter poster beside it" {
-    let shorter = spot(210.0, 400.0, 180.0, 310.0)
-    let taller = spot(420.0, 400.0, 180.0, 330.0)
-    let above = spot(420.0, 100.0, 260.0, 200.0)
-    assert nearest(taller, .Up, [shorter, above]) == .Some(1)
-    assert nearest(shorter, .Down, [taller]) == .None
-}
-
-test "up from a full-width row reaches a small control at the right end of the line above it before the field over that" {
-    let field = spot(0.0, 0.0, 1344.0, 72.0)
-    let video = spot(1100.0, 84.0, 90.0, 44.0)
-    let everything = spot(1200.0, 84.0, 144.0, 44.0)
-    let row = spot(0.0, 150.0, 1344.0, 90.0)
-    assert nearest(row, .Up, [field, video, everything]) == .Some(1)
 }

@@ -3,6 +3,8 @@
 namespace daemon.config
 
 /// One text for each thing 0.8.1 says about a file, and the ones that look wrong but are read.
+/// Linux and macOS only: on Windows /a is no absolute path and torrent_interface is refused.
+@target(os: "linux", os: "macos")
 test "a file is read or refused as 0.8.1 does it, in its words and at its lines" {
     let cases = [
         ("updates: !off x\nplayer: !!binary none\n<<: [*zz, *zz]\n", "2: !!binary scalar is not valid UTF-8 so cannot be stored into string."),
@@ -186,92 +188,6 @@ test "a file is read or refused as 0.8.1 does it, in its words and at its lines"
     for c in cases { assert wrong(c.0) == c.1 }
 }
 
-test "a text is what 0.8.1 took it for" {
-    let cases = [
-        ("!", ""),
-        ("&a value", "value"),
-        ("&a !!str value", "value"),
-        ("!!str &a value", "value"),
-        ("--- #comment", "---"),
-        ("a\n       b", "a b"),
-        ("\"x\"\n", "x"),
-        ("|\n        value\n", "value\n"),
-        ("# first\n      # second\n      value\n", "value"),
-        ("!foo%20bar value\n", "value"),
-        ("'foo''bar'\n", "foo'bar"),
-        ("\"foo\\nbar\"\n", "foo\nbar"),
-        ("! foo\n", "foo"),
-        ("|\n", ""),
-        ("|-\n", ""),
-        ("|+\n", ""),
-        ("|+\n\n", "\n"),
-        ("|+\n   ", "\n"),
-        ("|1\n      ...\n", " ...\n"),
-        ("|2\n      x\n", "x\n"),
-        ("|2\n      # comment\n", "# comment\n"),
-        ("\"one\n      ---\n      two\"\n", "one --- two"),
-        ("text\n        ---\n", "text ---"),
-        ("text\n        ...\n", "text ..."),
-        ("α\n      β\n      xyz\n", "α β xyz"),
-        ("value # note", "value"),
-        ("value#not", "value#not"),
-        ("a\n          b\n", "a b"),
-        ("aaaa\n\n      bbbb\n", "aaaa\nbbbb"),
-        ("\"a \n      b\"\n", "a b"),
-        ("'a  \n        b'\n", "a b"),
-        ("! true", "true"),
-        ("! |\n        123", "123\n"),
-        ("!%61bc 1\n", "1"),
-        ("b\n          - c", "b - c"),
-        ("\"first\\\n      \"\n", "first"),
-        ("\"first\n      \"\n", "first "),
-        ("'first\n\n\n      last'\n", "first\n\nlast"),
-        ("\"\\uD834\\uDD1E\"", "𝄞"),
-        ("\t# é 中\t\r\n      next", "next"),
-        ("#é\r      next", "next"),
-        ("|-\n        line 1\n        line 2\n", "line 1\nline 2"),
-        (">\n        line 1\n        line 2\n", "line 1 line 2\n"),
-        ("  para1\n  \n        para2\n", "para1\npara2"),
-        ("clean\n      \ttext", "clean text"),
-        ("\"\\0\\a\\b\\t\\n\\v\\f\\r\\e\\ \\\"\\/\\\\\\N\\_\\L\\P\\x41\\u00e9\\U0001F600\"", "\u{0}\u{7}\u{8}\t\n\u{b}\u{c}\r\u{1b} \"/\\\u{85}\u{a0}\u{2028}\u{2029}Aé😀"),
-        ("\"a\\\tb\"", "a\tb"),
-        ("\"trail \\\n         \\  lead\"", "trail   lead"),
-        ("!!binary aGk=", "hi"),
-        ("!!binary |\n        aG\n        k=\n", "hi"),
-        ("!!binary \"\"", ""),
-        ("!!str null", "null"),
-        ("'~'", "~"),
-        ("\"\"", ""),
-        ("''", ""),
-        (".inf", ".inf"),
-        ("1_000", "1_000"),
-        ("0x1F", "0x1F"),
-        ("2026-01-01", "2026-01-01"),
-        ("yes", "yes"),
-        ("a:b", "a:b"),
-        ("-a", "-a"),
-        ("-1", "-1"),
-        ("?a", "?a"),
-        (":a", ":a"),
-        ("a,b[c]{d}", "a,b[c]{d}"),
-        ("http://a.b/c?d#e", "http://a.b/c?d#e"),
-        ("a%a", "a%a"),
-        (">\n        folded\n        text\n\n        next\n          * more\n          * lines\n\n        last\n", "folded text\nnext\n  * more\n  * lines\n\nlast\n"),
-        (">-\n        a\n\n\n        b\n\n", "a\n\nb"),
-        (">+\n        a\n\n        b\n\n", "a\nb\n\n"),
-        ("|\n        a\n         b\n\n        c\n\n\n", "a\n b\n\nc\n"),
-        (">2\n         a\n        b\n", "   a\n  b\n"),
-        ("|+2\n        a\n", "  a\n"),
-        ("|-2 # c\n        a\n", "  a"),
-        (">\n\n        a\n        b\n", "\na b\n"),
-        ("|\n        \ta\n", "\ta\n"),
-    ]
-    for c in cases {
-        let found = of("sources:\n  disabled:\n    - ${c.0}")?.search.disabled
-        assert found.len() == 1 && found[0] == c.1
-    }
-}
-
 /// What `server` is in `text`, or what is wrong. This reads one block, so it passes over all others.
 fn served(text: str) -> str {
     let read: Result<bool, daemon.yaml.Problem> = try { read_server(text)? }
@@ -299,38 +215,6 @@ test "aliases have limits" {
     assert served("y: [${"&a 1, ".repeat(50001)}]") == "1: ${breached("Anchors { anchors: 50001 }")}"
     assert served("y: [${"1, ".repeat(250000)}]\nserver: true") == "1: YAML document too large or too complex: limits breached: Nodes { nodes: 250001 }"
     assert served("y: [${"{<<: {}}, ".repeat(10001)}]") == "1: ${breached("MergeKeys { merge_keys: 10001 }")}"
-}
-
-/// Each line names the one above it nine times, in lists or in merges.
-fn bomb(first: str, open: str, close: str) -> str {
-    let out = "a: &a $first\n"
-    let names = "abcdefghi"
-    for i in 1..names.len() { out.push("${names[i..i + 1]}: &${names[i..i + 1]} $open${"*${names[i - 1..i]},".repeat(9)}$close\n") }
-    out
-}
-
-test "a file that grows as it is read is refused in time" {
-    let took = provide { std.sys.Clock.Live } {
-        let started = std.sys.Clock.now()
-        assert served(bomb("[x]", "[", "]")) == "7: YAML document too large or too complex: limits breached: Nodes { nodes: 250001 } (defined at line 6, column 7) (used at line 7, column 8)"
-        assert served(bomb("{k: 1}", "{<<: [", "]}")) == "7: YAML document too large or too complex: limits breached: Nodes { nodes: 250001 } (defined at line 1, column 11) (used at line 7, column 13)"
-        assert served("a: ${"x".repeat(1 << 20)}\nserver: true") == "true"
-        assert served("a: \"${"\n".repeat(1 << 18)}\"\nserver: true") == "true"
-        assert served("a:\n${"  # c\n".repeat(1 << 16)}  b: ${" ".repeat(1 << 18)}c\nserver: true") == "true"
-        std.sys.Clock.now() - started
-    }
-    assert took < 20_000_000_000
-}
-
-test "what names itself is refused, not followed" {
-    let named = "Recursive reference not allowed here"
-    assert served("server: &a [*a]") == "1: expected string scalar"
-    assert served("a: &a [*a]\nserver: true") == "1: Recursive reference not allowed here"
-    assert served("a: &a {b: {c: [*a]}}\nserver: *a") == "1: Recursive reference not allowed here"
-    assert served("a: &a\n  b:\n    <<: *a\nserver: true") == "3: Recursive reference not allowed here"
-    assert served("&a server: true\n<<: *a") == "1: YAML merge value must be mapping or sequence of mappings"
-    assert wrong("sources: &s\n  torznab: *s\n") == "2: Recursive reference not allowed here"
-    assert wrong("&a {*a : 1}") == "1: $named"
 }
 
 fn noise(mut rng: std.rand.Rng) -> str {

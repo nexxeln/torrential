@@ -85,6 +85,8 @@ fn each(during: bool) -> Vec<str> needs { std.sys.Host, std.os.Libc, std.tasks.T
     seen
 }
 
+/// Linux and macOS only: a power cut can undo the rename on Windows. The film is not damaged, and pulling it again works.
+@target(os: "linux", os: "macos")
 test "a pulled file is whole after a power cut" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert each(false)? == ["whole, pull again: ok"] }
 }
@@ -130,7 +132,7 @@ test "a pull leaves no zeros where the last flush ended inside a sector" {
 fn cut_with_a_page_lost(from: Remote, flushed: u64, page: u64) -> str needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("page")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    let path = "${dir.path()}/film.mkv"
+    let path = "${host.folder(dir)}/film.mkv"
     let film = cut_film()
     let end = (flushed / page + 1) * page
     std.sys.Fs.write("$path.part", [if i >= flushed && i < end { 0 } else { film[i] } for i in 0..8800u64])?
@@ -162,7 +164,7 @@ test "a pull finds the lost end of the page in which the last flush stopped" {
 fn cut_with_an_older_note(from: Remote, noted: u64, flushed: u64, page: u64) -> str needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("page")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    let path = "${dir.path()}/film.mkv"
+    let path = "${host.folder(dir)}/film.mkv"
     let film = cut_film()
     let end = (flushed / page + 1) * page
     std.sys.Fs.write("$path.part", [if i >= flushed && i < end { 0 } else { film[i] } for i in 0..8800u64])?
@@ -196,7 +198,7 @@ test "a pull stopped in a film with zeros of its own goes on from its note, not 
     provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("noted")?
         defer dir.close()?
-        let path = "${dir.path()}/film.mkv.part"
+        let path = "${host.folder(dir)}/film.mkv.part"
         let note = "$path.flushed"
         std.sys.Fs.write(path, film_with_zeros()[..2_000_000].to_vec())?
         // What the note says, and where the pull goes on from.

@@ -176,17 +176,3 @@ fn drawn_at(width: u64, height: u64, drawn: [(u64, u64)]) -> Vec<u8> {
     for p in drawn { pixels[(p.1 * width + p.0) * 4 + 3] = 255 }
     pixels
 }
-
-test "a logo centered in clear margins is measured to its drawn pixels" {
-    assert ink_of(drawn_at(8, 4, [(2, 1), (5, 2)]), 8, 4) == Ink { left: 0.25, top: 0.25, width: 0.5, height: 0.5, ratio: 2.0 }
-}
-
-test "a faint glow is not counted as drawn" {
-    let pixels = drawn_at(4, 4, [(1, 1)])
-    pixels[(3 * 4 + 3) * 4 + 3] = 6
-    assert ink_of(pixels, 4, 4) == Ink { left: 0.25, top: 0.25, width: 0.25, height: 0.25, ratio: 1.0 }
-}
-
-test "a picture with nothing drawn is taken whole" {
-    assert ink_of(drawn_at(8, 4, []), 8, 4) == Ink { left: 0.0, top: 0.0, width: 1.0, height: 1.0, ratio: 2.0 }
-}

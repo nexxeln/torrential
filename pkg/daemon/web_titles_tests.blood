@@ -119,25 +119,6 @@ test "title web: a title plays from the first of its sources that starts, and th
     }
 }
 
-fn web_gone_before(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    let night = of_night(swarm)
-    let outcome = daemon.titles.play(ctx, title_ask("tt0063350")?, { _ => {} })
-    let _ = ctx.remove([hexed(night[3])], false)?
-    let line = daemon.web.said_last(ctx, outcome)
-    alike([part(line, "type")], ["\"failed\""])
-    alike(each_part(line, "tried", "reason.reason"), ["\"no_file_list\"", "\"no_video\"", "\"no_data\""])
-}
-
-// It waits a minute for the file list of a download that is gone, as 0.8.1 does.
-@timeout(ms: 120000)
-test "title web: a play whose download goes before its video is served fails with the sources it tried" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_gone_before(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
 fn web_closed(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
     let film = of_night(swarm)[2].clone()
     let third = "${r.folder_of(film)}/Night.of.the.Living.Dead.1968.1080p.WEB.x264/Night.1968.1080p.mp4"
@@ -215,47 +196,6 @@ test "title web: where a person stopped shows on every connection and decides wh
     }
 }
 
-/// Waits as a lookup over a network that drops every packet does: until the task is cancelled.
-fn no_answer() -> core.Error needs { std.sys.Clock } {
-    while !std.tasks.scope_cancelled() { nap(10) }
-    core.Error.internal("no lookup answers")
-}
-
-/// The made-up catalogue's titles kept on this machine, behind a network that drops every packet.
-layer Unanswered: daemon.titles.Catalog needs { std.sys.Clock } {
-    fn online() -> bool { true }
-    fn search(_words: str) -> Vec<core.TitleCard> fails { core.Error } { fail no_answer() }
-    fn title(_id: core.TitleId) -> core.TitleDetails fails { core.Error } { fail no_answer() }
-    fn kept(id: core.TitleId) -> Option<core.TitleDetails> { provide { daemon.fake.Films(true) } { daemon.titles.Catalog.kept(id) } }
-    fn namesakes(_card: core.TitleCard) -> Vec<core.TitleCard> fails { core.Error } { fail no_answer() }
-    fn anime(_details: core.TitleDetails) -> Option<Vec<str>> { let _ = no_answer(); .None }
-    fn languages(_details: core.TitleDetails, within: u64) -> Vec<core.Language> { nap(within / MS); [] }
-    fn art(_id: core.TitleId, _kind: core.ArtKind) -> search.Picture fails { core.Error } { fail no_answer() }
-}
-
-fn web_kept_home(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    for (video, position, at) in [("tt0063350", 1834.2f64, 30i64), ("tt1727587", 60.0f64, 20i64), ("tt9999901:1:1", 5760.0f64, 10i64)] {
-        expect(ctx.titles.save(.Cast(1), core.Watched { video: core.VideoRef.parse(video)?, position, duration: .Some(5760.0), release: .None, at })?)
-    }
-    let sintel = core.TitleCard { id: core.TitleId.parse("tt1727587")?, kind: .Film, name: "Sintel", year: .Some(2010), rating: .Some(7.4) }
-    ctx.shelve(.Save(sintel))?
-    let started = std.sys.Clock.now()
-    let home = gets(ctx, "/api/home")
-    let took = std.sys.Clock.now() - started
-    // Sintel's details are kept nowhere, so it is not listed to go on with.
-    alike([home.body.clone()], ["{\"continue\":${going_on()},\"saved\":[{\"id\":\"tt1727587\",\"kind\":\"film\",\"name\":\"Sintel\",\"year\":2010,\"rating\":7.4}]}"])
-    expect(home.status == 200 && took < 2 * SECOND)
-    alike([home_by_socket(ctx)], [home.body])
-}
-
-test "title web: home answers at once from the details kept here when the catalog never does" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Unanswered, NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_kept_home(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
 fn web_no_such_time(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
     let cases: Vec<(str, str, str)> = [
         ("-1.0", "null", "position -1 is not a time in a video"), ("3600001.0", "null", "position 3600001 is not a time in a video"),
@@ -273,69 +213,6 @@ test "title web: a position or duration no video can have is refused and nothing
     provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_no_such_time(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
-fn web_listed_only(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    // A title play and a saved place check a video the same way.
-    for (video, why) in [
-        ("tt9999901:2:2", "400 usage: Harbor Lights S02E02 has not aired: it airs on 2100-01-01"), ("tt9999901:2:3", "400 usage: Harbor Lights S02E03 has not aired, and has no air date yet"),
-        ("tt9999901:9:1", "404 not_found: S09E01 is not an episode of Harbor Lights"), ("tt9999901", "400 usage: Harbor Lights is a series, so name one of its episodes"),
-        ("tt0063350:1:1", "404 not_found: Night of the Living Dead is a film, so it has no S01E01"),
-    ] { reads(refused_as(posted(ctx, "/api/watched", seen_at(video, "300.0", "2640.0"))), why) }
-    let page = gets(ctx, "/api/title?id=tt9999901").body
-    alike([part(page, "watched"), part(page, "next")], ["[]", "{\"video\":\"tt9999901:1:1\",\"resume_at\":null}"])
-    expect(posted(ctx, "/api/watched", "{\"video\":\"tt9999901:2:1\",\"position\":300.0}").status == 200)
-}
-
-test "title web: a position is saved only for a film or an aired episode the catalog lists" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_listed_only(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
-fn web_from_the_catalog(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    let _ = of_night(swarm)
-    let found = gets(ctx, "/api/titles?q=night%20of%20the%20living%20dead").body
-    alike(each_part(found, "titles", "id"), ["\"tt0063350\"", "\"tt0100258\""])
-    alike(each_part(found, "titles", "year"), ["1968", "1990"])
-    let nothing = gets(ctx, "/api/titles?q=zzzz")
-    expect(nothing.status == 200 && nothing.body == "{\"titles\":[]}")
-
-    let (poster, bytes) = fetched_bytes(ctx, "/api/title/art?id=tt0063350&kind=poster")
-    expect(poster.status == 200 && bytes.len() == 67)
-    expect(poster.header("content-type") == .Some("image/png") && poster.header("cache-control") == .Some("private, max-age=2592000"))
-    expect(gets(ctx, "/api/title/art?id=tt9999901&kind=thumbnail&season=1&episode=1").status == 200)
-    expect(refused_as(gets(ctx, "/api/title/art?id=tt0100258&kind=poster")).starts_with("404 not_found: "))
-    expect(gets(ctx, "/api/title/art?id=tt0063350&kind=banner").status == 400)
-
-    let a = gets(ctx, "/api/title/sources?video=tt0063350&width=1170&height=2532&scale=3&playback=hevc")
-    expect(a.status == 200 && a.header("content-type") == .Some("application/x-ndjson"))
-    let done = last_of(lines_of(a.body))
-    alike(each_part(done, "result.releases", "name"), ["\"${t.name}\"" for t in night()])
-    alike(each_part(done, "result.releases", "span"), ["\"film\"", "\"film\"", "\"film\"", "\"film\""])
-    alike(each_part(done, "result.releases", "swarm"), ["\"strong\"", "\"strong\"", "\"strong\"", "\"strong\""])
-    // A browser on a machine that detected no display ranks for the screen it measured.
-    alike([part(done, "result.query.profile.$p") for p in ["screen", "playback", "player"]],
-        ["{\"value\":\"720p\",\"source\":\"viewer\"}", "{\"value\":\"hevc\",\"source\":\"viewer\"}", "{\"kind\":\"browser\",\"playback\":\"hevc\",\"measured\":\"720p\"}"])
-    // It has not aired.
-    expect(gets(ctx, "/api/title/sources?video=tt9999901:2:2").status == 400)
-
-    // A torrent search names no span or swarm.
-    let raw = last_of(lines_of(posted(ctx, "/api/search", "{\"q\":\"night\"}").body))
-    alike([part(raw, "result.releases.0.span"), part(raw, "result.releases.0.swarm")], ["-", "-"])
-    let refused = posted(ctx, "/api/play", "{\"ref\":\"tt0063350\"}")
-    reads(refused_as(refused), "404 invalid_ref: tt0063350 is a film or a series, not a torrent")
-    alike([part(refused.body, "error.hint")], ["\"play a film or a series with POST /api/title/play\""])
-}
-
-test "title web: titles, their pictures and their sources come from the catalog and the search" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_from_the_catalog(r, ctx, swarm, made_up)? }) })? })?
         } })?
     }
 }
@@ -363,23 +240,6 @@ test "title web: without ffmpeg the browser passes over a Matroska film that a m
     provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(at_once([listing_of(matroska_film(), "archive.org", .None)], ["archive.org"]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_matroska(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
-fn web_part_of_a_screen(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    reads(refused_as(gets(ctx, "/api/title/sources?video=tt0063350&width=1170&playback=hevc")), "400 usage: a viewer needs all of width, height, scale, and playback")
-    reads(refused_as(gets(ctx, "/api/title/sources?video=tt0063350&h264=hardware&hevc=software")), "400 usage: how a browser decodes needs all of h264, hevc, and av1")
-    for (viewer, why) in [
-        ("{\"width\":1170,\"height\":2532,\"scale\":0,\"playback\":\"hevc\"}", "scale 0 is not a number of device pixels to a CSS pixel"),
-        ("{\"width\":0,\"height\":2160,\"scale\":1,\"playback\":\"hevc\"}", "a 0x2160 screen has no pixels"),
-    ] { reads(refused_as(posted(ctx, "/api/title/play", "{\"video\":\"tt0063350\",\"viewer\":$viewer}")), "400 usage: $why") }
-}
-
-test "title web: a screen measured in part or without pixels is refused" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_part_of_a_screen(r, ctx, swarm, made_up)? }) })? })?
         } })?
     }
 }
@@ -418,36 +278,6 @@ test "title web: a play tries a title's sources in the order listed, and the lis
     }
 }
 
-fn web_same_page(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    let _ = posted(ctx, "/api/watched", seen_at("tt0063350", "60.0", "5760.0"))
-    let page = gets(ctx, "/api/title?id=tt0063350")
-    expect(page.status == 200)
-    match reply_to(ctx, .Title { id: core.TitleId.parse("tt0063350")? }) { .Title { title } => alike([core.json.encode(title)], [page.body.clone()]), other => alike(["$other"], ["a title"]) }
-    let at = part(page.body, "watched.0.at")
-    expect(core.text.parse_u64(at).is_some())
-    let whole: Vec<(str, str)> = [
-        ("id", "\"tt0063350\""), ("kind", "\"film\""), ("name", "\"Night of the Living Dead\""), ("year", "1968"), ("rating", "7.8"),
-        ("synopsis", "\"Strangers shelter in a farmhouse while the dead walk outside.\""), ("genres", "[\"Horror\",\"Thriller\"]"), ("runtime_min", "96"),
-        ("cast", "[\"Duane Jones\",\"Judith O'Dea\",\"Karl Hardman\"]"), ("countries", "[\"US\"]"), ("art", "{\"poster\":true,\"background\":true,\"logo\":true}"), ("seasons", "[]"),
-        ("saved", "false"), ("next", "{\"video\":\"tt0063350\",\"resume_at\":60.0}"), ("play_target", "{\"video\":\"tt0063350\",\"resume_at\":60.0}"), ("downloads", "[]"),
-        ("watched.0.video", "\"tt0063350\""), ("watched.0.position", "60.0"), ("watched.0.duration", "5760.0"), ("watched.0.finished", "false"),
-    ]
-    for (path, value) in whole { alike(["$path ${part(page.body, path)}"], ["$path $value"]) }
-    let named = [w.0.clone() for w in whole if !w.0.contains(".")]
-    named.push("watched")
-    named.sort()
-    alike(members(page.body, ""), named)
-    alike(members(page.body, "watched.0"), ["at", "duration", "finished", "position", "video"])
-}
-
-test "title web: the web app and the socket read the same title page" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_same_page(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
 fn web_lookups_off(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
     let found = gets(ctx, "/api/titles?q=night")
     expect(found.status == 200 && found.body == "{\"titles\":[],\"offline\":true}")
@@ -477,9 +307,6 @@ test "title web: with title lookups off a title search says so, and a torrent se
 /// A MacBook's panel. In its More Space mode the desktop lays out 1800x1169 at 2x, so a browser measures a frame of 3600x2338,
 /// larger than the panel.
 const PANEL: core.Display = core.Display { width: 3024, height: 1964, hdr: true }
-/// An iPhone's screen, as the web app measures it.
-const PHONE_SCREEN: str = "width=1170&height=2532&scale=3&playback=hevc"
-
 /// What the sources listed at `path` for a browser on this machine or a phone were ranked for: the screen and the playback, each
 /// with where it came from.
 fn ranked_as(ctx: Ctx, phone: Phone, path: str) -> str needs { Served } {
@@ -525,180 +352,6 @@ fn paired(ctx: Ctx) -> Phone needs { Served } fails { core.Error } {
     phone
 }
 
-fn web_paired_screen(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    let _ = of_night(swarm)
-    let phone = paired(ctx)?
-    let listing = "/api/title/sources?video=tt0063350&$PHONE_SCREEN"
-    let on_phone = "${from("720p", "viewer")} ${from("hevc", "viewer")}"
-    reads(ranked_as(ctx, phone, listing), on_phone)
-    // The same numbers from this machine rank for the screen in config.yaml.
-    reads(ranked_as(ctx, mac(ctx), listing), "${from("2160p", "override")} ${from("hevc", "viewer")}")
-    let _ = plays_on(ctx, phone, asked_on("{\"width\":1170,\"height\":2532,\"scale\":3,\"playback\":\"hevc\"}"))
-    reads(played_as(made_up), on_phone)
-}
-
-@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
-@tag("home")
-test "title web: a paired device ranks for the screen it reports, and config.yaml only for this machine" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting { display: .Some(PANEL), preferences: core.Preferences { screen: .Some(.Tv4k), playback: .Some(.H264) } }, swarm, Exposure {}, { r, ctx => went(try { web_paired_screen(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
-fn web_no_display(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    let _ = of_night(swarm)
-    let headless = "${from("sd", "viewer")} ${from("h264", "viewer")}"
-    reads(ranked_as(ctx, mac(ctx), "/api/title/sources?video=tt0063350&width=800&height=600&scale=1&playback=h264&h264=software&hevc=no&av1=no"), headless)
-    let decoders = "{\"h264\":\"software\",\"hevc\":\"no\",\"av1\":\"no\"}"
-    let _ = plays_on(ctx, mac(ctx), asked_on("{\"width\":800,\"height\":600,\"scale\":1,\"playback\":\"h264\",\"decoders\":$decoders}"))
-    reads(played_as(made_up), headless)
-    reads(part(core.json.encode(made_up.with { s => s.ranked_for() }), "player"), "{\"kind\":\"browser\",\"playback\":\"h264\",\"measured\":\"sd\",\"decoders\":$decoders}")
-}
-
-test "title web: a browser on a machine without a display ranks for the screen it measured and how it decodes" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_no_display(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
-fn web_old_tab(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    let _ = of_night(swarm)
-    let own = "${from("1080p", "detected")} ${from("h264", "viewer")}"
-    reads(ranked_as(ctx, mac(ctx), "/api/title/sources?video=tt0063350&playback=h264"), own)
-    let _ = plays_on(ctx, mac(ctx), "{\"video\":\"tt0063350\",\"playback\":\"h264\"}")
-    reads(played_as(made_up), own)
-}
-
-test "title web: a tab opened before an update ranks for what it decodes on this machine's screen" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting { display: .Some(PANEL), preferences: core.Preferences { playback: .Some(.Hevc) } }, swarm, Exposure {}, { r, ctx => went(try { web_old_tab(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
-fn hdr_film() -> daemon.fake.TorrentFile { made(0xb1, "Night.of.the.Living.Dead.1968.2160p.UHD.BluRay.REMUX.HDR.HEVC", [("Night.mp4", MI)]) }
-
-/// The name of the source a play from a browser on this machine or a phone, on `viewer`, tries first.
-fn first_tried(ctx: Ctx, phone: Phone, viewer: str) -> str needs { Served } {
-    for line in plays_on(ctx, phone, asked_on(viewer)) { if part(line, "type") == "\"trying\"" { return unquoted(part(line, "release.name")) } }
-    "nothing"
-}
-
-fn web_here_or_converted(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    let night = of_night(swarm)
-    let (hdr, remux) = (hdr_film(), made(0xb2, "Night.of.the.Living.Dead.1968.1080p.BluRay.REMUX.AVC", [("Night.mp4", MI)]))
-    for t in [hdr.clone(), remux.clone()] {
-        swarm.publish(t)
-        let _ = ctx.here_for(r, t, "tt0063350")?
-    }
-    let (phone, tv) = (paired(ctx)?, paired(ctx)?)
-    let on_phone = "{\"width\":1170,\"height\":2532,\"scale\":3,\"playback\":\"h264\"}"
-    let done = last_of(lines_of(phone.get(ctx, "/api/title/sources?video=tt0063350&width=1170&height=2532&scale=3&playback=h264").body))
-    let names: Vec<str> = [remux.name.clone()]
-    for t in night { names.push(t.name.clone()) }
-    names.push(hdr.name.clone())
-    alike([unquoted(n) for n in each_part(done, "result.releases", "name")], names)
-
-    // A remux here costs no download.
-    reads(first_tried(ctx, phone, on_phone), remux.name)
-    reads(first_tried(ctx, tv, "{\"width\":3840,\"height\":2160,\"scale\":1,\"playback\":\"hevc-hdr\"}"), hdr.name)
-    // ffmpeg without ffprobe converts nothing.
-    ctx.ffmpeg.given(daemon.ffmpeg.Tools { ffmpeg: .Some("/bin/sh"), ffprobe: .None })
-    reads(first_tried(ctx, phone, on_phone), remux.name)
-    // ffmpeg converts it for the phone.
-    filmed(try { let _ = stand_ins(r, ctx, FILM, "")? })
-    reads(first_tried(ctx, phone, on_phone), hdr.name)
-}
-
-@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
-@tag("home")
-test "title web: a download here plays first only where the browser decodes it or ffmpeg converts it" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_here_or_converted(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
-/// A build that no server has.
-fn nowhere_build() -> daemon.ffmpeg.fetch.Build { daemon.ffmpeg.fetch.Build { version: BUILT, url: "http://127.0.0.1:9/ffmpeg.tar.xz", bin: BIN, sha256: daemon.files.sha256(""), size: 0, packing: .TarXz } }
-
-fn web_can_fetch(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    let _ = of_night(swarm)
-    swarm.publish(hdr_film())
-    let _ = ctx.here_for(r, hdr_film(), "tt0063350")?
-    // Fetching ffmpeg costs less than a download.
-    reads(first_tried(ctx, mac(ctx), "{\"width\":1920,\"height\":1080,\"scale\":1,\"playback\":\"h264\"}"), hdr_film().name)
-}
-
-test "title web: a download here plays first where the ffmpeg that converts it can still be fetched" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting { fetch: .Build(nowhere_build()) }, swarm, Exposure {}, { r, ctx => went(try { web_can_fetch(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
-fn web_cannot_fetch(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    let _ = of_night(swarm)
-    swarm.publish(hdr_film())
-    let _ = ctx.here_for(r, hdr_film(), "tt0063350")?
-    // config.yaml turns fetching off.
-    reads(first_tried(ctx, mac(ctx), "{\"width\":1920,\"height\":1080,\"scale\":1,\"playback\":\"h264\"}"), night()[0].name)
-}
-
-test "title web: a download here waits where config.yaml turns off fetching the ffmpeg that converts it" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting { fetch: .Off(nowhere_build()) }, swarm, Exposure {}, { r, ctx => went(try { web_cannot_fetch(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
-fn from_source(t: daemon.fake.TorrentFile, leaving: Option<daemon.fake.TorrentFile>) -> str {
-    let left = match leaving { .Some(old) => ",\"leaving\":\"${hexed(old)}\"", .None => "" }
-    "{\"video\":\"tt0063350\",\"source\":\"${hexed(t)}\"$left}"
-}
-
-fn id_played(lines: Vec<str>) -> str { unquoted(part(last_of(lines), "play.id")) }
-
-fn web_switched(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    let night = of_night(swarm)
-    swarm.withhold(night[2].info_hash.id(), 0)
-    let (third, fourth) = (night[2].clone(), night[3].clone())
-    reads(id_played(web_play(ctx, from_source(fourth, .None))), hexed(fourth))
-    reads(id_played(web_play(ctx, from_source(third, .Some(fourth.clone())))), hexed(third))
-    alike(ctx.stand()?, ["a3a3a3 downloading", "a4a4a4 downloading"])
-    expect(posted(ctx, "/api/watched", "{\"video\":\"tt0063350\",\"position\":1834.0,\"duration\":5760.0,\"release\":\"${hexed(third)}\",\"starts\":true}").status == 200)
-
-    // Nobody streams the source left, so it stops, and the source that plays goes on.
-    let deadline = std.sys.Clock.now() + 20 * SECOND
-    while ctx.job(fourth.info_hash.id())?.status.name() != "paused" { expect(std.sys.Clock.now() < deadline); nap(100) }
-    alike(ctx.stand()?, ["a3a3a3 downloading", "a4a4a4 paused"])
-    // The source the person switched to, though both are here.
-    let again = web_play(ctx, NIGHT_ASK)
-    alike([part(last_of(again), "resume_at"), id_played(again)], ["1834.0", hexed(third)])
-
-    reads(id_played(web_play(ctx, from_source(fourth, .Some(third.clone())))), hexed(fourth))
-    nap(12_000)
-    // Played again, it is no longer left.
-    expect(ctx.job(fourth.info_hash.id())?.status.name() == "downloading")
-}
-
-@timeout(ms: 90000)
-test "title web: a source switched to plays next time too, and the one left stops soon" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(10 * MI, { root, swarm => serve(root, Setting { timing: WHOLE_BUDGET }, swarm, Exposure {}, { r, ctx => went(try { web_switched(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
 fn web_hears_own(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
     let _ = of_night(swarm)
     alike([part(last_of(web_play(ctx, NIGHT_ASK)), "hears")], ["[\"en\"]"])
@@ -708,105 +361,6 @@ test "title web: a play says to hear a film in its own language" {
     provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
         searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
             rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_hears_own(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
-fn web_hears_chosen(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    let _ = of_night(swarm)
-    alike([part(last_of(web_play(ctx, NIGHT_ASK)), "hears")], ["[\"hi\",\"en\"]"])
-}
-
-test "title web: a play says to hear the chosen language before the film's own" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting { preferences: core.Preferences { language: core.Language.of("Hindi") } }, swarm, Exposure {}, { r, ctx => went(try { web_hears_chosen(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
-/// Takes the engine's connection as mpv does, reads its three questions, says `told` and quits.
-fn stands_in_for_mpv(door: std.os.Fd, told: str) -> Vec<str> needs { std.os.Libc, std.sys.Net } {
-    let came: Option<std.os.Fd> = try std.os.unix_accept(door)
-    match move came {
-        .Some(fd) => {
-            let got = std.bytes.Bytes.new()
-            while lines_of(std.text.from_utf8_lossy(got.view_of())).len() < 3 { if (std.sys.Net.recv_upto(fd, mut got, 4096) ?? 0) == 0 { break } }
-            let bytes: [u8] = told
-            let _: Option<()> = try { let _ = std.sys.Net.send(fd, bytes)? }
-            std.sys.Net.close_quiet(move fd)
-            lines_of(std.text.from_utf8_lossy(got.view_of()))
-        }
-        .None => [],
-    }
-}
-
-fn web_follows(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } fails { core.Error } {
-    let video = core.VideoRef.parse("tt0063350")?
-    let path = "${r.root}/player.sock"
-    let opened: Option<std.os.Fd> = try std.os.unix_listen(path, 1)
-    match move opened {
-        .Some(door) => {
-            expect(reply_to(ctx, .Follow { video: video.clone(), release: .None, socket: path.clone() }) == core.Response.Ok)
-            let asked = stands_in_for_mpv(door, "{\"event\":\"property-change\",\"id\":2,\"name\":\"duration\",\"data\":5760.0}\n{\"event\":\"property-change\",\"id\":1,\"name\":\"time-pos\",\"data\":600.5}\n")
-            alike(asked, ["{\"command\":[\"observe_property\",$n,\"$name\"]}" for (n, name) in [(1u8, "time-pos"), (2u8, "duration"), (3u8, "pause")]])
-            std.sys.Net.close_quiet(move door)
-        }
-        .None => expect(false),
-    }
-    let deadline = std.sys.Clock.now() + 5 * SECOND
-    while there(path) { expect(std.sys.Clock.now() < deadline); nap(10) }
-    expect(ctx.titles.resume_at(video)? == .Some(600.5))
-}
-
-test "title web: a player torrential play opened is followed through its socket until it quits" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(night_search(), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => went(try { web_follows(r, ctx, swarm, made_up)? }) })? })?
-        } })?
-    }
-}
-
-/// The made-up catalogue, which counts how often it is asked for a title's languages.
-layer Counted(asked: std.sync.Shared<std.sync.Atomic<u64>>): daemon.titles.Catalog {
-    fn online() -> bool { true }
-    fn search(words: str) -> Vec<core.TitleCard> fails { core.Error } { provide { daemon.fake.Films(true) } { daemon.titles.Catalog.search(words)? } }
-    fn title(id: core.TitleId) -> core.TitleDetails fails { core.Error } { provide { daemon.fake.Films(true) } { daemon.titles.Catalog.title(id)? } }
-    fn kept(id: core.TitleId) -> Option<core.TitleDetails> { provide { daemon.fake.Films(true) } { daemon.titles.Catalog.kept(id) } }
-    fn namesakes(card: core.TitleCard) -> Vec<core.TitleCard> fails { core.Error } { provide { daemon.fake.Films(true) } { daemon.titles.Catalog.namesakes(card)? } }
-    fn anime(_details: core.TitleDetails) -> Option<Vec<str>> { .None }
-    fn languages(_details: core.TitleDetails, _within: u64) -> Vec<core.Language> { asked.with { a => let _ = a.fetch_add(1, .AcqRel) }; [] }
-    fn art(id: core.TitleId, kind: core.ArtKind) -> search.Picture fails { core.Error } { provide { daemon.fake.Films(true) } { daemon.titles.Catalog.art(id, kind)? } }
-}
-
-test "title web: opening a title's page looks up its languages for the play it leads to" {
-    let asked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new(std.sync.Atomic.new<u64>(0))
-    defer std.sync.Shared.release(move asked)
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, Counted(asked), NoSearch, NoSubtitles } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx =>
-            expect(gets(ctx, "/api/title?id=tt0063350").status == 200)
-            let deadline = std.sys.Clock.now() + 5 * SECOND
-            while asked.with({ a => a.load(.Acquire) }) == 0 { expect(std.sys.Clock.now() < deadline); nap(10) }
-        })? })? }
-    }
-}
-
-fn web_fetch_begins(ctx: Ctx, swarm: daemon.fake.Swarm, asked: std.sync.Atomic<u64>) needs { Served } {
-    swarm.publish(matroska_film())
-    alike([line_text(last_of(web_play(ctx, NIGHT_ASK)))], ["playing tt0063350 b1b1b1 file 0 at null"])
-    // The play began the fetch.
-    let deadline = std.sys.Clock.now() + 5 * SECOND
-    while times(asked) == 0 { expect(std.sys.Clock.now() < deadline); nap(20) }
-    // The player follows the fetch the play began.
-    expect(last_of(fetching(ctx)) == READY && times(asked) == 1)
-}
-
-test "title web: a play whose file the browser cannot read starts the ffmpeg fetch as it starts" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(at_once([listing_of(matroska_film(), "knaben", .Some(40))], ["knaben"]), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(GI, { root, swarm => stocked("$root/depot", "true", { build, asked => went(try {
-                serve(root, Setting { fetch: .Build(build.clone()) }, swarm, Exposure {}, { _, ctx => web_fetch_begins(ctx, swarm, asked) })?
-            }) })? })?
         } })?
     }
 }

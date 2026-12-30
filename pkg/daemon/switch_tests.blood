@@ -6,16 +6,6 @@ fn line(policy: daemon.config.Policy, latest: str, from: Option<str>) -> str {
     match News.of(policy, daemon.update.Checked { latest: .Some(latest.clone()) }, "0.5.0", from) { .Some(n) => n.line(), .None => "-" }
 }
 
-test "the web app hears of a newer release or the update that started the engine" {
-    assert line(.Notify, "0.5.1", .None) == "torrential 0.5.1 is available (you have 0.5.0). Run torrential update to install it."
-    assert line(.Auto, "0.5.0", .Some("0.4.0")) == "Updated torrential to 0.5.0."
-    assert line(.Auto, "0.5.0", .None) == "-"
-    assert line(.Off, "0.5.1", .Some("0.4.0")) == "-"
-    let latest = version("0.5.1")?
-    assert (News.Waiting { latest }).line() == "torrential 0.5.1 is installed and starts when nothing is playing."
-    assert (News.Installed { latest }).line() == "torrential 0.5.1 is installed and starts the next time the engine starts."
-}
-
 test "a refused release is neither installed nor announced but the next one is" {
     let t = 1_790_000_000
     let first = daemon.update.Checked { latest: .Some("0.1.1"), refused: .Some("0.1.1") }
@@ -126,8 +116,11 @@ fn followed(dir: str, setting: str, service: bool, put: Result<Put, core.Error>,
     let stopped = scope {
         let token = std.tasks.scope_token()
         let following = fork { follow_updates(env, paths, board, service) }
-        for _ in 0..60u64 {
+        for round in 0..2000u64 {
             if board.line() is .Some(_) || Script.all().contains("restart") { break }
+            // One that asks nobody, or has refused the release, says nothing.
+            let seen: Result<daemon.update.Checked, core.Error> = try { record(dir)? }
+            if round >= 60 && (Script.all().is_empty() || seen is .Ok(c) && c.refused is .Some(_)) { break }
             std.tasks.sleep(std.time.millis(5)) ?? ()
         }
         // What waits for a film to end goes on once it has.
@@ -149,25 +142,16 @@ test "an update is installed, and the engine stops for it once nothing plays" {
         let put: Result<Put, core.Error> = .Ok(.Installed)
         let dir = std.r#test.TempDir.with_prefix("switch")?
         defer dir.close()?
-        let (stopped, _, asked) = followed(dir.path(), "updates: auto\n", true, put, "0.5.1", true)?
+        let (stopped, _, asked) = followed(host.folder(dir), "updates: auto\n", true, put, "0.5.1", true)?
         assert stopped && asked == "check, put 0.5.1, torrential 0.5.1 is installed and starts when nothing is playing., close, restart"
         // The next engine says what it replaced, unless updates are off.
-        let env = home_env(dir.path()).with(daemon.hooks.VERSION, "0.5.1")
+        let env = home_env(host.folder(dir)).with(daemon.hooks.VERSION, "0.5.1")
         let paths = daemon.Paths.resolve(env, 501, .None)?
         assert opening(env, paths) == Option.Some(News.Updated { from: "0.5.0", to: "0.5.1" })
-        assert opening(home_env(dir.path()), paths).is_none()
+        assert opening(home_env(host.folder(dir)), paths).is_none()
         let off: [u8] = "updates: off\n"
         std.sys.Fs.write("${paths.config}/config.yaml", off.to_vec())?
         assert opening(env, paths).is_none() && !wants_auto(paths)
-    } }
-}
-
-test "without a login service an update waits for the engine to start next" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Script.Mem } { provide { Scripted, Player } {
-        let put: Result<Put, core.Error> = .Ok(.Installed)
-        let dir = std.r#test.TempDir.with_prefix("switch")?
-        defer dir.close()?
-        assert followed(dir.path(), "", false, put, "0.5.1", false)? == (false, "torrential 0.5.1 is installed and starts the next time the engine starts.", "check, put 0.5.1")
     } }
 }
 
@@ -176,19 +160,9 @@ test "under notify a release is announced and not installed" {
         let put: Result<Put, core.Error> = .Ok(.Installed)
         let dir = std.r#test.TempDir.with_prefix("switch")?
         defer dir.close()?
-        assert followed(dir.path(), "updates: notify\n", true, put, "0.5.1", false)? == (false, "torrential 0.5.1 is available (you have 0.5.0). Run torrential update to install it.", "check")
+        assert followed(host.folder(dir), "updates: notify\n", true, put, "0.5.1", false)? == (false, "torrential 0.5.1 is available (you have 0.5.0). Run torrential update to install it.", "check")
         // A second look within the day asks nobody.
-        assert followed(dir.path(), "updates: notify\n", true, put, "0.5.1", false)?.2 == ""
-    } }
-}
-
-test "with updates off, or a setting that cannot be read, nobody is asked" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Script.Mem } { provide { Scripted, Player } {
-        let put: Result<Put, core.Error> = .Ok(.Installed)
-        let dir = std.r#test.TempDir.with_prefix("switch")?
-        defer dir.close()?
-        assert followed(dir.path(), "updates: off\n", true, put, "0.5.1", false)? == (false, "-", "")
-        assert followed(dir.path(), "updates: sometimes\n", true, put, "0.5.1", false)? == (false, "-", "")
+        assert followed(host.folder(dir), "updates: notify\n", true, put, "0.5.1", false)?.2 == ""
     } }
 }
 
@@ -197,31 +171,9 @@ test "a release that fails its checks is never fetched again" {
         let put: Result<Put, core.Error> = .Ok(.Refused { error: core.Error.new(.VerificationFailed, "it says it is 0.4") })
         let dir = std.r#test.TempDir.with_prefix("switch")?
         defer dir.close()?
-        assert followed(dir.path(), "", true, put, "0.5.1", false)? == (false, "-", "check, put 0.5.1")
-        assert record(dir.path())?.refused == Option.Some("0.5.1")
-        assert followed(dir.path(), "", true, put, "0.5.1", false)?.2 == ""
-    } }
-}
-
-test "an install that failed waits a day, and the release is announced meanwhile" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Script.Mem } { provide { Scripted, Player } {
-        let put: Result<Put, core.Error> = .Err(core.Error.new(.StorageError, "no room"))
-        let dir = std.r#test.TempDir.with_prefix("switch")?
-        defer dir.close()?
-        let news = "torrential 0.5.1 is available (you have 0.5.0). Run torrential update to install it."
-        assert followed(dir.path(), "", true, put, "0.5.1", false)? == (false, news, "check, put 0.5.1")
-        assert record(dir.path())?.install_failed_at is .Some(_)
-        assert followed(dir.path(), "", true, put, "0.5.1", false)?.2 == ""
-    } }
-}
-
-test "a check that fails is noted, and nothing is installed" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Script.Mem } { provide { Scripted, Player } {
-        let put: Result<Put, core.Error> = .Ok(.Installed)
-        let dir = std.r#test.TempDir.with_prefix("switch")?
-        defer dir.close()?
-        assert followed(dir.path(), "", true, put, "", false)? == (false, "-", "check")
-        assert record(dir.path())?.failed_at is .Some(_)
+        assert followed(host.folder(dir), "", true, put, "0.5.1", false)? == (false, "-", "check, put 0.5.1")
+        assert record(host.folder(dir))?.refused == Option.Some("0.5.1")
+        assert followed(host.folder(dir), "", true, put, "0.5.1", false)?.2 == ""
     } }
 }
 

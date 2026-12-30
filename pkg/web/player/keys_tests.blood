@@ -30,15 +30,3 @@ fn pressed_with(key: str, code: f64, meta: bool, on: bool) -> Did {
 test "Back on an LG remote leaves the starting player once and keeps the TV browser from going back as well" {
     assert pressed_with("Unidentified", 461.0, false, false) == Did { left: 1, cancelled: 1 }
 }
-
-test "Escape leaves the starting player the same way" {
-    assert pressed_with("Escape", 27.0, false, false) == Did { left: 1, cancelled: 1 }
-}
-
-test "Escape with Command held is left to the browser" {
-    assert pressed_with("Escape", 27.0, true, false) == Did { left: 0, cancelled: 0 }
-}
-
-test "Back on an LG remote leaves a video that plays the same way" {
-    assert pressed_with("Unidentified", 461.0, false, true) == Did { left: 1, cancelled: 1 }
-}

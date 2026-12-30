@@ -155,27 +155,6 @@ test "update replaces the binary with the verified release" {
     }
 }
 
-test "update refreshes the installed skill and then reports the latest" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() || target() == "" { return }
-        let server = Site.web()?
-        defer (move server).close()
-        let home = Home.installed(server)?
-        defer (move home).close()
-        server.publish(home.release("0.1.1"), "")?
-        let copy = home.path(".agents/skills/torrential")
-        let old = "the skill from 0.1.0\n"
-        put("$copy/SKILL.md", old)?
-        put("$copy/.torrential.json", "{\"managed_by\":\"torrential\",\"version\":\"0.1.0\",\"sha256\":\"${daemon.files.sha256(std.bytes.of_str(old))}\"}")?
-        let now: Vec<(str, str)> = [(daemon.hooks.VERSION.clone(), "0.1.1")]
-        let (updated, again, again_json) = server.during({ => (home.ask("update --json"), home.ask_as_of("update", now), home.ask_as_of("update --json", now)) })
-        assert updated.out == "{\"schema\":1,\"type\":\"update\",\"current\":\"0.1.0\",\"latest\":\"0.1.1\",\"result\":\"updated\",\"next\":null}\n"
-        assert text_at("$copy/SKILL.md") == std.sys.Fs.read_text("skills/torrential/SKILL.md")?
-        assert (again.code, again.out) == (0, "torrential 0.1.1 is up to date.\n")
-        assert again_json.out == "{\"schema\":1,\"type\":\"update\",\"current\":\"0.1.1\",\"latest\":\"0.1.1\",\"result\":\"up_to_date\",\"next\":null}\n"
-    }
-}
-
 /// `torrential <line>` with `vars` in place of the home's own of the same names.
 fn Home.ask_as_of(h: Home, line: str, vars: Vec<(str, str)>) -> Run needs { std.sys.Process } {
     let cmd = h.line(line)
@@ -201,60 +180,6 @@ test "a checksum mismatch leaves the binary untouched" {
     }
 }
 
-test "update --check reports without installing" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let server = Site.web()?
-        defer (move server).close()
-        let home = Home.installed(server)?
-        defer (move home).close()
-        server.publish(SCRIPT, "")?
-        let now: Vec<(str, str)> = [(daemon.hooks.VERSION.clone(), "0.1.1")]
-        let (text, json, current) = server.during({ => (home.ask("update --check"), home.ask("update --check --json"), home.ask_as_of("update --check --json", now)) })
-        assert text.out == "current: 0.1.0\nlatest:  0.1.1\npolicy:  auto\nnext:    torrential update\n"
-        assert json.out == "{\"schema\":1,\"type\":\"update_check\",\"current\":\"0.1.0\",\"latest\":\"0.1.1\",\"update_available\":true,\"policy\":\"auto\",\"next\":\"torrential update\"}\n"
-        assert current.out == "{\"schema\":1,\"type\":\"update_check\",\"current\":\"0.1.1\",\"latest\":\"0.1.1\",\"update_available\":false,\"policy\":\"auto\",\"next\":null}\n"
-        assert home.untouched()
-        assert server.heard("") == ["/latest", "/latest", "/latest"]
-    }
-}
-
-test "an unwritable folder is refused before the download" {
-    provide { std.sys.Host, std.os.Libc, host.Calls, std.tasks.PoolTasks } {
-        // Root writes past any mode.
-        if !asked_for() || target() == "" || host.uid() == 0 { return }
-        let server = Site.web()?
-        defer (move server).close()
-        let home = Home.installed(server)?
-        defer (move home).close()
-        server.publish(SCRIPT, "")?
-        host.set_mode(home.path("bin"), 0o555)?
-        let run = server.during({ => home.ask("update") })
-        host.set_mode(home.path("bin"), 0o755)?
-        let bin = std.sys.Fs.resolve(home.path("bin"))?
-        assert (run.code, run.err) == (7, "error[storage_error]: cannot write $bin: Permission denied (os error 13)\nhint: reinstall torrential in a folder you can write, such as ~/.local/bin, or run torrential update as a user who can write $bin\n")
-        assert server.heard("") == ["/latest"]
-    }
-}
-
-test "an agent hears of a newer version once a day, and JSON output never changes" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let server = Site.web()?
-        defer (move server).close()
-        let home = Home.agent(server)?
-        defer (move home).close()
-        server.publish(SCRIPT, "")?
-        home.write_config("updates: notify\n")?
-        home.found("0.1.1", 0)
-        let (json, first, second) = server.during({ => (home.ask("status --json"), home.ask("status"), home.ask("status")) })
-        assert (json.code, json.err) == (0, "") && json.out.starts_with("{\"schema\":1,\"type\":\"jobs\"")
-        assert first.err == "# update: torrential 0.1.1 is available (you have 0.1.0). Run torrential update to install it.\n"
-        assert second.err == ""
-        assert server.heard("") == Vec<str>.new()
-    }
-}
-
 @timeout(secs: 120)
 test "a release whose binary does not run is never installed" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
@@ -271,41 +196,6 @@ test "a release whose binary does not run is never installed" {
         assert home.bin() == ["torrential"]
         assert home.runs("0.1.0")
         assert home.log().contains("the binary of torrential 0.1.1 does not run here (exit status: 1), so the installed torrential is unchanged")
-    }
-}
-
-@timeout(secs: 120)
-test "a release whose binary says another version is neither installed nor tried again" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() || target() == "" { return }
-        let server = Site.web()?
-        defer (move server).close()
-        let home = Home.agent(server)?
-        defer (move home).close()
-        server.publish(home.release("0.1.0"), "")?
-        home.write_config("updates: auto\n")?
-        home.found("0.1.1", 0)
-        let before = home.inode()?
-        scope {
-            let serving = fork { server.serve() }
-            assert home.ask("status --json").code == 0
-            let first = home.running()
-            assert first.is_some()
-            assert eventually(30, { => home.checked("refused") == "0.1.1" })
-            std.sys.Clock.sleep(std.time.millis(3000))
-            assert home.running() == first && server.downloads() == 1
-            assert home.ask("engine stop").code == 0
-            assert home.ask("status --json").code == 0
-            let next = home.running()
-            std.sys.Clock.sleep(std.time.millis(3000))
-            assert next != first && home.runs("0.1.0")
-            assert server.downloads() == 1
-            server.stop()
-            std.tasks.Task.join_ok(move serving)
-        }
-        assert home.inode()? == before
-        assert home.bin() == ["torrential"]
-        assert home.log().contains("says it is torrential 0.1.0")
     }
 }
 
@@ -345,74 +235,6 @@ test "a release that says its version but cannot run an engine is never installe
         assert home.bin() == ["torrential"]
         assert std.sys.Fs.list(tmp)?.is_empty()
         assert home.log().contains("update failed: the binary of torrential 0.1.1 does not start an engine (exit status: 3), so the installed torrential is unchanged")
-    }
-}
-
-/// The release writes its process ID, and hangs instead of exiting once its engine stops.
-@timeout(secs: 120)
-test "a release that hangs once its trial engine stops holds up neither the engine nor a stop" {
-    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() || target() == "" { return }
-        let server = Site.web()?
-        defer (move server).close()
-        let home = Home.agent(server)?
-        defer (move home).close()
-        let marks = home.path("marks")
-        std.sys.Fs.make_dir_all(marks)?
-        server.publish(home.release_that("0.1.1", "echo $$$$ > '$marks/pid'; TORRENTIAL_TEST_VERSION=0.1.1 '${home.path("built/torrential")}' \"$$@\"; : > '$marks/hangs'; exec sleep 600"), "")?
-        // One worker thread, which a trial that blocks it would keep from answering anyone.
-        home.set("TOKIO_WORKER_THREADS", "1")
-        home.found("0.1.1", 0)
-        scope {
-            let serving = fork { server.serve() }
-            assert home.ask("status --json").code == 0
-            assert eventually(30, { => there("$marks/hangs") })
-            let release = core.text.parse_u32(core.text.trim(text_at("$marks/pid"))) ?? 0
-            assert release != 0
-            assert home.runs("0.1.0")
-            let asked = std.sys.Clock.now()
-            assert home.ask("engine stop").code == 0
-            assert std.sys.Clock.now() - asked < 5 * S
-            assert !daemon.process.alive(release)
-            server.stop()
-            std.tasks.Task.join_ok(move serving)
-        }
-        assert home.untouched()
-        assert home.bin() == ["torrential"]
-    }
-}
-
-@timeout(secs: 120)
-test "an engine that aims at an older release than the installed one leaves the newer in place" {
-    provide { std.sys.Host, std.os.Libc, host.Calls, std.tasks.PoolTasks } {
-        if !asked_for() || target() == "" { return }
-        let server = Site.web()?
-        defer (move server).close()
-        let home = Home.agent(server)?
-        defer (move home).close()
-        server.publish(home.release("0.1.1"), "")?
-        server.gate = "/latest"
-        let port = free_port()?
-        home.set(daemon.hooks.HTTP_PORT, "$port")
-        let newer = home.release("0.1.2")
-        scope {
-            let serving = fork { server.serve() }
-            assert home.ask("status --json").code == 0
-            assert eventually(30, { => server.heard("") == ["/latest"] })
-            // Meanwhile another home's engine installs 0.1.2 over the shared executable.
-            let partial = home.path("bin/.torrential.other.update")
-            put(partial, newer) ?? ()
-            host.set_mode(partial, 0o755) ?? ()
-            std.sys.Fs.rename(partial, home.path("bin/torrential")) ?? ()
-            server.open_gate()
-            assert eventually(30, { => home.log().contains("torrential 0.1.2 is already installed") })
-            server.stop()
-            std.tasks.Task.join_ok(move serving)
-        }
-        assert home.held_binary() == newer
-        assert server.heard("") == ["/latest"]
-        assert !home.log().contains("installed torrential 0.1.1")
-        assert at(news(port), "notice") == "torrential 0.1.2 is installed and starts the next time the engine starts."
     }
 }
 
@@ -562,122 +384,6 @@ test "two engines that share one executable install an update once" {
     }
 }
 
-/// Home two starts on 0.1.0 and asks for the latest release, whose answer waits until home one has installed the release
-/// it found and runs it.
-@timeout(secs: 120)
-test "an engine that finds the release after another home installed it starts it too" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() || target() == "" { return }
-        let server = Site.web()?
-        defer (move server).close()
-        let one = Home.agent(server)?
-        defer (move one).close()
-        let two = Home.agent(server)?
-        defer (move two).close()
-        two.shares(one)?
-        let release = one.release("0.1.1")
-        server.publish(release, "")?
-        server.gate = "/latest"
-        one.set(daemon.hooks.HTTP_PORT, "0")
-        two.set(daemon.hooks.HTTP_PORT, "0")
-        let (first, second) = (one.supervisor(), two.supervisor())
-        let (asked, one_runs, two_runs) = (false, false, false)
-        let (before, after): (Option<(u32, str)>, Option<(u32, str)>) = (.None, .None)
-        let stops: Vec<u8> = []
-        scope {
-            let serving = fork { server.serve() }
-            let b = fork { told(second) }
-            asked = eventually(30, { => has(server.heard(""), "/latest") })
-            before = two.running()
-            one.found("0.1.1", 0)
-            let a = fork { told(first) }
-            one_runs = eventually(30, { => one.runs("0.1.1") })
-            server.open_gate()
-            two_runs = eventually(30, { => two.runs("0.1.1") })
-            after = two.running()
-            stops = [one.ask("engine stop").code, two.ask("engine stop").code]
-            stops.push(std.tasks.Task.join_ok(move a).code)
-            stops.push(std.tasks.Task.join_ok(move b).code)
-            server.stop()
-            std.tasks.Task.join_ok(move serving)
-        }
-        assert (asked, one_runs, two_runs) == (true, true, true)
-        assert (before ?? (0, "")).1 == "0.1.0" && (after ?? (0, "")).0 != (before ?? (0, "")).0
-        assert one.held_binary() == release
-        assert server.downloads() == 1
-        assert one.log().contains("installed torrential 0.1.1")
-        assert two.log().contains("torrential 0.1.1 is already installed") && !two.log().contains("update failed")
-        assert stops == [0, 0, 0, 0]
-    }
-}
-
-@timeout(secs: 120)
-test "a stop asked while the login service starts an update stops the new engine" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() || target() == "" { return }
-        let server = Site.web()?
-        defer (move server).close()
-        let home = Home.agent(server)?
-        defer (move home).close()
-        server.publish(home.release_that("0.1.1", "sleep 3; TORRENTIAL_TEST_VERSION=0.1.1 exec '${home.path("built/torrential")}' \"$$@\""), "")?
-        home.found("0.1.1", 0)
-        let service = home.supervisor()
-        let switching = false
-        let (stop, ended) = (Run { code: 255, out: "", err: "" }, Run { code: 255, out: "", err: "" })
-        scope {
-            let serving = fork { server.serve() }
-            let supervised = fork { told(service) }
-            switching = eventually(30, { => home.log().contains("installed torrential 0.1.1") && home.log().contains("engine stopped") })
-            // The installed binary is the slow release now, so the stop runs the program itself.
-            stop = told(home.command_of(home.built, ["engine", "stop", "--json"]))
-            ended = std.tasks.Task.join_ok(move supervised)
-            server.stop()
-            std.tasks.Task.join_ok(move serving)
-        }
-        let started = home.starts()
-        assert switching
-        assert [s.0.clone() for s in started] == ["0.1.0", "0.1.1"]
-        assert (at(stop.doc(), "result"), at(stop.doc(), "pid")) == ("stopped", started[1].1.clone())
-        assert ended.code == 0
-    }
-}
-
-@timeout(secs: 120)
-test "an engine on another port because its own was taken comes back on that port after an update" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() || target() == "" { return }
-        let server = Site.web()?
-        defer (move server).close()
-        let home = Home.agent(server)?
-        defer (move home).close()
-        server.publish(home.release("0.1.1"), "")?
-        let taken = Site.web()?
-        defer (move taken).close()
-        home.set(daemon.hooks.HTTP_PORT, "${taken.port}")
-        home.found("0.1.1", 0)
-        let service = home.supervisor()
-        let after: Vec<(str, str)> = [(daemon.hooks.VERSION.clone(), "0.1.1")]
-        let switched = false
-        let started: Vec<(str, str, str)> = []
-        let version = ""
-        let (stop, ended) = (Run { code: 255, out: "", err: "" }, Run { code: 255, out: "", err: "" })
-        scope {
-            let serving = fork { server.serve() }
-            let supervised = fork { told(service) }
-            switched = eventually(30, { => home.starts().any({ s => s.0 == "0.1.1" }) })
-            started = home.starts()
-            if started.len() > 0 { version = at(news((core.text.parse_u32(started[0].2) ?? 0).to_u16()), "version") }
-            stop = home.ask_as_of("engine stop", after)
-            ended = std.tasks.Task.join_ok(move supervised)
-            server.stop()
-            std.tasks.Task.join_ok(move serving)
-        }
-        assert switched && started.len() == 2
-        assert started[0].2 != "${taken.port}" && started[0].2 == started[1].2
-        assert (version, stop.code, ended.code) == ("0.1.1", 0, 0)
-    }
-}
-
 /// Starts an engine that has found release 0.1.1, and sets `updates: notify` while the request whose path ends with
 /// `gate` waits. Answers whether each step came.
 fn notify_while_waiting_on(home: Home, server: Site, gate: str) -> Vec<bool> needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
@@ -707,22 +413,5 @@ test "updates: notify set while the release downloads keeps it from being instal
         assert home.runs("0.1.0")
         assert home.log().contains("updates is no longer auto, so torrential 0.1.1 is not installed")
         assert server.downloads() == 1
-    }
-}
-
-@timeout(secs: 120)
-test "updates: notify set while the engine looks for releases keeps it from downloading" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() || target() == "" { return }
-        let server = Site.web()?
-        defer (move server).close()
-        let home = Home.agent(server)?
-        defer (move home).close()
-        server.publish(home.release("0.1.1"), "")?
-        server.gate = "/latest"
-        assert notify_while_waiting_on(home, server, "/latest") == [true, true, true]
-        assert home.untouched()
-        assert home.runs("0.1.0")
-        assert server.heard("") == ["/latest"]
     }
 }

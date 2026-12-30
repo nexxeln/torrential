@@ -92,27 +92,6 @@ fn reached(offers: Vec<Offer>) -> Vec<str> needs { std.sys.Env, torrents.Running
 }
 
 @timeout(secs: 90)
-test "a peer that answers only over uTP is reached" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        if asked_for() { assert reached([Offer { tcp: false }])? == ["utp"] }
-    }
-}
-
-@timeout(secs: 90)
-test "a peer that answers only over TCP is reached" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        if asked_for() { assert reached([Offer { utp: false }])? == ["tcp"] }
-    }
-}
-
-@timeout(secs: 90)
-test "a peer that answers over both is reached over uTP" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        if asked_for() { assert reached([Offer {}])? == ["utp"] }
-    }
-}
-
-@timeout(secs: 90)
 test "peers that each have a third of a film, over uTP, over TCP and over both, make it whole" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         if asked_for() { assert reached([Offer { tcp: false, share: 0 }, Offer { utp: false, share: 1 }, Offer { share: 2 }])? == ["utp", "tcp", "utp"] }

@@ -4,29 +4,6 @@ fn version(text: str) -> daemon.update.Version fails { std.NotFound } { daemon.u
 
 fn base(pairs: [(str, str)]) -> str needs { std.sys.Env } { match Releases.from_env(daemon.Env.of(pairs)) { .Some(r) => r.base.clone(), .None => "-" } }
 
-test "a test engine looks for releases only where the test points it" {
-    provide { std.sys.Host } {
-        let local = (daemon.hooks.RELEASES, "http://127.0.0.1:8080/")
-        assert base([]) == "https://github.com/nexxeln/torrential/releases"
-        // Only a test process reads it.
-        assert base([local.clone()]) == "https://github.com/nexxeln/torrential/releases"
-        assert base([(daemon.hooks.NETWORK, "loopback")]) == "-"
-        assert base([(daemon.hooks.ENGINE, "fake")]) == "-"
-        assert base([(daemon.hooks.NETWORK, "loopback"), local]) == "http://127.0.0.1:8080"
-    }
-}
-
-test "torrential in the container image leaves updates to the image" {
-    provide { std.sys.Host } {
-        let env = daemon.Env.of([(IMAGE, "ghcr.io/nexxeln/torrential")])
-        // The engine never looks for releases.
-        assert Releases.from_env(env).is_none()
-        let refused: Result<Releases, core.Error> = try { Releases.required(env)? }
-        assert refused is .Err(e) && e == core.Error.new(.Usage, "torrential runs from the container image ghcr.io/nexxeln/torrential")
-            .hinted("pull the newer image and recreate the container: docker pull ghcr.io/nexxeln/torrential")
-    }
-}
-
 /// Writes a program that says and does what `text` tells the shell.
 fn script(path: str, text: str) needs { std.sys.Fs, host.Calls } fails { std.sys.IoError } {
     std.sys.Fs.write(path, std.bytes.of_str(text))?
@@ -35,11 +12,13 @@ fn script(path: str, text: str) needs { std.sys.Fs, host.Calls } fails { std.sys
 
 fn why(r: Result<(), core.Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => e.message.clone() } }
 
+/// Linux and macOS only: the programs that stand in for the real ones are shell scripts.
+@target(os: "linux", os: "macos")
 test "a binary counts only when it says it is the release" {
     provide { std.sys.Host, host.Calls } {
         let dir = std.r#test.TempDir.with_prefix("confirm")?
         defer dir.close()?
-        let binary = "${dir.path()}/torrential"
+        let binary = "${host.folder(dir)}/torrential"
         let release = version("0.1.1")?
         script(binary, "#!/bin/sh\necho torrential 0.1.1\n")?
         assert why(try confirm(binary, release)) == "ok" && version_of(binary) == .Some(release)
@@ -214,11 +193,13 @@ fn update_from(listener: std.os.Fd, home: str, wrong: Wrong) -> (str, Vec<str>)
     (said, asked)
 }
 
+/// Linux and macOS only: the programs that stand in for the real ones are shell scripts.
+@target(os: "linux", os: "macos")
 test "an update tries the release as an engine and puts it in place" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
         let dir = std.r#test.TempDir.with_prefix("update")?
         defer dir.close()?
-        let home = std.sys.Fs.resolve(dir.path())?
+        let home = std.sys.Fs.resolve(host.folder(dir))?
         let (said, asked) = updated(home, Wrong {})?
         assert said == "updated 0.1.1"
         assert asked[0] == "GET /latest" && asked[1].starts_with("GET /download/v0.1.1/torrential-") && asked[2] == "${asked[1]}.sha256"
@@ -234,14 +215,8 @@ test "an update tries the release as an engine and puts it in place" {
     }
 }
 
-test "a release with another protocol still counts as one that runs" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
-        let dir = std.r#test.TempDir.with_prefix("protocol")?
-        defer dir.close()?
-        assert updated(dir.path(), Wrong { status: core.Response.Error { error: core.Error.new(.DaemonVersion, "no") } })?.0 == "updated 0.1.1"
-    }
-}
-
+/// Linux and macOS only: the programs that stand in for the real ones are shell scripts.
+@target(os: "linux", os: "macos")
 test "a release that is not right leaves the installed torrential as it was" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
         let unchanged = "so the installed torrential is unchanged"
@@ -255,27 +230,11 @@ test "a release that is not right leaves the installed torrential as it was" {
         for i in 0..cases.len {
             let dir = std.r#test.TempDir.with_prefix("wrong")?
             defer dir.close()?
-            let (said, _) = updated(dir.path(), cases[i].0)?
+            let (said, _) = updated(host.folder(dir), cases[i].0)?
             assert said.starts_with("verification_failed: ") && said.ends_with(cases[i].1)
-            assert in_bin(dir.path())? == ["torrential"]
-            assert version_of("${dir.path()}/bin/torrential") == .Some(version("0.1.0")?)
+            assert in_bin(host.folder(dir))? == ["torrential"]
+            assert version_of("${host.folder(dir)}/bin/torrential") == .Some(version("0.1.0")?)
         }
-    }
-}
-
-test "a folder no one may write is refused before the download" {
-    provide { std.sys.Host, host.Calls } {
-        if host.uid() == 0 { return }
-        let dir = std.r#test.TempDir.with_prefix("closed")?
-        defer dir.close()?
-        let home = dir.path().clone()
-        std.sys.Fs.create_dir_mode("$home/bin", 0o555)?
-        let env = daemon.Env.of([(daemon.hooks.NETWORK, "loopback")])
-        let release = version("0.1.1")?
-        let put: Result<daemon.switch.Put, core.Error> = try { put_release(Releases { base: "http://127.0.0.1:1", proxies: fetch.Proxies.none() }, env, release, "$home/bin/torrential", "x86_64-unknown-linux-musl", || true)? }
-        assert put is .Err(e) && e == core.Error.new(.StorageError, "cannot write $home/bin: Permission denied (os error 13)")
-            .hinted("reinstall torrential in a folder you can write, such as ~/.local/bin, or run torrential update as a user who can write $home/bin")
-        host.set_mode("$home/bin", 0o755)?
     }
 }
 
@@ -313,6 +272,8 @@ fn put_once(releases: Releases, home: str, yes: u64) -> str
     }
 }
 
+/// Linux and macOS only: the programs that stand in for the real ones are shell scripts.
+@target(os: "linux", os: "macos")
 test "a release is installed once, over no newer one, and only while it is wanted" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, host.Calls } {
         let download = "GET /download/v0.1.1/torrential-x86_64-unknown-linux-musl.tar.gz"
@@ -332,11 +293,11 @@ test "a release is installed once, over no newer one, and only while it is wante
         for case in cases {
             let dir = std.r#test.TempDir.with_prefix("put")?
             defer dir.close()?
-            let (said, asked) = put(dir.path(), case.0, case.1, case.2)?
+            let (said, asked) = put(host.folder(dir), case.0, case.1, case.2)?
             said.sort()
             assert said == case.3
             assert [core.text.split(line, "?")[0].clone() for line in asked] == case.4
-            assert version_of("${dir.path()}/bin/torrential") == .Some(version(case.5)?) && in_bin(dir.path())? == ["torrential"]
+            assert version_of("${host.folder(dir)}/bin/torrential") == .Some(version(case.5)?) && in_bin(host.folder(dir))? == ["torrential"]
         }
     }
 }

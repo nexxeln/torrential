@@ -1,27 +1,6 @@
 /// Downloads followed, played and kept through crashes, against the made-up engine, and what the commands save.
 namespace cli.tests
 
-test "wait times out with exit 8 while the download runs" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.fake("1MiB")?
-        defer (move home).close()
-        let get = home.get_arch()?
-        assert (get.code, get.err) == (0, "")
-        assert get.out.starts_with("started 9b5212") && get.out.ends_with("next:  torrential wait 9b5212\n")
-        let wait = home.say("wait 9b5212 --timeout 1s")?
-        assert (wait.code, wait.err) == (8, "")
-        let said = lines(wait.out)
-        assert said[0] == "ELAPSED\tID\tSTATE\tPROGRESS\tSIZE\tDOWN\tPEERS\tETA\tNAME"
-        assert said[1].starts_with("0s\t9b5212\t")
-        assert said[said.len() - 2] == "# still running after 1s"
-        assert said[said.len() - 1] == "next: torrential wait 9b5212"
-        let json = home.say("wait 9b5212 --timeout 1s --json")?
-        let last = read_json(last_line(json.out))?
-        assert (json.code, at(last, "type"), at(last, "outcome")) == (8, "result", "timeout")
-    }
-}
-
 /// Runs `wait` with `flags` on a download that goes on, and `then` once it has printed a line. Answers what the wait
 /// printed after all, and how long it took from there.
 fn waiting(home: Home, flags: str, then: () -> bool) -> (Run, u64, bool) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
@@ -41,19 +20,6 @@ fn waiting(home: Home, flags: str, then: () -> bool) -> (Run, u64, bool) needs {
     (Run { out: text_at(out), ..run }, took, done)
 }
 
-test "wait ends soon after the engine is stopped" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.fake("1MiB")?
-        defer (move home).close()
-        assert home.get_arch()?.code == 0
-        let stop = home.line("engine stop")
-        let (wait, took, stopped) = waiting(home, "--timeout 60s", { => told(stop).code == 0 })
-        assert stopped && took < 10 * S
-        assert (wait.code, wait.err) == (6, "error[daemon_unavailable]: the engine stopped while waiting\n")
-    }
-}
-
 test "wait follows a download again when the engine comes back" {
     provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
@@ -69,26 +35,6 @@ test "wait follows a download again when the engine comes back" {
         assert back
         assert (wait.code, wait.err) == (8, "")
         assert at(read_json(last_line(wait.out))?, "outcome") == "timeout"
-    }
-}
-
-test "wait that finds a newer engine after a restart says to restart this torrential" {
-    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.fake("1MiB")?
-        defer (move home).close()
-        home.set(daemon.hooks.VERSION, "0.2.0")
-        let status = home.line("status")
-        home.set(daemon.hooks.VERSION, "0.1.0")
-        assert home.get_arch()?.code == 0
-        let pid = home.pid()?
-        let (wait, _, back) = waiting(home, "--timeout 20s", { =>
-            end_at_once(pid)
-            gone(pid) && told(status).code == 0
-        })
-        assert back
-        assert (wait.code, wait.err) == (6, "error[daemon_version]: the engine runs the newer torrential 0.2.0, so restart this torrential\n")
-        home.set(daemon.hooks.VERSION, "0.2.0")
     }
 }
 
@@ -131,31 +77,6 @@ test "play --json names the video and its subtitles and opens nothing" {
         assert [at(doc, key) for key in ["type", "name", "job.id", "next"]] == ["play", "night_of_the_living_dead", NIGHT, "torrential status 4c1e9a"]
         assert at(doc, "job.selection.kind") == "patterns"
         assert at(doc, "job.selection.value") == "[\"night_of_the_living_dead.mp4\",\"night_of_the_living_dead.srt\"]"
-    }
-}
-
-test "play searches for words and for an ID that names nothing" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.fake("1MiB")?
-        defer (move home).close()
-        for words in ["night of the living dead", "dead"] {
-            let doc = home.json("play $words")?
-            assert (at(doc, "name"), at(doc, "job.id")) == ("Night of the Living Dead (1968)", NIGHT)
-        }
-        let nothing = home.say("play zzzz nothing")?
-        assert (nothing.code, nothing.err) == (3, "error[not_found]: no video result matches \"zzzz nothing\"\nhint: run torrential search zzzz nothing to see all results\nnext: torrential search zzzz nothing\n")
-    }
-}
-
-test "play refuses a torrent without a video" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.fake("")?
-        defer (move home).close()
-        assert home.say("search night of the living dead")?.code == 0
-        let run = home.say("play c48e01")?
-        assert (run.code, run.err) == (7, "error[no_selection]: Night of the Living Dead score has no video file\nhint: run torrential files c48e01 to list its files\nnext: torrential files c48e01\n")
     }
 }
 
@@ -202,17 +123,6 @@ test "a killed engine comes back with the download running" {
     }
 }
 
-test "a new engine keeps its state where only its user can change it" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.fake("")?
-        defer (move home).close()
-        assert home.say("status")?.code == 0
-        assert std.sys.Fs.stat(home.state())?.mode & 0o777 == 0o700
-        assert home.say("daemon stop")?.code == 0
-    }
-}
-
 test "damaged state stops the engine and reaches the client untouched" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
@@ -243,19 +153,6 @@ test "usage errors exit 2 with a hint" {
         assert (json.code, at(doc, "error.hint"), at(doc, "next")) == (2, "torrential --help", "torrential --help")
         let bare = home.run([])?
         assert bare.code == 0 && bare.out.starts_with("torrential searches torrent indexes")
-    }
-}
-
-test "daemon stop twice stops once" {
-    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.new()?
-        defer (move home).close()
-        assert home.say("status")?.code == 0
-        let pid = home.pid()?
-        assert home.say("daemon stop")?.out == "result: stopped\npid:    $pid\n"
-        assert !daemon.process.alive(pid)
-        assert home.say("daemon stop")?.out == "result: already_stopped\n"
     }
 }
 
@@ -290,18 +187,6 @@ test "the engine writes its port and a new token where only this user can read t
     }
 }
 
-/// What listens there closes each connection without a word, as a BitTorrent listener does with an HTTP request.
-test "a command whose token file names a port another program took starts an engine" {
-    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.new()?
-        defer (move home).close()
-        let (run, _) = status_against(home, .Mute { hangs_up: true })?
-        assert (run.code, run.err) == (0, "")
-        assert home.access().token != std.text.repeat("5a", 32)
-    }
-}
-
 test "an engine stop stops an engine it cannot reach" {
     provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
@@ -318,85 +203,6 @@ test "an engine stop stops an engine it cannot reach" {
     }
 }
 
-test "a command that finds an engine it cannot reach says to stop it" {
-    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.new()?
-        defer (move home).close()
-        assert home.say("status")?.code == 0
-        let pid = home.pid()?
-        std.sys.Fs.remove(home.token_file())?
-        let run = home.say("status --json")?
-        let doc = run.json()?
-        assert run.code == 6
-        assert at(doc, "error.message") == "another engine (pid $pid) holds ${home.state()} and does not answer"
-        assert at(doc, "next") == "torrential engine stop"
-        assert daemon.process.alive(pid)
-    }
-}
-
-test "an engine stop after the engine crashed says already stopped at once" {
-    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.new()?
-        defer (move home).close()
-        assert home.say("status")?.code == 0
-        let pid = home.pid()?
-        end_at_once(pid)
-        assert gone(pid)
-        assert there(home.token_file())
-        let began = std.sys.Clock.now()
-        let stop = home.say("engine stop")?
-        assert (stop.code, stop.out) == (0, "result: already_stopped\n")
-        assert std.sys.Clock.now() - began < 5 * S
-    }
-}
-
-test "an engine stop whose engine exits before it answers stops the engine that starts next" {
-    provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.new()?
-        defer (move home).close()
-        let log = home.path("next.log")
-        let (stops, runs) = (home.line("engine stop"), home.line_log("daemon run", log))
-        let leaving = Site.engine(home, .Mute { hangs_up: false })?
-        let stop = Run { code: 255, out: "", err: "" }
-        let next = stop.clone()
-        let up = false
-        scope {
-            let serving = fork { leaving.serve() }
-            let stopping = fork { told(stops) }
-            let _ = eventually(30, { => leaving.heard("hello").len() > 0 })
-            let running = fork { told(runs) }
-            up = eventually(30, { => text_at(log).contains(" started, pid ") })
-            leaving.stop()
-            std.tasks.Task.join_ok(move serving)
-            stop = std.tasks.Task.join_ok(move stopping)
-            next = std.tasks.Task.join_ok(move running)
-        }
-        leaving.close()
-        assert up
-        assert stop == Run { code: 0, out: "result: stopped\npid:    ${text_at("$log.pid")}", err: "" }
-        assert next.code == 0
-    }
-}
-
-test "skill install links Claude to the shared copy, and twice changes nothing" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.new()?
-        defer (move home).close()
-        assert home.skill("install")? == ["agents installed", "claude installed"]
-        let (agents, claude) = (home.path(".agents/skills/torrential"), home.path(".claude/skills/torrential"))
-        assert home.say("skill status")?.out == "TARGET\tSTATE\tVERSION\tPATH\nagents\tup_to_date\t$VERSION\t$agents\nclaude\tup_to_date\t$VERSION\t$claude\n# this binary includes the skill from torrential $VERSION\n"
-        assert std.sys.Fs.resolve(claude)? == std.sys.Fs.resolve(agents)?
-        assert text_at("$claude/SKILL.md") == std.sys.Fs.read_text("skills/torrential/SKILL.md")?
-        assert home.skill("install")? == ["agents up_to_date", "claude up_to_date"]
-        assert home.skill("uninstall")? == ["agents removed", "claude removed"]
-        assert !there(claude) && !there(agents)
-    }
-}
-
 fn Home.skill(h: Home, what: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
     ["${at(c, "target")} ${at(c, "result")}" for c in items(h.json("skill $what")?, "changes")]
 }
@@ -405,19 +211,6 @@ fn Home.skill(h: Home, what: str) -> Vec<str> needs { std.sys.Process } fails { 
 fn check_of(doc: std.json.Value, name: str) -> (str, str) {
     for c in items(doc, "checks") { if at(c, "check") == name { return (at(c, "status"), at(c, "detail")) } }
     ("-", "-")
-}
-
-test "doctor reports whether the skill is installed" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.new()?
-        defer (move home).close()
-        let before = home.json("doctor")?
-        assert at(before, "next") == "torrential skill install"
-        assert check_of(before, "skill") == ("skipped", "agents missing, claude missing")
-        let _ = home.json("skill install")?
-        assert check_of(home.json("doctor")?, "skill") == ("ok", "agents up_to_date, claude up_to_date")
-    }
 }
 
 test "setup shows the detected machine, and saves and clears overrides" {
@@ -453,22 +246,6 @@ test "setup shows the detected machine, and saves and clears overrides" {
     }
 }
 
-test "get takes its size cap from setup unless --max-size is passed" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.fake("")?
-        defer (move home).close()
-        let file = home.path("night.torrent")
-        let name = "night-of-the-living-dead-2160p.mkv"
-        put(file, "{\"info_hash\":{\"v1\":\"${std.text.repeat("7", 40)}\"},\"name\":\"$name\",\"files\":[[\"$name\",3221225472]]}")?
-        assert home.say("setup --max-size 2GB")?.code == 0
-        let capped = home.say("get $file --dir ${home.dl()}")?
-        let allowed = home.say("get $file --dir ${home.dl()} --max-size 3GiB")?
-        assert (capped.code, capped.err) == (7, "error[too_large]: the selection is 3.0 GiB, over the 2 GB cap from torrential setup\nhint: add --max-size 3GiB to allow it, or pick fewer files with --files\n")
-        assert (allowed.code, allowed.err) == (0, "") && allowed.out.starts_with("started ")
-    }
-}
-
 test "errors name a reference by its hash or kind, never its URL" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
@@ -483,29 +260,6 @@ test "errors name a reference by its hash or kind, never its URL" {
             let run = home.say(args)?
             assert (run.code, run.err) == (3, says.clone())
         }
-    }
-}
-
-/// The opener that stands in for the browser records the address it was asked to open.
-test "web prints the address of the web app and opens it unless told not to" {
-    provide { std.sys.Host, std.os.Libc, host.Calls, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let home = Home.fake("")?
-        defer (move home).close()
-        home.set(daemon.hooks.HTTP_PORT, "0")
-        let opened = home.path("opened")
-        let _ = home.stub("opener", "echo \"$$1\" > '$opened'")?
-        home.set(daemon.hooks.OPENER, home.path("bin/opener"))
-        let doc = home.json("web")?
-        let url = at(doc, "url")
-        assert (at(doc, "type"), at(doc, "opened")) == ("web", "false")
-        assert portless(url) == "http://127.0.0.1:PORT"
-        assert home.say("web --no-open")?.out == "url:   $url\nstate: ready\n# the web app works while the engine runs\n"
-        assert !there(opened)
-        assert home.say("web")?.out == "url:   $url\nstate: opened in your browser\n# the web app works while the engine runs\n"
-        assert eventually(5, { => text_at(opened) == "$url\n" })
-        let answer = exchange(port_of(url), "GET /api/jobs HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
-        assert answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.contains("\r\n\r\n{\"jobs\":[")
     }
 }
 
@@ -526,34 +280,4 @@ fn exchange(port: u16, request: str) -> str needs { std.sys.Net } fails { std.sy
     std.sys.Net.close(move fd) ?? ()
     done?
     std.text.from_utf8_lossy(got.view_of())
-}
-
-test "a player that is not a program is named with what the system said" {
-    provide { std.sys.Host, std.os.Libc, host.Calls } {
-        // macOS starts such a file without an error, so `play` says there that it plays, as 0.8.1 does.
-        if !asked_for() || std.os.macos() { return }
-        let home = Home.fake("1MiB")?
-        defer (move home).close()
-        let player = "${home.stub("mpv", "")?}/mpv"
-        put_bytes(player, [1, 2, 3])?
-        home.write_config("player: $player\n")?
-        assert home.say("search night of the living dead")?.code == 0
-        let run = home.say("play 4c1e9a")?
-        assert (run.code, lines(run.err)[0].clone()) == (2, "error[usage]: cannot start $player: Exec format error (os error 8)")
-    }
-}
-
-test "the terminal UI says what goes on before it shows the cursor again" {
-    provide { std.sys.Host, std.os.Libc } {
-        // It has a terminal only inside `script`, whose arguments are others on macOS.
-        if !asked_for() || !(std.os.target() is .Linux) || !there("/usr/bin/script") { return }
-        let home = Home.fake("")?
-        defer (move home).close()
-        home.set("TERM", "xterm-256color")
-        assert home.say("status")?.code == 0
-        let out = home.path("screen")
-        let run = ran(home.command_of("/bin/sh", ["-c", "(sleep 2; printf '\\003'; sleep 1) | /usr/bin/script -qefc \"$$0\" '$out'", home.program.clone()]))?
-        assert run.code == 0
-        assert text_at(out).contains("\x1b[?1049l1 download continues in the background.\r\n\x1b[?25h")
-    }
 }

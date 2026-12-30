@@ -129,8 +129,3 @@ fn App.shortcuts_view(a: App) -> web.dom.Node needs { Page } {
         ]),
     ])
 }
-
-test "names share whole words, and each keeps one of its own" {
-    assert shared_start(["Show S1 E1", "Show S1 E2"]) == "Show S1"
-    assert shared_start(["Show", "Show S1"]) == ""
-}

@@ -114,19 +114,22 @@ fn compare<T: std.Show + std.Json + core.Wire + std.Storable>(seed: u64, docs: V
 
 const S: str = "{\"a\":1,\"b\":\"x\",\"c\":false,\"d\":null}"
 
-test "a record with a default" { compare<Small>(1, [S, "{\"a\":1,\"b\":\"x\"}", " {\"d\" : 5 , \"b\":\"\\n\\u00e9\",\"zz\":[1,{}],\"a\":4294967295 } "]) }
-test "a record with each kind of member" { compare<Wide>(2, [
-    "{\"id\":\"q\",\"n\":5,\"f\":1.5,\"w\":\"alpha_beta\",\"list\":[$S,$S],\"o\":$S,\"names\":[\"a\",\"b\"],\"type\":\"k\",\"TITLE\":\"t\",\"longer_name_here\":9}",
-    "{\"id\":\"q\",\"n\":5,\"f\":15,\"w\":{\"http_server\":{\"q\":1}},\"list\":[],\"title\":\"t\",\"longer_name_here\":9}"]) }
-test "a record with defaults that are worked out" { compare<Whole>(3, ["{\"x\":1,\"s\":[\"a\"],\"m\":3,\"y\":$S,\"z\":9}", "{\"y\":$S,\"x\":1}"]) }
-test "a record that leaves out what is empty" { compare<Omits>(4, ["{}", "{\"a\":1,\"b\":\"s\",\"c\":[1,2]}", "{\"b\":\"s\"}", "{\"c\":[7]}"]) }
-test "a record with the members of others among its own" { compare<Flat>(5, ["{\"a\":1,\"b\":\"x\",\"tail\":2,\"p\":\"pp\",\"q\":{\"any\": [1, 2]}}", "{\"q\":1,\"p\":\"\",\"tail\":2,\"b\":\"x\",\"a\":1}"]) }
-test "a record written as its one member" { compare<Clear>(6, ["[$S,$S]", "[]"]) }
-test "an enum written as a word" { compare<Word>(7, ["\"last\"", "\"x264_name\"", "{\"http_server\":{}}", " {\"alpha_beta\" : {\"a\":{},\"b\":2} }"]) }
-test "an enum with a tag" { compare<Tagged>(8, [
-    "{\"op\":\"nothing\"}", "{\"op\":\"one\",\"a\":4,\"b\":true}", "{\"a\":4,\"op\":\"one\"}",
-    "{\"op\":\"many\",\"a\":1,\"b\":\"x\",\"tail\":2,\"p\":\"pp\",\"q\":[],\"w\":\"last\",\"more\":[$S]}",
-    "{\"op\":\"nested\",\"t\":[{\"x\":1,\"s\":[\"a\"],\"m\":3,\"y\":$S}],\"in\":{\"a\":3}}"]) }
+test "core.Wire reads, writes and refuses every kind of record and enum as std.Json does" {
+    compare<Small>(1, [S, "{\"a\":1,\"b\":\"x\"}", " {\"d\" : 5 , \"b\":\"\\n\\u00e9\",\"zz\":[1,{}],\"a\":4294967295 } "])
+    compare<Wide>(2, [
+        "{\"id\":\"q\",\"n\":5,\"f\":1.5,\"w\":\"alpha_beta\",\"list\":[$S,$S],\"o\":$S,\"names\":[\"a\",\"b\"],\"type\":\"k\",\"TITLE\":\"t\",\"longer_name_here\":9}",
+        "{\"id\":\"q\",\"n\":5,\"f\":15,\"w\":{\"http_server\":{\"q\":1}},\"list\":[],\"title\":\"t\",\"longer_name_here\":9}"])
+    compare<Whole>(3, ["{\"x\":1,\"s\":[\"a\"],\"m\":3,\"y\":$S,\"z\":9}", "{\"y\":$S,\"x\":1}"])
+    compare<Omits>(4, ["{}", "{\"a\":1,\"b\":\"s\",\"c\":[1,2]}", "{\"b\":\"s\"}", "{\"c\":[7]}"])
+    compare<Flat>(5, ["{\"a\":1,\"b\":\"x\",\"tail\":2,\"p\":\"pp\",\"q\":{\"any\": [1, 2]}}", "{\"q\":1,\"p\":\"\",\"tail\":2,\"b\":\"x\",\"a\":1}"])
+    compare<Clear>(6, ["[$S,$S]", "[]"])
+    compare<Word>(7, ["\"last\"", "\"x264_name\"", "{\"http_server\":{}}", " {\"alpha_beta\" : {\"a\":{},\"b\":2} }"])
+    compare<Tagged>(8, [
+        "{\"op\":\"nothing\"}", "{\"op\":\"one\",\"a\":4,\"b\":true}", "{\"a\":4,\"op\":\"one\"}",
+        "{\"op\":\"many\",\"a\":1,\"b\":\"x\",\"tail\":2,\"p\":\"pp\",\"q\":[],\"w\":\"last\",\"more\":[$S]}",
+        "{\"op\":\"nested\",\"t\":[{\"x\":1,\"s\":[\"a\"],\"m\":3,\"y\":$S}],\"in\":{\"a\":3}}"])
+}
+
 test "lists nested up to the limit and past it" {
     for n in 120..135u64 {
         let _ = same<Clear>("${std.text.repeat("[", n)}1")

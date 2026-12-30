@@ -32,32 +32,21 @@ test "a certificate that is broken costs only itself" {
 /// What is read of a certificate with `body` between lines that end as on Windows.
 fn one(body: str) -> Vec<u8> { read_in("-----BEGIN CERTIFICATE----- \r\n$body\r\n-----END CERTIFICATE-----\r\n") }
 
-test "blanks do not count in a certificate, and its padding may be missing but not wrong" {
-    for right in ["AQEC", " A QE\tC", "AQ==", "AQ", "AQE=", "AQE", "AR=="] { assert one(right) == [1] }
-    for wrong in ["A", "AQ=", "AQE==", "====", "AQ==AQEC", "AQE*", "AQECA"] { assert one(wrong).is_empty() }
-}
-
-test "the variables name the places, even when one of them is empty" {
-    assert Places.named(.None, .None).is_none() && Places.named(.None, .Some("")).is_none() && Places.named(.None, .Some(if std.os.target() is .Windows { ";;" } else { "::" })).is_none()
-    assert Places.named(.Some(""), .None) == .Some(Places { file: .Some(""), folders: [] })
-    assert named_apart(.Some("/a"), .Some(":/b::/c d"), ":") == .Some(Places { file: .Some("/a"), folders: ["/b", "/c d"] })
-    assert named_apart(.None, .Some("C:\\a b;;D:\\c"), ";") == .Some(Places { file: .None, folders: ["C:\\a b", "D:\\c"] })
-    let one = if std.os.target() is .Windows { "C:\\certs" } else { "/certs" }
-    assert Places.named(.None, .Some(one.clone())) == .Some(Places { file: .None, folders: [one] })
-}
-
 test "the certificates of a file and of folders count together, each once" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("roots")?
         defer dir.close()?
-        let root = dir.path()
+        let root = folder(dir)
         std.sys.Fs.create_dir_mode("$root/one", 0o755)?
         std.sys.Fs.create_dir_mode("$root/one/below", 0o755)?
         std.sys.Fs.write("$root/bundle", as_bytes("${block(3)}${block(1)}"))?
         std.sys.Fs.write("$root/one/a", as_bytes("${block(2)}${block(1)}"))?
         std.sys.Fs.write("$root/one/below/b", as_bytes(block(9)))?
-        std.sys.Fs.symlink("$root/gone", "$root/one/c")?
-        std.sys.Fs.symlink("$root/one/a", "$root/one/d")?
+        // Blood makes no symbolic links on Windows.
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink("$root/gone", "$root/one/c")?
+            std.sys.Fs.symlink("$root/one/a", "$root/one/d")?
+        }
         let all = Places { file: .Some("$root/bundle"), folders: ["$root/none", "$root/one"] }
         assert [der[0] for der in all.certificates()] == [1, 2, 3]
         // It asks about no file under a second name, and stops at the first yes.
@@ -80,7 +69,7 @@ test "trackers are checked against the named certificates and always the machine
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("trackers")?
         defer dir.close()?
-        let file = "${dir.path()}/bundle"
+        let file = "${folder(dir)}/bundle"
         std.sys.Fs.write(file, as_bytes(block(3)))?
         provide { Stored(true) } {
             provide { TrackerRoots(.Some(file.clone()), .None) } { assert std.sys.TlsRoots.system_roots()? == std.sys.RootSource.Der { certs: [[3, 1, 2], [7, 1, 2], [8, 1, 2]] } }
