@@ -44,6 +44,19 @@ fn Home.get(h: Home, line: str) -> std.json.Value needs { std.sys.Process } { h.
 /// The result of a command that changes one download.
 fn Home.change(h: Home, line: str) -> str needs { std.sys.Process } { at(h.doc(line), "changes.0.result") }
 
+/// The same for a download that has just stopped. It says `error` a moment before the engine is done with its files, and until
+/// then a check is refused, so this one asks again for a minute.
+fn Home.change_stopped(h: Home, line: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 60 * S
+    let run = h.ask("$line --json")
+    while run.code == 4 && at(run.doc(), "error.message").ends_with(" is busy saving its state") && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(100))
+        run = h.ask("$line --json")
+    }
+    assert (run.code, run.err.clone()) == (0, "")
+    at(run.doc(), "changes.0.result")
+}
+
 fn Home.stop(h: Home) needs { std.sys.Process } { let _ = h.doc("daemon stop") }
 
 /// Ends the engine as a crash would, and says whether it is gone.
@@ -590,7 +603,7 @@ fn case_a_check_leaves_a_persons_file(seed: u64, restarted: bool) needs { std.sy
         assert (state(job), at(job, "error.code")) == ("error", "path_conflict")
         assert (try std.sys.Fs.read(path)) == Result.Ok(own.clone())
         assert f.intact(home, "b.bin")
-        assert home.change("verify $short") == "checking"
+        assert home.change_stopped("verify $short") == "checking"
         let checked = home.until(f.id(), { job => state(job) != "checking" })
         assert (state(checked), at(checked, "error.code")) == ("error", "path_conflict")
         assert (try std.sys.Fs.read(path)) == Result.Ok(own.clone())
@@ -632,7 +645,7 @@ test "a person's own file in the place of the only one is named the same way aft
             put_bytes(home.path("own.bin"), own) ?? ()
             std.sys.Fs.rename(home.path("own.bin"), path) ?? ()
             for line in ["verify $short", "resume $short", "verify $short", "verify $short", "resume $short"] {
-                let _ = home.change(line)
+                let _ = home.change_stopped(line)
                 let job = home.until(f.id(), { job => state(job) == "error" })
                 assert (line.clone(), at(job, "error.code"), at(job, "error.message")) == (line.clone(), "path_conflict", said.clone())
                 assert (try std.sys.Fs.read(path)) == Result.Ok(own.clone())
@@ -734,7 +747,7 @@ test "a small file of a person's own keeps the download from being done, also af
                 assert (try std.sys.Fs.read(path)) == Result.Ok(own.clone())
                 assert f.intact(home, "a.bin") && f.intact(home, "c.bin")
                 if look == 3 { break }
-                assert home.change("verify $short") == "checking"
+                assert home.change_stopped("verify $short") == "checking"
                 let _ = home.until(f.id(), { job => state(job) != "checking" })
             }
             std.sys.Fs.rename(path, home.path("own.txt")) ?? ()
