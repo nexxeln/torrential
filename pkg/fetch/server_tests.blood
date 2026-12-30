@@ -225,12 +225,5 @@ priv fn talk_as(move options: Options, plays: Vec<Play>, requests: Vec<Request>,
     out
 }
 
-/// One GET from a server that answers `reply` and closes.
-priv fn get_reply(reply: str) -> Result<Reply, Error>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
-    let r: Outcome = talk([Play { replies: [reply.clone()] }], [Request { url: "http://127.0.0.1:PORT/a" }], soon(), [], tls.TrustStore.new())?
-    r.got[0].clone()
-}
-
 /// Two seconds and a megabyte.
 priv fn soon() -> Limits needs { std.sys.Clock } { Limits { until: std.sys.Clock.now() + 2_000_000_000, cap: 1_000_000 } }

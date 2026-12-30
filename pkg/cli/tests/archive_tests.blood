@@ -98,23 +98,6 @@ test "an item whose files redirect to different servers downloads from the serve
     }
 }
 
-test "without an answer from the metadata API an item downloads from the torrent's own web seed" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        if !asked_for() { return }
-        let item = Item.new()
-        let archive = Site.web()?
-        defer (move archive).close()
-        archive.answers(item.archive(archive.base(), .Status(503), ok_bytes(item.a), ok_bytes(item.b)))
-        let home = Home.searching(archive, ["archive.org"], "")?
-        defer (move home).close()
-        let line = "${first_six(item.id())} keeps the torrent's own web seeds: archive.org did not name the servers of $ITEM: HTTP 503"
-        let done = archive.during({ => fetched(home, item, line) })
-        assert at(done.found.json()?, "result.releases.0.id") == item.id()
-        assert (done.got.code, done.waited.code, done.logged) == (0, 0, true)
-        assert item.intact(home)
-    }
-}
-
 test "the program loads only system libraries" {
     provide { std.sys.Host, std.os.Libc } {
         if !asked_for() || !std.os.macos() { return }

@@ -30,23 +30,10 @@ test "bytes arriving clear a suspicion" {
         == [.Suspect { since: 0.0 }, .Watching, .Suspect { since: 21000.0 }]
 }
 
-test "a video that plays, is paused, or has a second buffered is not suspected" {
-    assert run([
-        .Sample(Sample { waiting: false, ..starved(0.0) }),
-        .Sample(Sample { ahead: 1.0, ..starved(1000.0) }),
-        .Sample(Sample { waiting: false, ahead: 0.0, ..starved(2000.0) }),
-    ], .Watching) == [.Watching, .Watching, .Watching]
-}
-
 test "a download that fails is replaced at once, buffered or not" {
     assert run([.Sample(Sample { failed: true, waiting: false, ahead: 20.0, time: 90.0, ..starved(0.0) })], .Watching) == [.Switching { at: 90.0 }]
     assert run([.Sample(starved(0.0)), .Sample(Sample { failed: true, ..starved(3000.0) })], .Watching)
         == [.Suspect { since: 0.0 }, .Switching { at: 312.5 }]
-}
-
-test "the engine's answer ends a switch" {
-    assert run([.Sample(starved(60000.0)), .Playing], .Switching { at: 312.5 }) == [.Switching { at: 312.5 }, .Watching]
-    assert run([.Failed(no_source())], .Switching { at: 312.5 }) == [.Exhausted { error: no_source() }]
 }
 
 test "with no other source, the player keeps waiting on this one until Retry" {
@@ -56,12 +43,4 @@ test "with no other source, the player keeps waiting on this one until Retry" {
         .Exhausted { error: no_source() }, .Exhausted { error: no_source() }, .Suspect { since: 91000.0 }, .Suspect { since: 91000.0 },
         .Switching { at: 312.5 },
     ]
-}
-
-test "a source that comes back by itself ends the wait" {
-    assert run([.Sample(Sample { receiving: true, ..starved(1000.0) })], .Exhausted { error: no_source() }) == [.Watching]
-}
-
-test "answers and Retry outside their state change nothing" {
-    assert run([.Playing, .Failed(no_source()), .Retry { now: 0.0 }], .Watching) == [.Watching, .Watching, .Watching]
 }

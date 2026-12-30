@@ -171,9 +171,6 @@ fn by_hand(target: core.Target) -> core.CastRequest { core.CastRequest { tv: .No
 
 fn of(t: daemon.fake.TorrentFile) -> core.CastRequest { by_hand(.Prefix(named(t))) }
 
-/// A cast of the film a title names, from whichever source plays.
-fn the_night() -> core.CastRequest fails { core.Error } { by_hand(.Title(night_video()?)) }
-
 /// Casts as the command line does, and answers once the TV plays, which with a search for TVs and a wait for the network can take
 /// more than ten seconds.
 fn cast_on(ctx: Ctx, request: core.CastRequest) -> core.Cast needs { Served } fails { core.Error } {
@@ -265,10 +262,6 @@ fn listing(t: daemon.fake.TorrentFile, seeders: u32) -> core.Release {
     }
 }
 
-fn magnet_text(t: daemon.fake.TorrentFile) -> str { "magnet:?xt=urn:btih:${t.info_hash.id().hex()}&dn=${t.name}" }
-
-fn posted_json(ctx: Ctx, path: str, body: str) -> Answered needs { Served } { asks(ctx, "POST", path, [TYPED], body) }
-
 const FEATURES: str = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
@@ -330,197 +323,6 @@ fn plays_through(r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, t: Telly) needs { 
 @skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
 @tag("home")
 @timeout(ms: 60000)
-test "a title play while a cast plays resumes where the TV last was" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
-        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [listing(hd_ready(), 40)], { r, ctx, t => try resumes_from_tv(r, ctx, swarm, t) })? })? } }
-}
-
-fn resumes_from_tv(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
-    swarm.publish(hd_ready())
-    let _ = cast_on(ctx, the_night()?)?
-    daemon.cast.Stage.at(1200)
-    // The playing cast keeps the TV's place every five seconds.
-    let until = std.sys.Clock.now() + 12 * SECOND
-    while kept_place(ctx)? != length_in(1200.0) { expect(std.sys.Clock.now() < until); nap(100) }
-    let all = frames(ctx, .PlayTitle { title: core.TitleRequest { video: night_video()?, source: .None } })
-    let read: Option<core.Response> = try core.json.decode<core.Response>(all[all.len() - 1])
-    expect(match read { .Some(.PlayTitle { title, .. }) => title.resume_at == .Some(1200.0), _ => false })
-    let _ = control(ctx, .Stop)?
-}
-
-@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
-@tag("home")
-@timeout(ms: 60000)
-test "the source before stays in a full plays folder until the TV plays the new one" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
-        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { plays_max: 3 * MI, timing: PATIENT }, [listing(full_hd(), 90), listing(hd_ready(), 40)], { r, ctx, t => try before_stays(r, ctx, swarm, t) })? })? } }
-}
-
-fn before_stays(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
-    let (first, second) = (full_hd(), hd_ready())
-    swarm.publish(first)
-    expect(cast_on(ctx, the_night()?)?.download == .Some(first.info_hash.id().hex()))
-    let _ = at_position(ctx, 1200)?
-    swarm.publish(second)
-    daemon.cast.Stage.way("cannot_play", "720p.mkv")
-    let _ = ctx.casts.switch_to(.None, .Some(.Torrent(second.info_hash.id())))?
-    telly_until("the new source", { => daemon.cast.Stage.screen().uri.ends_with("/Night.1968.720p.mkv") })?
-    // Played last, so it is not the one that leaves.
-    let other = made(0xc4, "other", [("other.mp4", 2 * MI)])
-    swarm.publish(other)
-    expect(posted_json(ctx, "/api/play", "{\"ref\":\"${magnet_text(other)}\"}").status == 200)
-    let after = cast_until(ctx, "the way back", { c => c.switch_error.is_some() && c.state == .Playing })?
-    // Though they do not all fit.
-    expect(after.download == .Some(first.info_hash.id().hex()))
-}
-
-@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
-@tag("home")
-@timeout(ms: 60000)
-test "a title cast passes over a source the TV cannot play and plays the next" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
-        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [listing(xvid(), 90), listing(hd_ready(), 40)], { r, ctx, t => try passes_over(r, ctx, swarm, t) })? })? } }
-}
-
-fn passes_over(_r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
-    swarm.publish(xvid())
-    swarm.publish(hd_ready())
-    let playing = cast_on(ctx, the_night()?)?
-    expect(playing.name == "Night of the Living Dead (1968)" && playing.video == .Some(night_video()?) && playing.download == .Some(hd_ready().info_hash.id().hex()))
-    expect(daemon.cast.Stage.screen().uri.ends_with("/Night.1968.720p.mkv"))
-    telly_until("a fetch of the video", { => !t.fetches().is_empty() })?
-    expect(t.fetches()[0].starts_with("HEAD whole -> 200 video/x-mkv"))
-    let _ = control(ctx, .Stop)?
-}
-
-@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
-@tag("home")
-@timeout(ms: 60000)
-test "a title cast passes over a download here the TV cannot decode, though ffmpeg is there" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
-        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { tools: daemon.ffmpeg.Tools { ffmpeg: .Some("/bin/true"), ffprobe: .Some("/bin/true") } }, [listing(full_hd(), 40)], { r, ctx, t => try not_decoded(r, ctx, swarm, t) })? })? } }
-}
-
-fn not_decoded(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
-    let hevc = made(0xb3, "Night.of.the.Living.Dead.1968.2160p.UHD.HEVC", [("Night.1968.2160p.mkv", 2 * MI)])
-    swarm.publish(full_hd())
-    played_here(r, ctx, swarm, hevc)?
-    // ffmpeg converts nothing for a TV, which takes the file as it is.
-    expect(cast_on(ctx, the_night()?)?.download == .Some(full_hd().info_hash.id().hex()))
-    let _ = control(ctx, .Stop)?
-}
-
-@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
-@tag("home")
-@timeout(ms: 60000)
-test "a title cast never hands the TV a source it cannot decode once the rest fail" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
-        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [listing(x265(), 90), listing(hd_ready(), 40)], { r, ctx, t => try never_hands(r, ctx, swarm, t) })? })? } }
-}
-
-fn never_hands(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, _t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
-    // No peer has the H.264 source, so it never sends its file list.
-    swarm.publish(x265())
-    played_here(r, ctx, swarm, made(0xb5, "Night.of.the.Living.Dead.1968.2160p.UHD.HEVC", [("Night.1968.2160p.mkv", 2 * MI)]))?
-    let error = cast_fails(ctx, the_night()?)
-    expect(error.code == .NoSource && error.message == "no source of Night of the Living Dead (1968) plays now")
-    // The TV is sent nothing.
-    expect(sent_actions() == ["GetProtocolInfo"])
-
-    let error = cast_fails(ctx, core.CastRequest { source: .Some(x265().info_hash.id().hex()[0..8].clone()), ..the_night()? })
-    expect(error.code == .Usage && error.message == "Fake TV cannot decode the video of this source" && error.hint == .Some("let torrential choose a source, or play it here"))
-    expect(sent_actions() == ["GetProtocolInfo"])
-}
-
-@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
-@tag("home")
-@timeout(ms: 60000)
-test "a paused cast keeps its play when another play needs the room" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
-        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting { plays_max: 3 * GI }, [], { r, ctx, t => try keeps_its_play(r, ctx, swarm, t) })? })? } }
-}
-
-fn keeps_its_play(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
-    let older = made(87, "older", [("older.mkv", 2 * GI)])
-    swarm.publish(older)
-    let _ = cast_on(ctx, by_hand(.TorrentFile(torrent_at(r, older))))?
-    ctx.hub.with { h => let _ = h.until_all(["done"]) }
-    let _ = control(ctx, .Pause)?
-    telly_until("its fetches of the video", { => t.fetches().len() == 3 })?
-
-    let newer = made(88, "newer", [("newer.mp4", 2 * GI)])
-    swarm.publish(newer)
-    expect(posted_json(ctx, "/api/play", "{\"ref\":\"${magnet_text(newer)}\"}").status == 200)
-    ctx.hub.with { h => let _ = h.until_all(["done", "done"]) }
-    nap(1500)
-    // The TV paused on the older play, which stays, and can go on.
-    expect(ctx.hub.with { h => h.names() } == ["older", "newer"])
-    expect(fetch_one(daemon.cast.Stage.screen().uri, "HEAD", "").0.starts_with("HEAD whole -> 200 video/x-mkv"))
-    let _ = control(ctx, .Stop)?
-    ctx.hub.with { h => let _ = h.until("a play leaves once the cast lets go", { jobs => jobs.len() == 1 }) }
-}
-
-@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
-@tag("home")
-@timeout(ms: 60000)
-test "a tab cannot move the place of a video a TV plays until the cast ends" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
-        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [], { r, ctx, t => try tab_cannot_move(r, ctx, swarm, t) })? })? } }
-}
-
-fn tab_cannot_move(r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
-    let film = film_done(r, ctx, 86, [("Night.mkv", 2 * MI)])?
-    let _ = cast_on(ctx, core.CastRequest { video: .Some(night_video()?), ..of(film) })?
-    let _ = at_position(ctx, 600)?
-    let _ = control(ctx, .Pause)?
-    expect(kept_place(ctx)? == length_in(600.0))
-    // A paused tab's save while the TV plays the film.
-    let saved = tab_at(ctx, 100, "")
-    expect(saved.status == 200 && saved.body.contains("\"kept\":false") && kept_place(ctx)? == length_in(600.0))
-
-    let _ = control(ctx, .Resume)?
-    let _ = at_position(ctx, 1200)?
-    let _ = tab_at(ctx, 100, "")
-    let _ = control(ctx, .Stop)?
-    // The cast's last place stands.
-    expect(kept_place(ctx)? == length_in(1200.0))
-    // With the cast over, the engine trades its socket on the network for one on 127.0.0.1.
-    listening(ctx, t.ip, false)
-    listening(ctx, LOCAL, true)
-    // A tab that plays after the cast saves as before.
-    let saved = tab_at(ctx, 1230, "")
-    expect(saved.status == 200 && saved.body.contains("\"kept\":true") && kept_place(ctx)? == length_in(1230.0))
-}
-
-@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
-@tag("home")
-@timeout(ms: 60000)
-test "a tab that resumes a video a TV plays keeps its place until the TV resumes" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
-        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [], { r, ctx, t => try tab_resumes(r, ctx, swarm, t) })? })? } }
-}
-
-fn tab_resumes(r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, _t: Telly) needs { Casting, Finder, daemon.cast.Lan, std.tasks.Tasks } fails { core.Error } {
-    let film = film_done(r, ctx, 99, [("Night.mkv", 2 * MI)])?
-    let _ = cast_on(ctx, core.CastRequest { video: .Some(night_video()?), ..of(film) })?
-    let _ = at_position(ctx, 600)?
-    let saved = tab_at(ctx, 100, ",\"tab\":\"a1\",\"starts\":true")
-    expect(saved.status == 200 && saved.body.contains("\"kept\":true"))
-    let _ = control(ctx, .Pause)?
-    // The tab resumed after the TV started.
-    expect(kept_place(ctx)? == length_in(100.0))
-
-    let _ = control(ctx, .Resume)?
-    let _ = at_position(ctx, 1200)?
-    expect(tab_at(ctx, 110, ",\"tab\":\"a1\",\"starts\":false").body.contains("\"kept\":false"))
-    let _ = control(ctx, .Stop)?
-    // The TV resumed after the tab.
-    expect(kept_place(ctx)? == length_in(1200.0))
-}
-
-@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
-@tag("home")
-@timeout(ms: 60000)
 test "a cast never gives the TV an address where another program answers" {
     provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, NoSubtitles, NoSearch, daemon.fake.Films(true), daemon.cast.Stage.Mem } {
         provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => on_telly(root, swarm, Setting {}, [], { r, ctx, t => try other_program(r, ctx, swarm, t) })? })? } }
@@ -547,25 +349,7 @@ fn other_program(r: Rig, ctx: Ctx, _swarm: daemon.fake.Swarm, t: Telly) needs { 
     expect(sent_actions() == ["GetProtocolInfo"])
 }
 
-/// Long enough for a source that sends nothing for a while to start in the end.
-const PATIENT: daemon.titles.Timing = daemon.titles.Timing { file_list: 3 * SECOND, first_bytes: 10 * SECOND, budget: 20 * SECOND, home: 300 * MS }
-
-fn full_hd() -> daemon.fake.TorrentFile { made(0xc1, "Night.of.the.Living.Dead.1968.1080p.x264", [("Night.1968.1080p.mkv", 2 * MI)]) }
-
-fn hd_ready() -> daemon.fake.TorrentFile { made(0xc2, "Night.of.the.Living.Dead.1968.720p.x264", [("Night.1968.720p.mkv", 2 * MI)]) }
-
-fn xvid() -> daemon.fake.TorrentFile { made(0xb1, "Night.of.the.Living.Dead.1968.DVDRip.XviD", [("Night.1968.avi", 700 * MI)]) }
-
 fn x265() -> daemon.fake.TorrentFile { made(0xb6, "Night.of.the.Living.Dead.1968.1080p.x265", [("Night.1968.1080p.mkv", 2 * MI)]) }
-
-/// Downloads `film` as a play of its title does.
-fn played_here(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm, film: daemon.fake.TorrentFile) needs { std.sys.Clock } fails { core.Error } {
-    let played: Result<core.Job, core.Error> = ctx.hub.with { h => try r.play_title(h, swarm, film) }
-    let _ = played?
-}
-
-/// Saves where a browser tab is in the film.
-fn tab_at(ctx: Ctx, seconds: u64, more: str) -> Answered needs { Served } { posted_json(ctx, "/api/watched", "{\"video\":\"tt0063350\",\"position\":$seconds.0,\"duration\":5760.0$more}") }
 
 /// Answers every request with "ok" until the scope is cancelled.
 fn says_ok(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {

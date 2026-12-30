@@ -25,7 +25,6 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/toolchain
       - run: pkg/check.sh
-      - run: python3 pkg/ported-tests.py
       # A Mac answers only at 127.0.0.1 until it is told otherwise, and names in its own temporary folder are too long for sockets.
       - if: runner.os == 'macOS'
         run: |

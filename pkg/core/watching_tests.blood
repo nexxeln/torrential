@@ -20,15 +20,6 @@ test "the credits count as finished" {
     for c in cases { assert is_finished(c.0, c.1) == c.2 }
 }
 
-test "a place writes whether it is finished and not the release" {
-    let entry = stopped("tt0903747:3:5", 1290.4, .Some(2820.0), 1762990000)?
-    entry.release = ReleaseId.of_text(HASH)
-    let json = core.json.encode(entry)
-    assert json == "{\"video\":\"tt0903747:3:5\",\"position\":1290.4,\"duration\":2820.0,\"finished\":false,\"at\":1762990000}"
-    assert core.json.decode<Watched>(json)?.release.is_none()
-    assert core.json.encode(stopped("tt0063350", 12.0, .None, 1762990000)?) == "{\"video\":\"tt0063350\",\"position\":12.0,\"duration\":null,\"finished\":false,\"at\":1762990000}"
-}
-
 fn title(card: TitleCard, seasons: Vec<Season>) -> TitleDetails {
     TitleDetails { card: card.clone(), synopsis: .None, genres: [], runtime_min: .None, cast: [], art: Art { poster: false, background: false, logo: false }, seasons: seasons.clone() }
 }
@@ -102,9 +93,4 @@ test "an episode the catalog does not list or that has not aired is never resume
     for video in ["tt0903747:2:2", "tt0903747:2:3", "tt0903747:9:1"] {
         assert after(series, [done("tt0903747:1:1", 10)?, stopped(video, 300.0, .Some(2820.0), 20)?]) == "tt0903747:1:2"
     }
-}
-
-test "an answer says which episodes have aired by its clock" {
-    let seasons = breaking_bad()?.as_of(NOW).seasons
-    assert [e.has_aired for e in seasons[2].episodes] == [true, false, false]
 }

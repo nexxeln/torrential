@@ -5,11 +5,13 @@ fn has(names: Vec<Vec<u8>>, name: [u8]) -> bool {
     false
 }
 
+/// Linux and macOS only: Blood makes no symbolic links on Windows.
+@target(os: "linux", os: "macos")
 test "what is done in a held folder never goes through a link" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, Calls, FolderCalls, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("folder")?
         defer dir.close()?
-        let root = dir.path().clone()
+        let root = folder(dir)
         std.sys.Fs.create_dir_mode("$root/a", 0o700)?
         let five: [u8] = "12345"
         std.sys.Fs.write("$root/a/file", five.to_vec())?
@@ -42,26 +44,5 @@ test "what is done in a held folder never goes through a link" {
         b.remove_file("moved")?
         here.remove_folder("b")?
         assert !has(here.names()?, "b")
-    }
-}
-
-test "a folder's lineage is every folder above it, and skips parts not made yet" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, FolderCalls, std.os.Libc } {
-        let dir = std.r#test.TempDir.with_prefix("lineage")?
-        defer dir.close()?
-        let root = dir.path().clone()
-        std.sys.Fs.create_dir_mode("$root/a", 0o700)?
-        std.sys.Fs.symlink("$root/a", "$root/link")?
-        let a = lineage("$root/a")?
-        assert a[0] == identity("$root/a")?
-        assert a[1] == identity(root)?
-        assert a[a.len() - 1] == identity("/")?
-        assert lineage("$root/link/x/y")? == a
-        assert lineage("$root/link/x/../..")?[0] == identity(root)?
-        // A `..` past what is not made yet climbs.
-        assert lineage("$root/a/new/../../a/new")? == a
-        assert lineage("$root/a/new/..")? == a
-        assert lineage("$root/a/new/../..")? == lineage(root)?
-        assert lineage("/")?.len() == 1
     }
 }

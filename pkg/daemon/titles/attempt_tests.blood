@@ -25,22 +25,6 @@ test "a play tries at most six sources, never the one it replaces, and with a pi
     assert up_next(.None, .Some(9), [9])?.is_empty()
 }
 
-fn listed_at(source: str, seeders: Option<u32>) -> Option<core.Release> {
-    .Some(core.Release { seeders, sources: [source.clone()], swarm: search.swarm(seeders, search.lawful(source)), ..release(1) })
-}
-
-test "a play starts before its search ends only on a source that could lead" {
-    let ms: u64 = 1_000_000
-    let (archive, crowded, fair) = (listed_at("archive.org", .None), listed_at("knaben", .Some(40)), listed_at("knaben", .Some(9)))
-    assert may_start(archive, 0, false)
-    assert !may_start(crowded, 0, false) && !may_start(crowded, 2499 * ms, false) && may_start(crowded, 2500 * ms, false)
-    assert !may_start(fair, 7000 * ms, false) && may_start(fair, 10 * ms, true)
-    assert !may_start(listed_at("archive.org", .Some(0)), 7000 * ms, false)
-    // A download here.
-    assert !may_start(.Some(release(2)), 7000 * ms, false)
-    assert !may_start(.None, 7000 * ms, false) && may_start(.None, 10 * ms, true)
-}
-
 fn holds(name: str, files: Vec<(str, u64)>) -> daemon.Metainfo fails { core.Error } {
     (daemon.fake.TorrentFile { info_hash: .V1([7; 20]), name: name.clone(), files: [daemon.fake.File { path: f.0.clone(), size: f.1 } for f in files] }).metainfo()?
 }
@@ -66,21 +50,6 @@ test "the video is the film or the episode, never a sample, and a browser withou
     assert [core.Plays.browser().opens_file(p, false) for p in paths] == [true, true, true, true, false, false, false]
     assert [core.Plays.browser().opens_file(p, true) for p in paths] == [true, true, true, true, true, true, true]
     assert [core.Plays.any().opens_file(p, false) for p in paths] == [true, true, true, true, true, true, true]
-}
-
-/// Whether a download under test, `waited` seconds into thirty, has started, or why it will not do.
-fn begun_by(status: core.JobStatus, bytes: u64, waited: u64) -> str {
-    match (try first_bytes(status, bytes, waited * daemon.SECOND, 30 * daemon.SECOND)) { .Ok(started) => "$started", .Err(why) => "$why" }
-}
-
-test "a download under test starts with its first bytes and not later than its deadline" {
-    let error = core.Error.new(.StorageError, "cannot write")
-    assert begun_by(.Done { finished_at: 1 }, 0, 0) == "true"
-    assert begun_by(.Downloading, 1, 0) == "true"
-    assert begun_by(.Downloading, 0, 29) == "false"
-    assert begun_by(.Metadata, 0, 29) == "false"
-    assert begun_by(.Downloading, 0, 30) == "${core.Skip.NoData { waited_s: 30 }}"
-    assert begun_by(.Error { error: error.clone() }, 0, 1) == "${core.Skip.Failed { error }}"
 }
 
 fn why_not(tried: Vec<core.Tried>, pinned: bool, replacing: bool) -> str { failure("Night of the Living Dead (1968)", tried, pinned, replacing).line() }

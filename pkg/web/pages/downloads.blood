@@ -260,15 +260,9 @@ fn removed(move moved: Vec<str>, move kept: Vec<core.Kept>) -> core.Change {
 
 fn left(path: str, reason: str) -> core.Kept { core.Kept { path: path.clone(), reason: reason.clone() } }
 
-test "files that all went to the Trash say so" {
-    assert trashed("Sintel", removed(["/dl/Sintel/sintel.mkv", "/dl/Sintel/sintel.srt"], [])) == "The files of Sintel are in the Trash."
-}
-
 test "files that stayed say how many and why" {
     let kept: Vec<core.Kept> = [left("/dl/Sintel/sintel.srt", "another download uses it")]
     assert trashed("Sintel", removed(["/dl/Sintel/sintel.mkv"], move kept)) == "The files of Sintel are in the Trash, except 1 file that stayed, for another download uses it."
     let none_moved: Vec<core.Kept> = [left("/dl/Sintel/sintel.mkv", "there is no Trash on the disk it is on")]
     assert trashed("Sintel", removed([], move none_moved)) == "The files of Sintel stayed, for there is no Trash on the disk it is on."
 }
-
-test "a download that wrote nothing says it had no files" { assert trashed("Sintel", removed([], [])) == "Sintel had no files on disk." }

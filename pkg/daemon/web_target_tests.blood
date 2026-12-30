@@ -6,7 +6,7 @@ test "a page cannot name a file on this machine" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("named")?
         defer dir.close()?
-        let path = "${dir.path()}/film.torrent"
+        let path = "${host.folder(dir)}/film.torrent"
         std.sys.Fs.write(path, std.bytes.of_str("d4:infod4:name1:aee"))?
         assert refused(path).code == core.ErrorCode.InvalidRef
         assert target("9b5212")? == .Prefix("9b5212")

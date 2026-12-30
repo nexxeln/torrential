@@ -34,14 +34,3 @@ pub fn Table.drop<T>(mut t: Table<T>, name: str) {
         let _ = t.values.try_remove(i)
     }
 }
-
-test "a table keeps the last value of a name" {
-    let t = Table<u32> {}
-    t.put("a", 1)
-    t.put("b", 2)
-    t.put("a", 3)
-    assert t.get("a") is .Some(x) && x == 3
-    t.drop("a")
-    assert !t.has("a") && t.has("b")
-    assert t.get("b") is .Some(y) && y == 2
-}

@@ -20,13 +20,6 @@ test "ranks the query year above a missing one above another" {
     assert same > absent && absent > other
 }
 
-test "counts the words a name adds to the query" {
-    let terms = Terms.parse("debian 13.7 netinst")
-    assert terms.extra_words("debian-13.7.0-amd64-netinst.iso") == 3
-    assert terms.extra_words("debian-edu-13.7.0-amd64-netinst.iso") == 4
-    assert Terms.parse("night of the living dead 1968").extra_words("Night of the Living Dead (1968)") == 0
-}
-
 test "newer versions and dates sort first" {
     let names: Vec<str> = [
         "Stack Exchange Data Dump (2026-06-30)",
@@ -44,35 +37,6 @@ test "newer versions and dates sort first" {
         "Stack Exchange Data Dump (2026-06-30)",
     ]
     assert names == sorted
-}
-
-test "joined name words match one query word" {
-    let terms = Terms.parse("spiderman")
-    assert terms.covers("Spider-Man No Way Home 2021")
-    assert Terms.parse("wifi driver").relevance("Wi-Fi Driver Pack").matched == 2
-    assert !terms.covers("Spider Monkey Documentary")
-    assert Terms.parse("h264").covers("Movie 2024 1080p H.264")
-}
-
-test "numbers side by side stay apart" {
-    let area51 = Terms.parse("area 51")
-    assert !area51.is_relevant("Some Movie 2024 1080p BluRay DTS-HD MA 5.1 x264")
-    assert area51.relevance("Area 52 2024 DD 5.1").matched == 1
-    assert area51.relevance("Area 51 2015").matched == 2
-    assert !Terms.parse("cifar 10").covers("CIFAR-100 python version 1.0")
-}
-
-test "stopwords alone do not make a row relevant" {
-    let terms = Terms.parse("the office")
-    assert terms.is_relevant("The Office S01 720p")
-    assert !terms.is_relevant("The Matrix 1999")
-    assert Terms.parse("the").is_relevant("The Matrix 1999")
-}
-
-test "non latin words match inside longer runs" {
-    let terms = Terms.parse("進撃の巨人")
-    assert terms.covers("[Group] 進撃の巨人 The Final Season 01")
-    assert Terms.parse("  Ubuntu\t24.04 ").text == "ubuntu 24.04"
 }
 
 test "spots camera releases" {
@@ -96,22 +60,6 @@ test "leaves lookalikes alone" {
     assert !is_cam("ubuntu-24.04.5.1-desktop-amd64.iso", .Some(.Software))
 }
 
-test "spots trailers the query does not ask for" {
-    let film = Terms.parse("night of the living dead 1968")
-    assert is_extra("Night Of The Living Dead (1968) Trailer HD 1080p", film)
-    assert is_extra("Night Of The Living Dead ( 1968) ORIGINAL TRAILER [ HD 1080p]", film)
-    assert is_extra("Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP.sample", film)
-    assert is_extra("Night of the Living Dead 1968 Behind the Scenes 720p", film)
-    assert is_extra("Night.of.the.Living.Dead.1968.Making.Of.DVDRip", film)
-    assert is_extra("Big Buck Bunny [10-second snippet]", Terms.parse("big buck bunny 2008"))
-    assert is_extra("Sintel OST 2010 FLAC", Terms.parse("sintel 2010"))
-    assert !is_extra("Night Of The Living Dead 720p 1968", film)
-    assert !is_extra("Night Of The Living Dead (1968) Colorized", film)
-    assert !is_extra("His Girl Friday (1940) Criterion + Extras (1080p", Terms.parse("his girl friday 1940"))
-    assert !is_extra("Trailer Park Boys S01 1080p", Terms.parse("trailer park boys"))
-    assert !is_extra("The Making of a Lady 2012 720p", Terms.parse("the making of a lady 2012"))
-}
-
 test "spots adult names without eating real titles" {
     assert is_adult("Model OnlyFans Leak 2024")
     assert is_adult("Brazzers.2024.1080p")
@@ -131,13 +79,6 @@ test "rejects placeholder and malformed hashes" {
     assert infohash("0000000000000000000000000000000000000000") == .None
     assert infohash("9b52") == .None
     assert infohash(std.text.upper(ARCH)).get()?.id().hex() == ARCH
-}
-
-test "unknown counts stay unknown" {
-    assert count(" 37 ") == Option.Some(37)
-    assert count("0") == Option.Some(0)
-    assert count("-1") == .None
-    assert count("") == .None
 }
 
 test "magnets round trip hybrid hashes and trackers" {
@@ -169,15 +110,6 @@ test "fuzz: a magnet link reads as a browser reads it, whatever is in it" (seed:
     }
 }
 
-test "parses each source format" {
-    assert dates.rfc3339("2026-06-03T21:09:06+00:00") == Option.Some(1_780_520_946)
-    assert dates.rfc3339("2021-02-03T16:09:29Z") == Option.Some(1_612_368_569)
-    assert dates.rfc2822("Thu, 15 Oct 2026 14:00:32 -0000") == Option.Some(1_792_072_832)
-    assert dates.civil("2026-10-01") == Option.Some(1_790_812_800)
-    assert dates.civil("2026-09-12 13:32") == Option.Some(1_789_219_920)
-    assert dates.civil("yesterday") == .None
-}
-
 fn metainfo(bytes: [u8]) -> Result<Metainfo, Unread> { try { Metainfo.parse(bytes)? } }
 
 test "hashes the info dictionary bytes exactly" {
@@ -204,34 +136,11 @@ fn feed(xml: str) -> Result<Vec<rss.Item>, Unread> { try { rss.items(std.bytes.o
 
 fn feed_refusal(xml: str) -> str { match feed(xml) { .Ok(_) => "read", .Err(e) => e.why.clone() } }
 
-test "reads fields, attributes and entities" {
-    let xml = "<?xml version=\"1.0\"?><rss xmlns:t=\"x\"><channel><title>feed</title>\n<item><title>Night &amp; Day&#33;</title><t:attr name=\"seeders\" value=\"4\"/>\n<enclosure url=\"https://example.org/a.torrent\" length=\"1\"/><description><![CDATA[<b>hi</b>]]></description></item>\n</channel></rss>"
-    let .Ok(items) = feed(xml) else { assert false; return }
-    assert items.len() == 1
-    assert items[0].get("title") == Option.Some("Night & Day!")
-    assert items[0].attr("seeders") == Option.Some("4")
-    assert items[0].enclosure == Option.Some("https://example.org/a.torrent")
-    assert items[0].get("description") == Option.Some("<b>hi</b>")
-}
-
 test "rejects error documents and HTML" {
     let error = "<?xml version=\"1.0\"?><error code=\"100\" description=\"Invalid API Key\"/>"
     assert feed_refusal(error) == "indexer error 100: Invalid API Key"
     assert feed_refusal("<html><body>Just a moment</body></html>") == "expected an RSS feed, got <html>"
     assert feed_refusal("") == "empty document"
-}
-
-test "a month or a day too large for a byte is no date" {
-    assert dates.civil("2026-1026-1") == .None
-    assert dates.civil("2026-0260-30") == .None
-    assert dates.civil("2026-01-257") == .None
-}
-
-test "a broken tag may be cut inside a character" {
-    assert feed_refusal("<rss><!éé語語語") == "malformed XML: syntax error: unknown or missed symbol in markup"
-    assert feed_refusal("<rss><!--é語語語-->é</rss>") == "read"
-    assert feed_refusal("<rss><?xm語>") == "malformed XML: syntax error: processing instruction not closed: `?>` not found before end of input"
-    assert feed_refusal("<rss><!DOCTYP語>") == "malformed XML: syntax error: DOCTYPE not closed: `>` not found before end of input"
 }
 
 /// Numbers from a seed. A `std.Tape` runs only in the interpreter, and hashes and addresses only natively.

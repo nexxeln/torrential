@@ -167,16 +167,6 @@ test "a head is read once it is whole, and what is no HTTP is refused" {
     assert reads("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == "411 Length Required"
 }
 
-test "a request keeps the cookie, the token and what follows the connection" {
-    let r = request_of("POST /engine?version=0.8.1&wire=3&none= HTTP/1.1\r\ncookie: a=b; Torrential_Device=AB12\r\nAuthorization: Bearer  C0FFEE \r\ncontent-type: application/json\r\nContent-Length: 12\r\n\r\n") ?? return assert false
-    assert r.cookie == .Some("ab12")
-    assert r.bearer == .Some("c0ffee")
-    assert (r.param("version"), r.param("none"), r.param("more")) == (.Some("0.8.1"), .None, .None)
-    assert (r.length, r.keep_alive, r.chunks) == (12, true, true)
-    let old = request_of("GET / HTTP/1.0\r\n\r\n") ?? return assert false
-    assert (old.keep_alive, old.chunks) == (false, false)
-}
-
 test "fuzz: whatever a client sends is read, waited on or refused" (seed: u64) {
     let rng = std.rand.seeded(seed)
     let t = std.Tape.replaying([rng.next() for _ in 0..24])

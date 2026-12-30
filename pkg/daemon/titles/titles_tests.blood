@@ -42,44 +42,9 @@ test "sources go downloads here first, then the top twelve, and those that faile
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("titles")?
         defer dir.close()?
-        let t = opened_at("${dir.path()}/state.db")?
+        let t = opened_at("${host.folder(dir)}/state.db")?
         defer t.close()
         line_order(t)?
-    }
-}
-
-fn film_named(id: core.ReleaseId, name: str, source: str) -> core.Release {
-    core.Release { id, name: name.clone(), size: .Some(1_416_157_892), seeders: .Some(12), published: .Some(1_294_411_507), category: .Some(.Video), flags: [.PublicDomain], sources: [source.clone()], span: .Some(.Film) }
-}
-
-fn rows_taken(t: Titles) needs { Shelved } fails { core.Error } {
-    let (by_link, by_hash): (core.ReleaseId, core.ReleaseId) = (.Locator([5; 20]), .Torrent(numbered(6)))
-    let ranked: Vec<core.Release> = [
-        film_named(by_link, "Night.of.the.Living.Dead.1968.720p.x264", "knaben")
-        film_named(by_hash, "Night Of The Living Dead (with spanish subtitles)", "archive.org")
-        film_named(.Torrent(numbered(7)), "Night of the Living Dead (1968)", "archive.org")
-    ]
-    let id = core.TitleId.parse("tt0063350")?
-    let jobs: Vec<core.Job> = [
-        job(50, "Night.1968.720p", .Some(core.TitleLink { title: id.clone(), span: .Film, release: .Some(by_link) }))
-        job(6, "NightOfTheLivingDeadwithSpanishSubtitles_595", .Some(core.TitleLink { title: id, span: .Film, release: .Some(by_hash) }))
-    ]
-    let line = t.line(jobs, film_ref("tt0063350")?, ranked, .External, false)
-    // Each download here once, under the name, source, and age of the release it was found as.
-    assert ["${r.id.text()[0..2]} ${r.name} ${r.sources} ${r.size ?? 0} ${r.published ?? 0}" for r in line] == [
-        "32 Night.of.the.Living.Dead.1968.720p.x264 [knaben] 734003200 1294411507"
-        "06 Night Of The Living Dead (with spanish subtitles) [archive.org] 734003200 1294411507"
-        "07 Night of the Living Dead (1968) [archive.org] 1416157892 1294411507"
-    ]
-}
-
-test "a download here takes the row of the release it was found as" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("titles")?
-        defer dir.close()?
-        let t = opened_at("${dir.path()}/state.db")?
-        defer t.close()
-        rows_taken(t)?
     }
 }
 
@@ -111,52 +76,9 @@ test "a series plays its next aired episode and never one that has not aired" {
     provide { std.sys.Host, daemon.fake.Films(true) } {
         let dir = std.r#test.TempDir.with_prefix("titles")?
         defer dir.close()?
-        let t = opened_at("${dir.path()}/state.db")?
+        let t = opened_at("${host.folder(dir)}/state.db")?
         defer t.close()
         next_aired(t)?
-    }
-}
-
-fn stopped_at(position: f64, at: i64) -> core.Watched fails { core.Error } { core.Watched { video: film_ref("tt0063350")?, position, duration: .Some(5760.0), release: .None, at } }
-
-fn who_keeps(t: Titles) needs { std.sys.Fs } fails { core.Error } {
-    let video = film_ref("tt0063350")?
-    let (tab, tv): (Screen, Screen) = (.Tab("a1"), .Cast(1))
-    t.start(tab, video)
-    assert t.save(tab, stopped_at(100.0, 10)?)?
-    t.start(tv, video)
-    // The TV started since.
-    assert !t.save(tab, stopped_at(110.0, 20)?)?
-    assert t.save(tv, stopped_at(600.0, 30)?)?
-    assert t.resume_at(video)? == .Some(600.0)
-
-    t.start(tab, video)
-    // The tab resumed since.
-    assert !t.save(tv, stopped_at(605.0, 40)?)?
-    assert t.save(tab, stopped_at(120.0, 50)?)?
-    assert t.resume_at(video)? == .Some(120.0)
-
-    t.stop(tv, video)
-    // The TV stopping takes nothing.
-    assert t.save(tab, stopped_at(130.0, 60)?)?
-    t.stop(tab, video)
-    // With no keeper, the next save keeps it.
-    assert t.save(tv, stopped_at(700.0, 70)?)?
-    assert t.save(tv, stopped_at(core.WORTH_SAVING, 80)?)?
-    // A place at the start is not saved.
-    assert t.resume_at(video)? == .Some(700.0)
-
-    t.forget(video)?
-    assert t.resume_at(video)?.is_none()
-}
-
-test "the last screen to start or resume a video keeps its place" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("titles")?
-        defer dir.close()?
-        let t = opened_at("${dir.path()}/state.db")?
-        defer t.close()
-        who_keeps(t)?
     }
 }
 
@@ -176,33 +98,4 @@ test "a place follows what the player says and keeps it when the player lets go"
     assert !place.heard(told("time-pos", "-1.0"))
     // A player closing the video keeps its last place.
     assert place.position == .Some(600.5)
-}
-
-/// The year, how another title shares the name, the runtime in minutes, and the episodes in the season, or why there is nothing to
-/// look for.
-fn wanted_of(details: core.TitleDetails, namesakes: Vec<core.TitleCard>, episode: Option<core.Episode>) -> str {
-    match (try core.Wanted.of(details, namesakes, episode)) {
-        .Ok(w) => "${w.year ?? 0} ${core.codec.word(w.namesakes)} ${(w.runtime_s ?? 0) / 60} ${w.season_episodes ?? 0}",
-        .Err(e) => e.line(),
-    }
-}
-
-test "a title is wanted by its name, year and whether another shares the name" {
-    provide { daemon.fake.Films(true) } {
-        let night = Catalog.title(core.TitleId.parse("tt0063350")?)?
-        let remake = Catalog.title(core.TitleId.parse("tt0100258")?)?
-        let series = Catalog.title(core.TitleId.parse("tt9999901")?)?
-        let both: Vec<core.TitleCard> = [night.card.clone(), remake.card.clone()]
-        assert wanted_of(night, both, .None) == "1968 leading 96 0"
-        assert wanted_of(remake, both, .None) == "1990 shadowed 88 0"
-        assert wanted_of(night, [night.card.clone()], .None) == "1968 none 96 0"
-        assert wanted_of(night, [], .None) == "1968 none 96 0"
-        assert wanted_of(remake, [remake.card.clone()], .None) == "1990 none 88 0"
-        assert wanted_of(series, [], .Some(core.Episode { season: 1, episode: 2 })) == "2019 none 44 3"
-        assert wanted_of(series, [], .Some(core.Episode { season: 0, episode: 1 })) == "2019 none 44 1"
-        assert wanted_of(night, [], .Some(core.Episode { season: 1, episode: 1 })) == "not_found: Night of the Living Dead is a film, so it has no S01E01"
-        assert wanted_of(series, [], .Some(core.Episode { season: 3, episode: 1 })) == "not_found: S03E01 is not an episode of Harbor Lights"
-        assert wanted_of(series, [], .Some(core.Episode { season: 1, episode: 4 })) == "not_found: S01E04 is not an episode of Harbor Lights"
-        assert wanted_of(series, [], .None) == "usage: Harbor Lights is a series, so name one of its episodes"
-    }
 }

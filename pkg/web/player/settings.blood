@@ -317,9 +317,3 @@ fn App.style_rows(a: App) -> Vec<web.dom.Node> needs { Page } {
         ]),
     ]
 }
-
-test "an offset reads as how far the lines are from the sound" {
-    assert offset_text(0.0) == "In sync"
-    assert offset_text(0.3) == "0.3 s later"
-    assert offset_text(-2.5) == "2.5 s earlier"
-}

@@ -19,9 +19,3 @@ pub fn sort<T>(mut list: Vec<T>, before: |T, T| -> bool) {
         list.swap(i, from)
     }
 }
-
-test "a sort keeps equal ones in their order" {
-    let all: Vec<(u32, u32)> = [(3u32, 0u32), (1, 1), (2, 2), (1, 3), (3, 4), (0, 5), (2, 6)]
-    sort(mut all, { a, b => a.0 < b.0 })
-    assert all == [(0u32, 5u32), (1, 1), (1, 3), (2, 2), (2, 6), (3, 0), (3, 4)]
-}

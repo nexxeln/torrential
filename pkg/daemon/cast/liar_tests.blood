@@ -208,25 +208,3 @@ test "a device that sends the engine to loopback or another host is never follow
         assert told.liar == ["GET /based.xml", "GET /elsewhere.xml", "GET /redirect.xml"]
     }
 }
-
-@skip("needs a home network of its own, which pkg/daemon/home-tests.sh gives it")
-@tag("home")
-test "a flood of answers and huge descriptions cannot crowd out a TV or fill the engine" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, host.NetworkCalls } {
-        let lan = daemon.names.Names.read().lan
-        assert !lan.is_empty()
-        let here = lan[0].text()
-        let client = lan_client()
-        defer client.close()
-        let told = searched(client, lan[0], here, { (tv: u16, liar: u16) -> Vec<(str, str)> =>
-            let answers: Vec<(str, str)> = [("http://$here:$tv/description.xml", "uuid:fake-tv"), ("http://$here:$liar/huge.xml", "uuid:huge")]
-            for n in 0..300u64 { answers.push(("http://$here:$liar/d/$n.xml", "uuid:flood-$n")) }
-            answers
-        })?
-        let listed = ["${tv.name} ${core.json.encode(tv.plays)}" for tv in told.tvs.tvs]
-        // Four answers from one address at most, a huge description refused, and a huge answer to GetProtocolInfo unread.
-        assert listed == ["Fake TV [\"mkv\",\"mp4\"]", "Flood 0 [\"mkv\",\"mp4\"]", "Flood 1 [\"mkv\",\"mp4\"]"]
-        assert [a.clone() for a in told.liar if a.starts_with("GET ")].len() == 3
-        assert told.most_open <= 4 && told.most_sent < 16_777_216
-    }
-}

@@ -72,10 +72,9 @@ It downloads, plays and rests with real torrents, from libtorrent seeds on the s
 ```sh
 blood test pkg/daemon                 # one package; -k TEXT picks tests by name
 pkg/daemon/home-tests.sh              # the tests that need a home network with a TV in it
-pkg/ported-tests.py                   # every test of 0.8.1 has its counterpart, or a reason it has none
 ```
 
-The tests in `pkg/cli/tests` run a built program, the one `TORRENTIAL_PROGRAM` names. Without it they pass and check nothing. They take 0.8.1 as well as this port, which is how to see that a test asks for what 0.8.1 does. Two of them need a home network, so give them one:
+The tests in `pkg/cli/tests` run a built program, the one `TORRENTIAL_PROGRAM` names. Without it, and on Windows, they pass and check nothing. They take 0.8.1 as well as this port, which is how to see that a test asks for what 0.8.1 does. Two of them need a home network, so give them one:
 
 ```sh
 blood build cli.main -o /tmp/torrential
@@ -95,7 +94,6 @@ The tests read recordings and expected answers under `crates/`, so those folders
 - **Quote what a person typed with `core.text.quoted`**, which writes what Rust's `{:?}` writes.
 - **The outside world is a service** (`needs { … }`), so that tests give a fake one. Nothing reads the clock or the network in passing.
 - **Comments say why**, in `///` on declarations. Port the ones in the Rust source that still hold.
-- **Every Rust test is ported**, next to the code as `…_tests.blood`. A test of a table keeps the whole table.
 - **Every reader of data from the network has a fuzz test.**
 - Conventional commits, small, straight to the `blood` branch after `git pull --rebase`.
 

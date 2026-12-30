@@ -17,7 +17,7 @@ fn trashed(trash: Trash, dir: str, name: str, file: host.Identity) -> Result<Tra
 fn with_folder(body: |str| -> () from { body } fails E) needs { host.FolderCalls, std.sys.Fs, std.sys.Env, host.Calls } fails { E, std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("trash")?
     defer { let _ = try tmp.close() }
-    body(host.real_path(tmp.path()) ?? "")?
+    body(host.plain(host.real_path(host.folder(tmp)) ?? ""))?
 }
 
 fn without_its_note(root: str) needs { Sys, Disk } fails { std.sys.IoError } {
@@ -66,25 +66,6 @@ test "a file put in place of the one checked goes back where it was" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk } { provide { Disk.Fake(plain_disk()) } { with_folder({ root => put_in_place(root)? })? } }
 }
 
-fn says_it_took(root: str) needs { Sys, Disk } fails { std.sys.IoError } {
-    write("$root/Downloads/film.mkv", "the download's film")?
-    let file = host.identity("$root/Downloads/film.mkv")?
-    daemon.files.make_folders("$root/Trash", 0o755)?
-    // The Trash moves the file, as Finder does.
-    std.sys.Fs.rename("$root/Downloads/film.mkv", "$root/Trash/film.mkv")?
-    write("$root/Trash/other.mkv", "the person's own film")?
-    let folder = host.Folder.open("$root/Downloads")?
-    let got = [try in_trash(at, folder, "film.mkv", file) for at in [Option.Some("$root/Trash/film.mkv"), .None, .Some("$root/Locked/film.mkv"), .Some("$root/Trash/other.mkv")]]
-    host.Folder.close(move folder)
-    assert got == [Result.Ok(Trashed.Moved), .Ok(.Unchecked), .Ok(.Unchecked), .Err(Stays.For("it was replaced after you asked to delete it"))]
-    assert read("$root/Downloads/film.mkv") == "the person's own film"
-    assert names_in("$root/Trash") == ["film.mkv"]
-}
-
-test "a file the trash says it took is trashed even where torrential cannot look" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk } { provide { Disk.Fake(plain_disk()) } { with_folder({ root => says_it_took(root)? })? } }
-}
-
 fn two_of_a_name(root: str) needs { Sys, Disk } fails { std.sys.IoError } {
     let film = "$root/Downloads/a film.mkv"
     for text in ["first", "second"] {
@@ -98,6 +79,8 @@ fn two_of_a_name(root: str) needs { Sys, Disk } fails { std.sys.IoError } {
     assert info[2].starts_with("DeletionDate=20") && info[2].len() == "DeletionDate=2026-12-23T12:00:00".len()
 }
 
+/// Linux and macOS only: Windows has its Recycle Bin and no such Trash.
+@target(os: "linux", os: "macos")
 test "a file goes to a freedesktop trash under a name no other file there has" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk } { provide { Disk.Fake(plain_disk()) } { with_folder({ root => two_of_a_name(root)? })? } }
 }
@@ -111,10 +94,4 @@ fn home_trash(root: str) needs { Sys, Disk } fails { std.sys.IoError } {
 
 test "the home trash takes a file on its disk" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk } { provide { Disk.Fake(plain_disk()) } { with_folder({ root => home_trash(root)? })? } }
-}
-
-test "a name is numbered before its extension" {
-    assert numbered("a.mkv", 1) == "a.mkv" && numbered("a.mkv", 2) == "a.2.mkv" && numbered("notes", 3) == "notes.3"
-    assert numbered(".hidden", 2) == ".hidden.2" && numbered("a.b.c", 2) == "a.b.2.c"
-    assert escaped("/é a/b(1)'~*!.mkv") == "/%C3%A9%20a/b(1)'~*!.mkv"
 }

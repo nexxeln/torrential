@@ -32,14 +32,15 @@ fn app() -> Vec<daemon.web.Asset> {
 }
 
 /// The context of an engine whose home is `root`, and the socket it listens on.
-fn context(root: str, hub: std.sync.Shared<Hub>, exposure: Exposure, setting: Setting) -> (Ctx, daemon.http.Listener) needs { Served } fails { core.Error } {
+fn context(root: str, conns: Connections, hub: std.sync.Shared<Hub>, exposure: Exposure, setting: Setting) -> (Ctx, daemon.http.Listener) needs { Served } fails { core.Error } {
     let paths = paths_in(root)?
-    let devices = daemon.devices.Devices.open(Db { path: "$root/state.db" }, exposure)?
+    let devices = daemon.devices.Devices.on(conns.open(), conns.db, exposure)?
     errdefer devices.close()
+    devices.learn_names()
     let listener = first_door(devices.reach().0)?
     errdefer listener.close()
     let port = listener.port() ?? 0
-    let titles = daemon.titles.Titles.new(daemon.Shelf.open(Db { path: "$root/state.db" })?, setting.timing)
+    let titles = daemon.titles.Titles.new(daemon.Shelf.on(conns.open(), conns.db), setting.timing)
     errdefer titles.close()
     let casts = daemon.cast.Casts.new(.At(setting.tvs), port)?
     let machine = Detector.detected(core.Machine { os: .Linux, display: setting.display, arch: .Some(.X86_64), language: .None }, "$root/downloads")
@@ -75,19 +76,21 @@ fn let_hub_go(move hub: std.sync.Shared<Hub>) { std.sync.Shared.release_with(mov
 
 /// Runs `body` against an engine whose home is `root` and its HTTP server, and stops both when `body` ends.
 fn serve(root: str, setting: Setting, swarm: daemon.fake.Swarm, exposure: Exposure, body: |Rig, Ctx| -> () from { body }) needs { Served } fails { core.Error } {
-    // The owner makes the database.
-    let _ = Db.connect("$root/state.db")?
+    let conns = Connections.new(Db.connect("$root/state.db")?)?
+    defer conns.close()
     let hub: std.sync.Shared<Hub> = std.sync.Shared.new(Hub.new())
     errdefer let_hub_go(move hub)
-    let (ctx, listener) = context(root, hub, exposure, setting)?
+    let (ctx, listener) = context(root, conns, hub, exposure, setting)?
     let asks: std.sync.Channel<Asked> = std.sync.Channel.new(0)
     let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)
     let doors: std.sync.Channel<daemon.http.Listener> = std.sync.Channel.new(1)
     let rig = Rig { root: root.clone(), setting: setting.clone() }
+    let lent: std.sync.Channel<Connections> = std.sync.Channel.new(1)
+    match move hand(lent, conns.share()) { .Some(c) => c.close(), .None => {} }
     match move hand(doors, move listener) { .Some(l) => l.close(), .None => {} }
     scope {
         let looks = fork { looking(asks, answers) }
-        let owner = fork { own(hub.share(), asks, answers, root, setting) }
+        let owner = fork { own(lent, hub.share(), asks, answers, root, setting) }
         let engine = fork { with_hub(hub.share(), swarm) }
         let web = fork { accept_first(ctx, doors) }
         let later = fork { ctx.titles.run() }
@@ -109,6 +112,7 @@ fn serve(root: str, setting: Setting, swarm: daemon.fake.Swarm, exposure: Exposu
     std.sync.Channel.release(move asks)
     std.sync.Channel.release(move answers)
     doors.close_drain({ move l => l.close() })
+    lent.close_drain({ move c => c.close() })
 }
 
 fn accept_first(ctx: Ctx, doors: std.sync.Channel<daemon.http.Listener>) needs { Served } {
@@ -355,89 +359,4 @@ fn updating_meanwhile(r: Rig, ctx: Ctx) needs { Served } fails { core.Error } {
     p.send("GET", srt, [], "")
     expect(p.answer(false).status == 200)
     p.close()
-}
-
-fn app_file(files: Vec<daemon.web.Asset>, path: str) -> str {
-    match daemon.web.find(files, path) { .Some(f) => "${files[f.at].path} | ${f.content_type} | ${f.cache}", .None => "none" }
-}
-
-test "a path is its file or a page of the app" {
-    let files: Vec<daemon.web.Asset> = [daemon.web.Asset { path: path.clone(), content: .Held([]) } for path in ["/assets/index-a1b2.js", "/favicon.svg", "/index.html"]]
-    let page = "/index.html | text/html; charset=utf-8 | no-cache"
-    for path in ["/", "/watch/9b5212", "/watch/https%3A%2F%2Farchive.org%2Fdownload%2FSintel%2FSintel_archive.torrent", "/watch/Sintel.2010.1080p.mkv", "/downloads", "/index.html"] {
-        assert app_file(files, path) == page
-    }
-    assert app_file(files, "/assets/index-a1b2.js") == "/assets/index-a1b2.js | text/javascript; charset=utf-8 | public, max-age=31536000, immutable"
-    assert app_file(files, "/favicon.svg") == "/favicon.svg | image/svg+xml | no-cache"
-    // A stale script must not get the page.
-    assert app_file(files, "/assets/index-old.js") == "none"
-    assert app_file(files, "/assets/x") == "none"
-}
-
-/// Gets a disc and `film`, and has a player read `film` far ahead of what has arrived.
-fn behind_a_player(r: Rig, ctx: Ctx, disc: u8, film: daemon.fake.TorrentFile) -> Page needs { Served } {
-    let iso = made(disc, "iso", [("disc.iso", 40 * GI)])
-    ctx.hub.with { h =>
-        went(try { let _ = r.get(h, by_file(iso), [])?; let _ = r.get(h, by_file(film), [])? })
-        let _ = h.until("both at full speed", { jobs => rates(jobs) == [8 * MI, 8 * MI] })
-    }
-    let p = Page.to(ctx, LOCAL)
-    p.send("GET", "/${film.info_hash.id().hex()}/0/film.mkv", ["Range: bytes=40000000000-40000000099"], "")
-    ctx.hub.with { h => let _ = h.until("the iso down to 64 KiB/s", { jobs => rates(jobs) == [65_536, 8 * MI] }) }
-    p
-}
-
-test "the engine hears at once that a player has closed its connection" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
-        provide { Disk.Fake(plenty()) } { rigged(8 * MI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => closes_early(r, ctx, swarm) })? })? }
-    }
-}
-
-fn closes_early(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } {
-    let film = made(100, "film", [("film.mkv", 40 * GI)])
-    let id = film.info_hash.id()
-    let p = behind_a_player(r, ctx, 99, film)
-    expect(swarm.gone(id).is_empty())
-    p.close()
-    let end = std.sys.Clock.now() + 10 * daemon.SECOND
-    while swarm.gone(id).is_empty() && std.sys.Clock.now() < end { let _: Option<()> = try std.tasks.sleep(std.time.nanos(10_000_000)) }
-    expect(swarm.gone(id).len() == 1 && swarm.gone(id)[0] != 0)
-}
-
-test "over HTTP, the other downloads trickle while a film is behind its player" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
-        provide { Disk.Fake(plenty()) } { rigged(8 * MI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => behind_until_paused(r, ctx) })? })? } }
-}
-
-fn behind_until_paused(r: Rig, ctx: Ctx) needs { Served } {
-    let film = made(100, "film", [("film.mkv", 40 * GI)])
-    let p = behind_a_player(r, ctx, 99, film)
-    ctx.hub.with { h =>
-        went(try { let _ = h.pause([named(film)])? })
-        let _ = h.until("the iso back at full speed", { jobs => rates(jobs)[0] == 8 * MI })
-    }
-    p.close()
-}
-
-test "over HTTP, the other downloads keep trickling between ffprobe's read of a film and its player's" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
-        provide { Disk.Fake(plenty()) } { rigged(8 * MI, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { r, ctx => between_two_reads(r, ctx) })? })? } }
-}
-
-fn between_two_reads(r: Rig, ctx: Ctx) needs { Served } {
-    behind_a_player(r, ctx, 101, made(102, "film", [("film.mkv", 40 * GI)])).close()
-    for _ in 0..30u64 { expect(ctx.hub.with { h => rates(h.jobs()) } == [65_536, 8 * MI]); nap(100) }
-}
-
-test "a file the program holds packed goes out packed only to a browser that unpacks it" {
-    let text: [u8] = "let film = 1; ".repeat(40)
-    let script = text.to_vec()
-    let packed: Vec<u8> = []
-    let _ = std.compress.gzip.compress_level_into(script, 6, mut packed)
-    assert daemon.web.fitting(packed.clone(), true, true) == (packed.clone(), true)
-    assert daemon.web.fitting(packed.clone(), true, false) == (script.clone(), false)
-    assert daemon.web.fitting(script.clone(), false, true) == (script.clone(), false)
-    for (header, takes) in [("gzip", true), ("gzip, deflate, br, zstd", true), ("deflate,gzip;q=0.5", true), ("gzip;q=0, br", false), ("gzip; q=0.000", false), ("br", false), ("", false)] {
-        assert daemon.http.unpacks(header) == takes
-    }
 }

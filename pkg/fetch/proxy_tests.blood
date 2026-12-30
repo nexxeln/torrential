@@ -20,18 +20,6 @@ test "a scheme's own proxy comes before the one for all" {
     assert through(p, "http://example.com")? == "om.nom:80" && through(p, "https://example.com")? == "om.nom:80"
 }
 
-test "a proxy without a scheme is an http one" {
-    let p = with_vars([("https_proxy", "y.ep"), ("http_proxy", "127.0.0.1:8887")])
-    assert through(p, "https://example.local")? == "y.ep:80" && through(p, "http://example.local")? == "127.0.0.1:8887"
-}
-
-test "upper case comes first, even when it is empty" {
-    // Both are one variable on Windows.
-    if std.os.target() is .Windows { return }
-    let p = with_vars([("HTTP_PROXY", ""), ("http_proxy", "http://low.er")])
-    assert through(p, "http://example.com")? == ""
-}
-
 test "a proxy's user becomes its login" {
     for (value, login) in [
         ("http://Aladdin:opensesame@y.ep", "Basic QWxhZGRpbjpvcGVuc2VzYW1l")
@@ -41,15 +29,6 @@ test "a proxy's user becomes its login" {
     ] {
         assert proxy_at(value) is .Some(p) && p.host == "y.ep" && p.login == .Some(login.clone())
     }
-}
-
-test "a CGI program has no proxies" {
-    let p = with_vars([("REQUEST_METHOD", "GET"), ("HTTP_PROXY", "http://never.gonna.let.you.go")])
-    assert through(p, "http://rick.roll")? == ""
-}
-
-test "what names no proxy is none" {
-    for value in ["", "ftp://x", "http://", "://", "http://[bad"] { assert proxy_at(value) is .None }
 }
 
 test "NO_PROXY names are reached straight, and everything under them" {

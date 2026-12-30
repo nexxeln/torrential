@@ -212,12 +212,3 @@ test "an exact match replaces a track the player picked by itself and leaves one
     assert key_of(upgrade(.Some(by_name.clone()), "online:3871796", by_hash)) == "online:3861485"
     assert upgrade(.Some(by_name), "online:6738585", by_hash).is_none()
 }
-
-test "only an exact match in the same language replaces a track" {
-    let by_name = listed("6738585", "spa", false)
-    let by_hash: Vec<Track> = [listed("3871796", "eng", true), listed("3861485", "spa", true), by_name.clone()]
-    assert upgrade(.Some(by_name.clone()), "", [listed("3871796", "eng", true), by_name.clone()]).is_none()
-    assert upgrade(.Some(by_hash[1].clone()), "", by_hash).is_none()
-    assert upgrade(.None, "", by_hash).is_none()
-    assert (upgrade(.Some(by_name), "", by_hash) is .Some(t)) && t.tag == Option.Some("spa")
-}

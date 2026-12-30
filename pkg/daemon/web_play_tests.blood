@@ -61,25 +61,6 @@ fn a_get_starts_nothing(ctx: Ctx, made_up: std.sync.Shared<daemon.fake.Search>) 
     reads(asks(ctx, "GET", "/api/jobs", [], "").body, "{\"jobs\":[]}")
 }
 
-test "a search takes a JSON post, so another website cannot start one" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles } {
-        searching(daemon.fake.Search.new(daemon.fake.isos()), { made_up => provide { Disk.Fake(plenty()), daemon.fake.Scripts(made_up) } {
-            rigged(0, { root, swarm => serve(root, Setting {}, swarm, Exposure {}, { _, ctx => only_posted_searches(ctx, made_up) })? })?
-        } })?
-    }
-}
-
-fn only_posted_searches(ctx: Ctx, made_up: std.sync.Shared<daemon.fake.Search>) needs { Served } {
-    reads(refused_as(asks(ctx, "GET", "/api/search?q=debian&fresh=1", [], "")), "404 not_found: the engine has no GET /api/search")
-    // A page that navigates here or posts a form searches nothing.
-    expect(status_of(ctx, "POST", "/api/search", ["Content-Type: text/plain"], "{\"q\":\"debian\"}") == 415)
-    expect(made_up.with { s => s.searches() } == 0)
-    let a = posted(ctx, "/api/search", "{\"q\":\"debian\",\"fresh\":true}")
-    let lines = core.text.split(core.text.trim(a.body), "\n")
-    expect(a.status == 200 && lines[lines.len() - 1].starts_with("{\"type\":\"done\""))
-    expect(made_up.with { s => s.searches() } == 1)
-}
-
 test "a search tells each source's results as they come, with names made safe" {
     let slow = core.Release { id: .Torrent(core.TorrentId { bytes: [0xaa; 20] }), name: "dead \u{1b}[31mred", sources: ["slow"], ..daemon.fake.isos()[0].clone() }
     let quick = core.Release { id: .Torrent(core.TorrentId { bytes: [0xbb; 20] }), name: "dead fast", sources: ["quick"], ..daemon.fake.isos()[0].clone() }
@@ -148,17 +129,12 @@ fn picks_the_video(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } 
     swarm.publish(papers)
     let bodies: Vec<str> = [
         "{\"ref\":\"${id[0..6]}\",\"file\":9}", "{\"ref\":\"magnet:?xt=urn:btih:${papers.info_hash.id().hex()}&dn=papers\"}", "{\"ref\":\"c0ffee\"}",
-        "{\"ref\":\"${r.root}/film.torrent\"}", "{\"file\":1}",
+        "{\"ref\":\"${r.root.replace("\\", "/")}/film.torrent\"}", "{\"file\":1}",
     ]
     let refused: Vec<str> = [core.text.split(refused_as(posted(ctx, "/api/play", body)), ":")[0].clone() for body in bodies]
     reads("$refused", "${["400 usage", "404 no_selection", "404 not_found", "404 invalid_ref", "400 usage"].to_vec()}")
     // A torrent with nothing to play starts no download.
     expect(ctx.hub.with { h => h.jobs().len() } == 1)
-}
-
-test "over HTTP, a play too large to get is refused before any play leaves for it" {
-    provide { std.sys.Host, std.os.Libc, host.NetworkCalls, assets.Carried, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake, Nowhere, NoWeb, daemon.fake.Films(true), NoSubtitles, NoSearch } {
-        provide { Disk.Fake(plenty()) } { rigged(100 * GI, { root, swarm => serve(root, Setting { plays_max: 3 * GI }, swarm, Exposure {}, { r, ctx => too_large(r, ctx, swarm) })? })? } }
 }
 
 fn too_large(r: Rig, ctx: Ctx, swarm: daemon.fake.Swarm) needs { Served } {

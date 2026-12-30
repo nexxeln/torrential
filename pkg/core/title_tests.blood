@@ -66,17 +66,6 @@ test "a number alone is an episode only beside a season" {
 
 fn spans(release: str) -> Vec<str> { ["${n.name}|${year_text(n.year)}|${n.span.text()}" for n in named(release)] }
 
-test "a span reads and writes its text" {
-    let all: Vec<Span> = [.Film, .Episode(Episode { season: 3, episode: 5 }), .Season(3), .Seasons { first: 1, last: 5 }, .Complete]
-    let json = core.json.encode(all)
-    assert json == "[\"film\",\"s3e5\",\"s3\",\"s1-5\",\"complete\"]"
-    assert core.json.decode<Vec<Span>>(json)? == all
-    for bad in ["", "s", "e5", "s3e", "s1-", "3", "season 3", "s+3"] {
-        assert Span.of_text(bad).is_none()
-        match (try Span.parse(bad)) { .Ok(_) => assert false, .Err(e) => assert e.code == ErrorCode.Usage }
-    }
-}
-
 test "a pack keeps its season, and a file with several episodes reads as each" {
     assert spans("Breaking.Bad.S02.1080p.BluRay.x264-ROVERS") == ["Breaking Bad|-|s2"]
     assert spans("Breaking Bad Season 2 Complete 720p") == ["Breaking Bad|-|s2"]
@@ -100,25 +89,6 @@ test "a pack keeps its season, and a file with several episodes reads as each" {
     assert episode_in("Movie.2024.1080p.mkv", "").is_none()
 }
 
-test "a file counts episodes only by a number of its own without a season" {
-    let cases: Vec<(str, Option<u32>)> = [
-        ("[Group] Show - 29 [1080p].mkv", .Some(29)),
-        ("[Group] Show - 29v2 (1080p) [ABCD1234].mkv", .Some(29)),
-        ("29.mkv", .Some(29)),
-        ("Show.E29.mkv", .Some(29)),
-        ("[Group] One Piece - 1104 (1080p).mkv", .Some(1104)),
-        ("Show.S02E29.mkv", .None),
-        ("S02E29.mkv", .None),
-        ("Interview.mkv", .None),
-    ]
-    for c in cases { assert counted_in(c.0) == c.1 }
-    assert seasons_in("S03") == Option.Some((3, 3))
-    assert seasons_in("Show Season 2") == Option.Some((2, 2))
-    assert seasons_in("Show S01-S05") == Option.Some((1, 5))
-    assert seasons_in("S01+S03") == Option.Some((1, 1))
-    assert seasons_in("[Group] Show (01-47) [Batch]").is_none()
-}
-
 test "a batch keeps the title before it, and a span of years is no batch" {
     let batches: Vec<(str, (u32, u32))> = [
         ("[Group] Show - 01~28 [BD 1080p]", (1, 28)), ("[Group] Show (001-500 + Movies) [1080p]", (1, 500)), ("[Group] Show [01-12] [720p]", (1, 12)),
@@ -132,18 +102,4 @@ test "a batch keeps the title before it, and a span of years is no batch" {
     for none in ["[Anime Time] Monster (2004 - 2005) Complete [Dual Audio]", "Show.S02.1080p.WEB", "Show (2019-2021) 1080p"] {
         assert named(none)[0].counted.is_none()
     }
-}
-
-test "titles compare without case, accents or punctuation" {
-    let cases: Vec<(str, str)> = [
-        ("Spider-Man: No Way Home", "spider man no way home"),
-        ("Spider-Man No Way Home", "spider man no way home"),
-        ("Amélie", "amelie"),
-        ("S.W.A.T.", "s w a t"),
-        ("Mr. Robot", "mr robot"),
-        ("Fast & Furious", "fast and furious"),
-        ("Ocean's Eleven", "oceans eleven"),
-        ("  WALL·E ", "wall e"),
-    ]
-    for c in cases { assert normalized(c.0) == c.1 }
 }

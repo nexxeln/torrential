@@ -75,12 +75,6 @@ fn night() -> Vec<core.Release> {
     ]
 }
 
-/// `night` with the last `n` results moved to the front.
-fn night_led_by_last(n: u64) -> Vec<core.Release> {
-    let all = night()
-    [all[(i + all.len() - n) % all.len()].clone() for i in 0..all.len()]
-}
-
 fn mac() -> core.Machine {
     core.Machine {
         os: .Macos, display: .Some(core.Display { width: 3024, height: 1964, hdr: true }), arch: .Some(.Arm64), language: core.Language.from_locale("en-IN"),
@@ -285,14 +279,6 @@ fn opened(size: (u16, u16)) -> State {
     let state = titles_app(size)
     state.update(.Watch(.Snapshot { jobs: jobs() }))
     state.update(.Home { ask: 1, result: .Ok(home()) })
-    state
-}
-
-/// Bare `torrential` once the engine has answered with no downloads and an empty home.
-fn empty(size: (u16, u16)) -> State {
-    let state = titles_app(size)
-    state.update(.Watch(.Snapshot { jobs: [] }))
-    state.update(.Home { ask: 1, result: .Ok(core.Home { going_on: [], saved: [] }) })
     state
 }
 

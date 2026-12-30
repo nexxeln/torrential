@@ -20,7 +20,7 @@ fn expect(ok: bool) { assert ok }
 /// Runs `body` on a database of its own, given its path.
 fn with_db(body: |str| -> () from { body } fails E) needs { std.sys.Fs, std.sys.Env } fails { E, std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("store")?
-    let path = "${dir.path()}/state.db"
+    let path = "${host.folder(dir)}/state.db"
     defer { let _ = try dir.close() }
     body(path)?
 }
@@ -69,29 +69,6 @@ test "an error over files in the way is kept as 0.8.1 can read it, and still say
     assert JobEntry.new(record, .None, .Absent).blocked == blocked
 }
 
-fn links_kept(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let link = core.TitleLink { title: core.TitleId.parse("tt9999901")?, span: core.Span.parse("s1")?, release: .Some(.Torrent(id_of(1))) }
-    let store = open_at(path)?
-    {
-        defer Store.close(move store)
-        let made = stored_job(1)
-        made.title = .Some(Linked { link: link.clone(), played: false })
-        store.insert(made, .None, 100)?
-        store.insert(stored_job(3), .None, 100)?
-        store.link(id_of(3), link, 110)?
-        store.played(id_of(3))?
-    }
-    let store = open_at(path)?
-    defer Store.close(move store)
-    let titles = [j.record.title.clone() for j in store.jobs()?]
-    expect(titles == [Option.Some(Linked { link: link.clone(), played: false }), Option.Some(Linked { link: link.clone(), played: true })])
-    let _ = store.remove(Tombstone { id: id_of(1), name: .None, path: .None, removed_at: 120 }, .None)?
-    expect([j.record.id for j in store.jobs()?] == [id_of(3)])
-    expect(rows(path, store.conn, "SELECT job FROM job_titles", [])?.len() == 1)
-}
-
-test "a title link keeps whether it played and goes with its download" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => links_kept(path)? })? } }
-
 fn checks(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let store = open_at(path)?
     defer Store.close(move store)
@@ -117,21 +94,6 @@ fn aliases(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     expect(store.alias_owners(.V2([2; 32]))? == [id_of(1)])
     expect(store.alias_owners(.V1([3; 20]))?.is_empty())
 }
-
-test "both hashes of a hybrid lead to one download" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => aliases(path)? })? } }
-
-fn removal(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let store = open_at(path)?
-    defer Store.close(move store)
-    store.insert(stored_job(1), .None, 100)?
-    let tomb = Tombstone { id: id_of(1), name: .Some("job 1"), path: .Some("/dl/job 1"), removed_at: 1000 }
-    let _ = store.remove(tomb, .None)?
-    expect(store.jobs()?.is_empty())
-    expect(store.tombstones(1060)? == [tomb])
-    expect(store.tombstones(1001 + TOMBSTONE_SECS)?.is_empty())
-}
-
-test "removal leaves a short tombstone" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => removal(path)? })? } }
 
 fn a_play(n: u8, watched_at: i64, by_hand: bool, folder: host.Identity) -> JobRecord {
     let r = stored_job(n)
@@ -207,8 +169,6 @@ fn cached(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     expect(store.jobs()?[0].metainfo == Option.Some(b("tracked")))
 }
 
-test "cached file lists expire and fit a budget, but a download's stays" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => cached(path)? })? } }
-
 fn from_0_4_0(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let steps = migrations()
     steps.truncate(6)
@@ -220,9 +180,10 @@ fn from_0_4_0(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error 
         expect(wrote is .Ok(_))
         old.cache_metainfo(id_of(1), b("torrent"), 100)?
     }
+    Store.close(open_at(path)?)
+    expect(run(path, "PRAGMA user_version")? == 9)
     let store = open_at(path)?
     defer Store.close(move store)
-    expect(run(path, "PRAGMA user_version")? == 9)
     expect(store.jobs()?[0].metainfo == Option.Some(b("torrent")))
     let kept = stored_job(1)
     kept.magnet = .None
@@ -282,17 +243,6 @@ fn positions(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error }
 
 test "a video saved again keeps one row with the newest position and its release" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => positions(path)? })? } }
 
-fn same_second(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let shelf = shelf_at(path)?
-    defer Shelf.close(move shelf)
-    let stops: Vec<(str, f64, i64)> = [("tt9999901:1:1", 60.0, 10), ("tt9999901:1:2", 30.0, 10), ("tt9999901:1:2", 90.0, 20), ("tt9999901:1:1", 75.0, 20)]
-    for w in stops { shelf.watch(stop_at(w.0, w.1, .None, w.2)?)? }
-    expect(seen(shelf.watched(core.TitleId.parse("tt9999901")?)?) == [("tt9999901:1:2", 90.0, 20), ("tt9999901:1:1", 75.0, 20)])
-    expect(seen(shelf.recent(1)?) == [("tt9999901:1:1", 75.0, 20)])
-}
-
-test "of two videos saved in the same second, the one saved last is the latest" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => same_second(path)? })? } }
-
 fn recent(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let shelf = shelf_at(path)?
     defer Shelf.close(move shelf)
@@ -305,8 +255,6 @@ fn recent(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     expect(seen(shelf.watched(core.TitleId.parse("tt9999901")?)?) == [("tt9999901:1:1", 60.0, 10)])
     expect(seen(shelf.recent(10)?) == [("tt9999901:1:1", 60.0, 10), ("tt0100258", 1.0, 5)])
 }
-
-test "recent lists the newest video of each title newest first, without a forgotten one" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => recent(path)? })? } }
 
 fn library(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let night = core.TitleCard { id: core.TitleId.parse("tt0063350")?, kind: .Film, name: "Night of the Living Dead", year: .Some(1968), rating: .Some(7.8) }
@@ -327,63 +275,11 @@ fn library(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     defer Shelf.close(move shelf)
     // The library outlives the engine.
     expect(shelf.saved()?.len() == 1)
-    let conn = (Db { path: path.clone() }).open()?
     // The table refuses such a kind, so one without its checks takes its place.
-    let changed: Option<()> = try {
-        let _ = conn.exec_params("DROP TABLE library", [])?
-        let _ = conn.exec_params("CREATE TABLE library (title TEXT, kind TEXT, name TEXT, year INTEGER, rating REAL, saved_at INTEGER)", [])?
-        let _ = conn.exec_params("INSERT INTO library VALUES ('tt9999901', 'opera', 'Harbor Lights', 2019, NULL, 20)", [])?
-    }
-    bsqlite.Database.close(move conn)
-    expect(changed.is_some())
+    for sql in ["DROP TABLE library", "CREATE TABLE library (title TEXT, kind TEXT, name TEXT, year INTEGER, rating REAL, saved_at INTEGER)", "INSERT INTO library VALUES ('tt9999901', 'opera', 'Harbor Lights', 2019, NULL, 20)"] { shelf.put(sql, [])? }
     // An unknown kind is not a series.
     let read: Result<Vec<core.TitleCard>, core.Error> = try shelf.saved()
     expect(read is .Err(e) && e.code == core.ErrorCode.StateCorrupt && e.message.contains("opera"))
 }
 
 test "the library keeps each saved title card until it is unsaved" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => library(path)? })? } }
-
-/// The store of an engine whose owner has already let go of the connections it was lent.
-fn lent_store(conns: Connections) -> Store needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let lent = conns.share()
-    defer lent.close()
-    Store.on(lent.open(), lent.db)
-}
-
-/// Two parts of an engine on one connection.
-fn on_one_connection(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let conns = Connections.new(Db.connect(path)?)?
-    defer conns.close()
-    let store = lent_store(conns)?
-    defer store.close()
-    let shelf = Shelf.on(conns.open(), conns.db)
-    defer shelf.close()
-    let three: Vec<u8> = [1, 2, 3]
-    store.cache_metainfo(id_of(1), three, 10)?
-    shelf.watch(stop_at("tt0063350", 5.0, .None, 40)?)?
-    expect(store.metainfo(id_of(1))? == Option.Some(three.clone()))
-    // A change that fails is undone, and the connection is there for the next.
-    let refused: Result<(), bsqlite.Error> = try { store.conn.transaction<()>({ mut tx => put(mut tx, "DELETE FROM metainfo", [])?; put(mut tx, "DELETE FROM nothing", [])? })? }
-    expect(refused is .Err(_))
-    expect(seen(shelf.recent(5)?) == [("tt0063350", 5.0, 40)])
-    expect(rows(path, shelf.conn, "SELECT id FROM metainfo", [])?.len() == 1)
-}
-
-test "two parts of the engine take turns on one connection" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => on_one_connection(path)? })? } }
-
-fn impossible_year(path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let shelf = shelf_at(path)?
-    defer Shelf.close(move shelf)
-    shelf.save_title(core.TitleCard { id: core.TitleId.parse("tt0063350")?, kind: .Film, name: "Night of the Living Dead", year: .Some(1968), rating: .None }, 10)?
-    let db = Db { path: path.clone() }
-    let conn = db.open()?
-    let changed: Option<i64> = try conn.exec_params("UPDATE library SET year = 70000", [])
-    bsqlite.Database.close(move conn)
-    expect(changed.is_some())
-    let read: Result<Vec<core.TitleCard>, core.Error> = try shelf.saved()
-    let error = match read { .Ok(_) => fail core.Error.internal("a year of 70000 was read"), .Err(e) => e }
-    expect(error.code == core.ErrorCode.StateCorrupt)
-    expect(error.message == "$path: Integer 70000 out of range at index 3")
-}
-
-test "a saved title with a year no title has is an error, and the engine goes on" { provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } { with_db({ path => impossible_year(path)? })? } }

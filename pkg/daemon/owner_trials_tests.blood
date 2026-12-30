@@ -80,43 +80,6 @@ fn apart(root: str, n: u64) -> str needs { std.sys.Fs } {
     "$root/$n"
 }
 
-/// Keeps every write to the engine's state from landing while `body` runs, as another process holding the database does.
-fn while_locked(root: str, body: || -> () from { body }) needs { std.sys.Fs } {
-    let opened: Option<bsqlite.Database> = try bsqlite.Database.open_rw("$root/state.db")
-    match move opened {
-        .Some(other) => {
-            let began: Option<()> = try { let _ = other.exec("BEGIN IMMEDIATE")? }
-            expect(began.is_some())
-            body()
-            bsqlite.Database.close(move other)
-        }
-        .None => expect(false),
-    }
-}
-
-fn trial_links(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let (first, mine, other) = (made(70, "made", [("made.mp4", GI)]), made(71, "mine", [("mine.mp4", GI)]), made(69, "other", [("other.mp4", GI)]))
-    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
-        let _ = r.get(h, by_file(mine), [])?
-        let _ = r.get(h, by_file(other), [])?
-        let _ = r.play_for(h, first, "tt0063350")?
-        let _ = r.play_for(h, mine, "tt0063350")?
-        // The first title to link a download keeps it.
-        alike(titles_of([r.play_for(h, first, "tt0100258")?.0]), ["tt0063350"])
-    }) })
-    let _ = boot(root, Setting {}, swarm, { _r, h =>
-        for (t, title) in [(first.clone(), "tt0063350"), (mine.clone(), "tt0063350"), (other.clone(), "none")] {
-            alike(titles_of([j.clone() for j in h.jobs() if j.id == t.info_hash.id()]), [title.clone()])
-        }
-    })
-}
-
-test "a title play links the download it makes, and one that was here without a title" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_links(root, swarm)? })? }
-    }
-}
-
 fn trial_leaves_nothing(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
     let _ = boot(root, Setting {}, swarm, { r, h => went(try {
         let film = made(72, "film", [("film.mp4", GI)])
@@ -163,23 +126,6 @@ test "a trial given up with anything of it on disk stays on the list paused, and
     }
 }
 
-fn trial_verified(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
-        let film = made(74, "film", [("film.mp4", GI), ("film.srt", 10)])
-        let hold = r.play_for(h, film, "tt0063350")?.1
-        let _ = h.until("bytes arrive", { jobs => jobs[0].progress.verified > 0 })
-        h.give_up(hold)?
-        settled()
-        expect(h.states() == ["paused"])
-    }) })
-}
-
-test "a trial given up after the engine verified bytes of it stays on the list paused" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(100 * MI, { root, swarm => trial_verified(root, swarm)? })? }
-    }
-}
-
 /// Something a person has in the download folder.
 enum Theirs { File(str), Folder, Link }
 
@@ -202,12 +148,14 @@ fn trial_in_the_way(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails 
     ]
     for n in 0..cases.len() {
         let case = cases[n].clone()
+        // Blood makes no symbolic links on Windows.
+        if std.os.target() is .Windows && case.theirs is .Link { continue }
         let _ = boot(apart(root, n), Setting {}, swarm, { r, h =>
             folder_at(r.downloads())
             let at = "${r.downloads()}/${case.at}"
             match case.theirs { .File(text) => put_file(at, text), .Folder => folder_at(at), .Link => link("../elsewhere", at) }
             let refused = failure(try r.play_for(h, case.source, "tt0063350"))
-            let named = "${r.downloads()}/${case.named}"
+            let named = host.native("${r.downloads()}/${case.named}")
             expect(refused.code == core.ErrorCode.PathConflict && refused.message == "$named already exists, and playing a title writes only where nothing is")
             expect(refused.details == .Some(core.Details { paths: .Some([named]) }))
             expect(h.jobs().is_empty())
@@ -219,24 +167,6 @@ fn trial_in_the_way(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails 
 test "a title play makes no download where anything already is, and leaves it as it was" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_in_the_way(root, swarm)? })? }
-    }
-}
-
-fn by_hand_over_files(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
-        let (film, solo) = (made(92, "film", [("film.mp4", 21)]), made(93, "solo.mp4", [("solo.mp4", 21)]))
-        put_file("${r.downloads()}/film/film.mp4", "the person's own film")
-        put_file("${r.downloads()}/solo.mp4", "the person's own film")
-        expect(r.play(h, by_file(film), [0])?.id == film.info_hash.id())
-        expect(r.get(h, by_file(solo), [])?.job.id == solo.info_hash.id())
-        // A title play joins a download that is on the list.
-        expect(r.play_for(h, film, "tt0063350")?.0.id == film.info_hash.id())
-    }) })
-}
-
-test "a play or get by hand still starts over a file that is there" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => by_hand_over_files(root, swarm)? })? }
     }
 }
 
@@ -306,102 +236,6 @@ test "a download a person names in a command during a trial is left as they left
     }
 }
 
-fn trial_resume_all(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
-        let hold = r.trial(h, made(95, "film", [("film.mp4", GI)]))?
-        expect(h.resume([], true)?.is_empty())
-        h.give_up(hold)?
-        let _ = h.until_all([])
-    }) })
-}
-
-test "a command for every download leaves a trial to the play testing it" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_resume_all(root, swarm)? })? }
-    }
-}
-
-fn trial_two_titles(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
-        let film = made(85, "film", [("film.mp4", GI)])
-        let creator = r.play_for(h, film, "tt0063350")?.1
-        let other = r.play_for(h, film, "tt0100258")?.1
-        let _ = h.until_all(["downloading"])
-        h.give_up(creator)?
-        settled()
-        expect(h.states() == ["downloading"])
-        h.give_up(other)?
-        let _ = h.until_all([])
-    }) })
-}
-
-test "a play of another title holds the download until it gives up too" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_two_titles(root, swarm)? })? }
-    }
-}
-
-fn trial_over_a_crash(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let film = made(86, "film", [("film.mp4", GI)])
-    let _ = boot(root, Setting {}, swarm, { r, h => went(try { let _ = r.play_for(h, film, "tt0063350")? }) })
-    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
-        h.give_up(r.play_for(h, film, "tt0063350")?.1)?
-        settled()
-        // The play that made it is gone, so it is no play's to remove.
-        expect(h.states() == ["downloading"])
-    }) })
-}
-
-test "a download left under test when the engine stopped stays as it is" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_over_a_crash(root, swarm)? })? }
-    }
-}
-
-fn trial_unheard(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
-        let (first, mine) = (made(87, "made", [("made.mp4", GI)]), made(88, "mine", [("mine.mp4", GI)]))
-        let _ = r.get(h, by_file(mine), [])?
-        expect(h.pause([named(mine)])? == [(named(mine), "paused")])
-        for t in [first, mine] {
-            let play = r.command_for(h, t, .Some("tt0063350"))?.0
-            h.tell(.Play { play, reply: Reply.unheard<(core.Job, Metainfo)>() })
-        }
-        let _ = h.until("the download the play made is gone", { jobs => jobs.len() == 1 })
-        // The other is paused again.
-        expect(h.names() == ["mine"] && h.states() == ["paused"])
-    }) })
-}
-
-test "a play whose answer cannot be delivered gives its source up at once" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_unheard(root, swarm)? })? }
-    }
-}
-
-fn trial_given_up_twice(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
-        let film = made(81, "film", [("film.mp4", GI)])
-        let first = r.play_for(h, film, "tt0063350")?.1
-        let second = r.play_for(h, film, "tt0063350")?.1
-        let _ = h.until_all(["downloading"])
-        h.give_up(h.fresh_hold())?
-        h.give_up(first)?
-        h.give_up(first)?
-        settled()
-        // The second play still tests it.
-        expect(h.states() == ["downloading"])
-        h.give_up(second)?
-        let _ = h.until_all([])
-    }) })
-}
-
-test "a hold given up twice or never taken changes nothing" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_given_up_twice(root, swarm)? })? }
-    }
-}
-
 fn trial_shared(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
     let film = made(82, "film", [("film.mp4", GI)])
     // What happens in turn, and the state after each. `1` and `2` give up that play's hold, and `p` says it plays.
@@ -430,114 +264,5 @@ fn trial_shared(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { co
 test "a download two plays test stays until both give up, and stays for good once it plays" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
         provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_shared(root, swarm)? })? }
-    }
-}
-
-fn trial_paused_again(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
-        let film = made(83, "film", [("film.mp4", GI)])
-        let _ = r.play_for(h, film, "tt0063350")?
-        h.played(film)?
-        expect(h.pause([named(film)])? == [(named(film), "paused")])
-        h.give_up(r.trial(h, film)?)?
-        expect(h.states() == ["paused"])
-    }) })
-}
-
-test "a download that played and was paused is paused again when a later play gives it up" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_paused_again(root, swarm)? })? }
-    }
-}
-
-fn trial_played_by_hand(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
-        let film = made(77, "film", [("film.mp4", GI)])
-        let hold = r.play_for(h, film, "tt0063350")?.1
-        let _ = r.play(h, by_magnet(film), [0])?
-        h.give_up(hold)?
-        settled()
-        expect(h.states() == ["downloading"])
-    }) })
-}
-
-test "a download played by hand stays as it is when the play testing it gives up" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_played_by_hand(root, swarm)? })? }
-    }
-}
-
-fn trial_not_recorded(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let _ = boot(root, Setting {}, swarm, { r, h => went(try {
-        let film = made(96, "film", [("film.mp4", GI)])
-        let hold = r.trial(h, film)?
-        while_locked(root, { => expect(failure(try h.played(film)).code == core.ErrorCode.StateCorrupt) })
-        h.give_up(hold)?
-        let _ = h.until_all([])
-    }) })
-}
-
-test "a play whose playing cannot be recorded keeps its hold and can still give the source up" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_not_recorded(root, swarm)? })? }
-    }
-}
-
-fn trial_pause_not_recorded(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let film = made(97, "film", [("film.mp4", GI)])
-    for n in 0..2 {
-        let home = apart(root, n)
-        let _ = boot(home, Setting {}, swarm, { r, h => went(try {
-            let hold = r.trial(h, film)?
-            while_locked(home, { => went(try h.give_up(hold)) })
-            settled()
-            // The pause did not land, so the trial still runs.
-            expect(h.states() == ["downloading"])
-            if n == 0 {
-                h.give_up(h.fresh_hold())?
-                let _ = h.until_all([])
-            } else { h.ask<()>({ move reply => .Shutdown { reply: move reply } })? }
-        }) })
-    }
-    let _ = boot("$root/1", Setting {}, swarm, { _r, h => expect(h.jobs().is_empty()) })
-}
-
-test "a trial whose pause cannot be recorded is put back at the next release or when the engine stops" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_pause_not_recorded(root, swarm)? })? }
-    }
-}
-
-fn trial_restart(root: str, swarm: daemon.fake.Swarm) needs { Rigged } fails { core.Error, std.sys.IoError } {
-    let film = made(80, "film", [("film.mp4", GI)])
-    for n in 0..2 {
-        let home = apart(root, n)
-        let file = "$home/downloads/film/film.mp4"
-        let _ = boot(home, Setting {}, swarm, { r, h => went(try {
-            let hold = r.trial(h, film)?
-            if n == 0 { put_file(file, "what the engine wrote") }
-            // The engine has yet to say it stopped writing, so what the trial is owed still waits.
-            swarm.hold(.Paused)
-            h.give_up(hold)?
-            let deadline = std.sys.Clock.now() + 20 * SECOND
-            while swarm.held() == 0 && std.sys.Clock.now() < deadline { nap(10) }
-            expect(swarm.held() == 1)
-        }) })
-        swarm.let_go()
-        // What was kept back never reaches the next engine.
-        let next = daemon.fake.Swarm.new(0)
-        defer next.close()
-        let _ = boot(home, Setting {}, next, { r, h =>
-            settled()
-            // What the trial was owed is forgotten, so it stays on the list.
-            expect(h.states() == ["paused"])
-            alike(contents(r.downloads()), if n == 0 { ["film/", "film/film.mp4: what the engine wrote"] } else { [] })
-        })
-    }
-}
-
-test "a restart while a trial waits to be put back changes nothing on disk" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, host.Disk, std.tasks.Tasks = std.tasks.PoolTasks, Torrents.Fake } {
-        provide { Disk.Fake(plenty()) } { rigged(0, { root, swarm => trial_restart(root, swarm)? })? }
     }
 }

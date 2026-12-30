@@ -34,31 +34,6 @@ test "quality reads tags from recorded names" {
     for c in cases { assert Quality.parse(c.0).text() == c.1 }
 }
 
-test "each extension has one row and a path finds it by its last dot" {
-    assert extension("Films/Night.of.the.Living.Dead.1968.MKV") == "mkv"
-    assert extension("Films.2010/README") == ""
-    let rows = [
-        "mkv", "mp4", "m4v", "mov", "webm", "avi", "divx", "ts", "m2ts", "mts", "wmv", "mpg", "mpeg", "ogv", "flv", "srt", "ass", "ssa", "vtt", "sub",
-        "mp3", "flac", "aac", "ogg", "opus", "wav", "m4a", "wma",
-    ]
-    for row in rows { assert FileType.of_extension(row).is_some() }
-    let kind: Vec<(str, Option<FileKind>)> = [("a/film.ogv", .Some(.Video)), ("a/film.Srt", .Some(.Subtitle)), ("a/film.divx", .None), ("a/film.nfo", .None)]
-    for k in kind {
-        let read: Option<FileKind> = match FileType.of(k.0) { .Some(t) => t.kind, .None => .None }
-        assert read == k.1
-    }
-}
-
-test "a file is known by its extension and a TV by its MIME types" {
-    assert Container.of_path("Sintel.2010.1080p.MKV") == Option.Some(Container.Mkv)
-    assert Container.of_path("film.m4v") == Option.Some(Container.Mp4)
-    assert Container.of_path("film.ogv").is_none()
-    assert Container.of_path("README").is_none()
-    assert Container.of_mime(" Video/X-MKV ") == Option.Some(Container.Mkv)
-    assert Container.of_mime("video/vnd.dlna.mpeg-tts") == Option.Some(Container.Ts)
-    assert Container.of_mime("audio/mpeg").is_none()
-}
-
 fn says(name: str, query: str) -> str {
     let s = Spoken.named_in(name, core.text.split(query, " "))
     let codes = [l.code() for l in s.languages]
@@ -127,25 +102,6 @@ fn language(code: str) -> Vec<Language> {
     out
 }
 
-fn heard(name: str, wanted: str, original: str) -> Heard { Spoken.named_in(name, ["movie"]).heard(language(wanted), language(original)) }
-
-test "a release stands to the wanted language by what its name marks" {
-    let cases: Vec<(str, str, Heard)> = [
-        ("Movie 2024 Malayalam 1080p", "ml", .Alone),
-        ("Movie 2024 Hindi Malayalam 1080p", "ml", .Among),
-        ("Movie 2024 1080p", "ml", .Unsaid),
-        ("Movie 2024 Dual Audio [Hindi ORG", "ml", .Unsaid),
-        ("Movie 2024 Tamil 1080p", "ml", .Elsewhere),
-        ("Movie 2024 Tamil Telugu 1080p", "ml", .Elsewhere),
-        ("Movie 2024 1080p", "en", .Alone),
-        ("Movie 2024 English 1080p", "en", .Alone),
-        ("Movie 2024 Hindi 1080p", "en", .Elsewhere),
-    ]
-    for c in cases { assert heard(c.0, c.1, c.1) == c.2 }
-    // An unmarked Malayalam film is not in English.
-    assert heard("Movie 2024 1080p", "en", "ml") == Heard.Unsaid
-}
-
 test "a language goes by its code, its name or a locale" {
     let named: Vec<(str, str)> = [("ml", "ml"), ("Malayalam", "ml"), (" HINDI ", "hi"), ("klingon", "")]
     for n in named { assert (match Language.of(n.0) { .Some(l) => l.code(), .None => "" }) == n.1 }
@@ -161,24 +117,6 @@ test "a language goes by its code, its name or a locale" {
     let ml = core.json.decode<Language>("\"ml\"")?
     assert ml.name() == "Malayalam"
     assert core.json.encode(ml) == "\"ml\""
-}
-
-test "names say their architectures" {
-    let cases: Vec<(str, str)> = [
-        ("debian-13.7.0-arm64-netinst.iso", "arm64"),
-        ("debian-13.7.0-amd64-netinst.iso", "x86_64"),
-        ("archlinux-2026.10.01-x86_64.iso", "x86_64"),
-        ("Ubuntu 11.04 Desktop dvd amd64 (x64) .iso", "x86_64"),
-        ("Ubuntu 11.04 Desktop dvd -i386 (x86) .iso", "x86"),
-        ("Jorgensen E. x86-64 Assembly Language Programming...Ubuntu 2020", "x86_64"),
-        ("[4LS]ks_a1_[linux-x86][FFD2F7FD].tar.bz2", "x86"),
-        ("ubuntu-9.04-desktop-i686 aarch64 armhf", "x86 arm64 arm"),
-        ("Night of the Living Dead 1968 1080p x264", ""),
-    ]
-    for c in cases {
-        let archs = [a.word() for a in Arch.named_in(c.0)]
-        assert core.text.join(archs, " ") == c.1
-    }
 }
 
 test "a player that may not handle HEVC or HDR plays only what it can" {

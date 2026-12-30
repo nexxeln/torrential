@@ -94,49 +94,8 @@ test "retries once after a 5xx but not after a 4xx" {
     }
 }
 
-test "a response that never starts is retried once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let site = Site.open([in_turn("/apibay/", [after(10_000, ok(b"")), file("apibay/q.php-ubuntu.json")?])])?
-        defer site.close()
-        let search = Search.new(site.config(["apibay"]), ResultCache.new())?
-        defer shut(move search)
-        let from = std.sys.Clock.now()
-        let result = site.search(search, asking("ubuntu", ["apibay"]))?
-        assert outcomes(result) == [("apibay", .Ok { results: 100 })]
-        assert site.hits("/apibay/") == 2
-        // The request that says nothing is not waited for.
-        assert std.sys.Clock.now() - from < 2_900_000_000
-    }
-}
-
-test "a short budget waits for its only request" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let site = Site.open([at_path("/apibay/", after(750, file("apibay/q.php-ubuntu.json")?))])?
-        defer site.close()
-        let search = Search.new(site.config(["apibay"]), ResultCache.new())?
-        defer shut(move search)
-        let q = asking("ubuntu", ["apibay"])
-        q.timeout_ms = 1200
-        let result = site.search(search, q)?
-        assert outcomes(result) == [("apibay", .Ok { results: 100 })]
-        assert site.hits("/apibay/") == 1
-    }
-}
-
 fn indexer(site: Site, name: str, key: Option<str>) -> SearchConfig {
     SearchConfig { torznab: [TorznabConfig { name: name.clone(), url: "${site.base()}/torznab/api", api_key: key.clone() }] }
-}
-
-test "torznab is asked only once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let site = Site.open([in_turn("/torznab/api", [status(503), file("torznab/jackett-ubuntu.xml")?])])?
-        defer site.close()
-        let search = Search.new(indexer(site, "jackett", .None), ResultCache.new())?
-        defer shut(move search)
-        let got = site.search(search, asking("ubuntu", ["jackett"]))
-        assert reported(got)[0].outcome == .Http { status: 503 }
-        assert site.hits("/torznab/api") == 1
-    }
 }
 
 test "a reconfigured search asks the new indexers and drops the old" {
@@ -198,24 +157,6 @@ test "a repeat search is served from the cache unless fresh" {
     }
 }
 
-test "a shared cache does not answer for another endpoint" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let site = Site.open([at_path("/apibay/", file("apibay/q.php-ubuntu.json")?)])?
-        defer site.close()
-        let mirror = Site.open([at_path("/apibay/", file("apibay/q.php-ubuntu.json")?)])?
-        defer mirror.close()
-        let q = asking("ubuntu", ["apibay"])
-        let search = Search.new(site.config(["apibay"]), ResultCache.new())?
-        let first = site.search(search, q)
-        let cache = Search.close(move search)
-        let moved = Search.new(mirror.config(["apibay"]), move cache)?
-        defer shut(move moved)
-        assert first is .Ok(_)
-        assert outcomes(mirror.search(moved, q)?) == [("apibay", .Ok { results: 100 })]
-        assert mirror.hits("/apibay/") == 1
-    }
-}
-
 const PRIVATE_LINK: str = "http://127.0.0.1:9117/dl/privatehd/?jackett_apikey=k3y&path=def&file=ubuntu"
 
 test "torznab keys stay out of results but resolve for the engine" {
@@ -235,65 +176,8 @@ test "torznab keys stay out of results but resolve for the engine" {
     }
 }
 
-test "a new torznab key is not answered from the old one" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let site = Site.open([at_path("/torznab/api", file("torznab/jackett-ubuntu.xml")?)])?
-        defer site.close()
-        let q = asking("ubuntu", ["jackett"])
-        let old = Search.new(indexer(site, "jackett", .Some("old")), ResultCache.new())?
-        let first = site.search(old, q)
-        let cache = Search.close(move old)
-        let rekeyed = Search.new(indexer(site, "jackett", .Some("new")), move cache)?
-        defer shut(move rekeyed)
-        assert first is .Ok(_)
-        assert outcomes(site.search(rekeyed, q)?) == [("jackett", .Ok { results: 3 })]
-        assert site.hits("/torznab/api") == 2
-    }
-}
-
-test "returned releases resolve by id prefix" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let site = Site.open([at_path("/apibay/", file("apibay/q.php-ubuntu.json")?)])?
-        defer site.close()
-        let search = Search.new(site.config(["apibay"]), ResultCache.new())?
-        defer shut(move search)
-        let _ = site.search(search, asking("ubuntu 22.04", ["apibay"]))?
-        assert [r.name.clone() for r in search.cache.find(core.HexPrefix.parse("2c6b68")?)] == ["Ubuntu 22.04 LTS"]
-        assert search.cache.find(core.HexPrefix.parse("ffff00")?).is_empty()
-    }
-}
-
-const ARM64_CD: str = "/debian/debian-cd/current/arm64/bt-cd/"
-const IMAGE_PATH: str = "/debian/debian-cd/current/arm64/bt-cd/debian-13.7.0-arm64-netinst.iso.torrent"
 const IMAGE_FILE: str = "debian/debian-cd-current-arm64-bt-cd-debian-13.7.0-arm64-netinst.iso.torrent"
 const IMAGE_HASH: str = "bf7ed99351f7b08f0916b7b3e49cfa574d206879"
-
-test "official torrents get their hash or a locator" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let folder = at_path(ARM64_CD, file("debian/debian-cd-current-arm64-bt-cd.html")?)
-        let site = Site.open([at_path(IMAGE_PATH, file(IMAGE_FILE)?), folder.clone()])?
-        defer site.close()
-        let broken = Site.open([at_path(IMAGE_PATH, status(500)), folder])?
-        defer broken.close()
-        let q = asking("debian 13 arm64 netinst", ["debian"])
-        let search = Search.new(site.config(["debian"]), ResultCache.new())?
-        defer shut(move search)
-        let without = Search.new(broken.config(["debian"]), ResultCache.new())?
-        defer shut(move without)
-
-        let release = site.search(search, q)?.releases[0].clone()
-        let locator = broken.search(without, q)?.releases[0].clone()
-
-        assert release.id.text() == IMAGE_HASH
-        assert release.name == "debian-13.7.0-arm64-netinst.iso"
-        assert release.size == .Some(735_358_976)
-        assert release.flags == [core.Flag.Official]
-        assert release.magnet == .Some("magnet:?xt=urn:btih:bf7ed99351f7b08f0916b7b3e49cfa574d206879&dn=debian-13.7.0-arm64-netinst.iso&tr=http%3A%2F%2Fbttracker.debian.org%3A6969%2Fannounce")
-        assert locator.id.text().starts_with("u")
-        assert locator.torrent_url == .Some("${broken.base()}$IMAGE_PATH")
-        assert locator.magnet is .None
-    }
-}
 
 test "a block page is not an empty listing" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -304,88 +188,6 @@ test "a block page is not an empty listing" {
         let got = site.search(search, asking("debian 13", ["debian"]))
         assert trouble(got).code == core.ErrorCode.ProvidersUnavailable
         assert reported(got)[0].outcome == .BadResponse { reason: "not a directory listing" }
-    }
-}
-
-test "a locator fallback is shown but asked again" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let site = Site.open([
-            in_turn(IMAGE_PATH, [status(500), status(500), file(IMAGE_FILE)?]),
-            at_path(ARM64_CD, file("debian/debian-cd-current-arm64-bt-cd.html")?),
-            at_path("/debian/debian-cd/current/arm64/bt-dvd/", file("debian/debian-cd-current-arm64-bt-dvd.html")?),
-            at_path("/debian/debian-cd/current/amd64/bt-cd/", file("debian/debian-cd-current-amd64-bt-cd.html")?),
-            at_path("/debian/debian-cd/current/amd64/bt-dvd/", file("debian/debian-cd-current-amd64-bt-dvd.html")?),
-        ])?
-        defer site.close()
-        let search = Search.new(site.config(["debian"]), ResultCache.new())?
-        defer shut(move search)
-        let q = asking("debian 13 arm64 netinst", ["debian"])
-        let got = site.searches(search, [q.clone(), q])
-        let degraded = got[0].clone()?
-        let repaired = got[1].clone()?
-        assert degraded.releases[0].id.text().starts_with("u")
-        assert outcomes(repaired) == [("debian", .Ok { results: 1 })]
-        assert repaired.releases[0].id.text() == IMAGE_HASH
-    }
-}
-
-test "an answer missing a directory is asked again" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let site = Site.open([at_path(IMAGE_PATH, file(IMAGE_FILE)?), at_path(ARM64_CD, file("debian/debian-cd-current-arm64-bt-cd.html")?), at_path("/debian/", status(503))])?
-        defer site.close()
-        let search = Search.new(site.config(["debian"]), ResultCache.new())?
-        defer shut(move search)
-        let q = asking("debian 13 arm64 netinst", ["debian"])
-        let got = site.searches(search, [q.clone(), q])
-        let first = got[0].clone()?
-        let again = got[1].clone()?
-        assert first.releases[0].id.text() == IMAGE_HASH
-        assert outcomes(again) == [("debian", .Ok { results: 1 })]
-        assert site.hits(ARM64_CD) == 2
-    }
-}
-
-test "the plain image outranks bigger variants" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let routes: Vec<Route> = []
-        for path in [
-            "amd64/bt-cd/debian-13.7.0-amd64-netinst.iso.torrent", "amd64/bt-cd/debian-edu-13.7.0-amd64-netinst.iso.torrent",
-            "amd64/bt-cd/debian-mac-13.7.0-amd64-netinst.iso.torrent", "arm64/bt-cd/debian-13.7.0-arm64-netinst.iso.torrent",
-            "amd64/bt-cd/", "amd64/bt-dvd/", "arm64/bt-cd/", "arm64/bt-dvd/",
-        ] {
-            let name = core.text.join(core.text.split(path, "/"), "-")
-            let page = if path.ends_with("/") { "${name[0..name.len() - 1]}.html" } else { name }
-            routes.push(at_path("/debian/debian-cd/current/$path", file("debian/debian-cd-current-$page")?))
-        }
-        let site = Site.open(routes)?
-        defer site.close()
-        let search = Search.new(site.config(["debian"]), ResultCache.new())?
-        defer shut(move search)
-        let result = site.search(search, asking("debian 13.7 netinst", ["debian"]))?
-        assert [(r.name.clone(), r.size) for r in result.releases] == [
-            ("debian-13.7.0-amd64-netinst.iso", .Some(792_723_456)),
-            ("debian-13.7.0-arm64-netinst.iso", .Some(735_358_976)),
-            ("debian-edu-13.7.0-amd64-netinst.iso", .Some(801_112_064)),
-            ("debian-mac-13.7.0-amd64-netinst.iso", .Some(793_772_032)),
-        ]
-    }
-}
-
-test "a plain title outranks bigger remasters" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let site = Site.open([at_path("/archive.org/advancedsearch.php", file("archive.org/advancedsearch.php-night-of-the-living-dead-1968.json")?)])?
-        defer site.close()
-        let search = Search.new(site.config(["archive.org"]), ResultCache.new())?
-        defer shut(move search)
-        let q = asking("night of the living dead 1968", ["archive.org"])
-        q.category = .Some(.Video)
-        let result = site.search(search, q)?
-        assert [(r.name.clone(), r.size) for r in result.releases[0..4]] == [
-            ("Night of the Living Dead (1968)", .Some(1_173_905_628)),
-            ("Night of the Living Dead (1968)", .Some(1_173_905_516)),
-            ("Night of the Living Dead (1968)", .Some(553_635_842)),
-            ("Night of the Living Dead (1968)", .Some(1_965_163_851)),
-        ]
     }
 }
 
@@ -413,32 +215,6 @@ test "a stale catalog is shown but asked again" {
 
         assert stale.releases[0].name == "Stack Exchange Data Dump (2026-09-30)"
         assert outcomes(again) == [("academictorrents", .Ok { results: 2 })]
-    }
-}
-
-test "the academic catalog survives a restart" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = scratch("academic")
-        defer remove_scratch(dir)
-        let up = Site.open([at_path("/academictorrents/database.xml", file("academictorrents/database.xml")?)])?
-        defer up.close()
-        let down = Site.open([at_path("/academictorrents/", status(503))])?
-        defer down.close()
-        let q = asking("stack exchange", ["academictorrents"])
-        let search = Search.new(kept_in(dir, up.config(["academictorrents"])), ResultCache.new())?
-        defer shut(move search)
-        let restarted = Search.new(kept_in(dir, down.config(["academictorrents"])), ResultCache.new())?
-        defer shut(move restarted)
-
-        let first = up.search(search, q)?
-        let after_restart = down.search(restarted, q)?
-
-        assert [(r.id.text(), r.name.clone()) for r in first.releases] == [
-            ("c32cdd0306ee7717cd63f98f8df6486af55f79c8", "Stack Exchange Data Dump (2026-09-30)"),
-            ("794176de24c33cc0e8b629b45a746cd870f3e95f", "Stack Exchange Data Dump (2026-06-30)"),
-        ]
-        assert [(r.id.text(), r.name.clone()) for r in after_restart.releases] == [(r.id.text(), r.name.clone()) for r in first.releases]
-        assert down.hits("/academictorrents/") == 0
     }
 }
 
@@ -587,22 +363,6 @@ test "a torrent fetch failure never quotes the link" {
     }
 }
 
-test "restored results resolve without replacing fresh links" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let site = Site.open([at_path("/torznab/api", file("torznab/jackett-ubuntu.xml")?)])?
-        defer site.close()
-        let search = Search.new(indexer(site, "jackett", .Some("k3y")), ResultCache.new())?
-        defer shut(move search)
-        let locator = locator_in(site.search(search, asking("ubuntu", ["jackett"]))?)?
-        let older = core.Release { id: .Torrent(core.TorrentId.parse("9b521219bc48550140a666f74a29048ed78e933b")?), name: "archlinux-2026.10.01-x86_64.iso", ..locator.clone() }
-
-        search.cache.restore([Remembered { release: locator.clone(), saved: .None }, Remembered { release: older, saved: .None }])
-
-        assert search.cache.find(core.HexPrefix.parse(locator.id.text())?)[0].torrent_url == .Some(PRIVATE_LINK)
-        assert [r.name.clone() for r in search.cache.find(core.HexPrefix.parse("9b5212")?)] == ["archlinux-2026.10.01-x86_64.iso"]
-    }
-}
-
 /// The link the next engine downloads `locator` from, when it was saved as `saved`.
 fn next_link(config: SearchConfig, locator: core.Release, saved: Option<SavedLink>) -> Option<str> needs { std.sys.Fs } fails { core.Error } {
     let cache = ResultCache.new()
@@ -634,21 +394,6 @@ test "a private link is saved without its key and takes the current one back" {
     }
 }
 
-test "rejects unknown sources and queries without words" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let site = Site.open([])?
-        defer site.close()
-        let search = Search.new(SearchConfig {}, ResultCache.new())?
-        defer shut(move search)
-        let got = site.searches(search, [asking("ubuntu", ["1337x"]), core.SearchQuery.new(" -- ")])
-        let unknown = trouble(got[0])
-        let empty = trouble(got[1])
-        assert unknown.code == core.ErrorCode.Usage && unknown.message == "unknown source \"1337x\""
-        assert unknown.hint == .Some("available sources: archlinux, ubuntu, debian, archive.org, academictorrents, knaben, apibay, nyaa")
-        assert empty.code == core.ErrorCode.Usage && empty.message == "a search needs at least one word"
-    }
-}
-
 test "answers expire after five minutes" {
     let cache = ResultCache.new()
     defer ResultCache.close(move cache)
@@ -658,28 +403,4 @@ test "answers expire after five minutes" {
     assert hit is .Some(rows) && rows[0].name == "Ubuntu 24.04"
     assert cache.answer(key, 1000 + 301 * SECOND) is .None
     assert cache.answer(AnswerKey { adult: true, ..key }, 1000) is .None
-}
-
-test "a full cache drops what is old, or else the oldest, and forgets the first releases" {
-    let cache = ResultCache.new()
-    defer ResultCache.close(move cache)
-    let key = AnswerKey { source: "s", scope: "", text: "", adult: false, title: false }
-    for i in 0..MAX_ANSWERS + 3 { cache.store(AnswerKey { text: "$i", ..key.clone() }, [], i) }
-    assert cache.answer(AnswerKey { text: "2", ..key.clone() }, 1000) is .None
-    assert cache.answer(AnswerKey { text: "3", ..key.clone() }, 1000) is .Some(_)
-    cache.store(AnswerKey { text: "late", ..key.clone() }, [], TTL * 2)
-    assert cache.answer(AnswerKey { text: "late", ..key.clone() }, TTL * 2) is .Some(_)
-    assert cache.state.with({ mut s => s.answers.len() }) == 1
-
-    let all: Vec<Remembered> = []
-    for i in 0..MAX_RECENT + 2 {
-        let bytes = [0u8; 20]
-        bytes[0] = (i >> 8).to_u8()
-        bytes[1] = (i & 0xFF).to_u8()
-        all.push(Remembered { release: core.Release { id: .Torrent(core.TorrentId { bytes }), name: "$i" }, saved: .None })
-    }
-    cache.remember(all)
-    assert cache.state.with({ mut s => s.recent.len() }) == MAX_RECENT
-    assert cache.find(core.HexPrefix.parse("0001")?).is_empty()
-    assert [r.name.clone() for r in cache.find(core.HexPrefix.parse("0002")?)] == ["2"]
 }

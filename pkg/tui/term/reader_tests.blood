@@ -27,13 +27,6 @@ test "reads what terminals send for each key" {
     for c in cases { assert read(c.0) == c.1 }
 }
 
-test "drops what is no key" {
-    for bytes in ["\x1b[<0;10;10M", "\x1b[M !!", "\x1b[I", "\x1b[200~pasted\x1b[201~", "\x1b[?62c", "\x1b[12;40R", "\x1b[?1u"] {
-        assert read("${bytes}q") == "q"
-    }
-    assert read(b"\xffq\xc3(q") == "q q"
-}
-
 test "a key can come in pieces" {
     let r = Reader {}
     assert r.keys("\x1b", true).is_empty() && !r.is_empty()

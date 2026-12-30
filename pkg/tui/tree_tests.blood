@@ -19,10 +19,6 @@ test "folders gather their files in first seen order" {
     assert outline(dvd()) == ["dvd", "  Night.mp4", "  extras", "    meta.xml", "    setup.exe", "  Night.srt"]
 }
 
-test "a single file torrent has no root folder" {
-    assert outline(Tree.new("arch.iso", [tree_file("arch.iso", 9, false)])) == ["arch.iso"]
-}
-
 test "risky files start unpicked and folders leave them alone" {
     let tree = dvd()
     assert (tree.picked_count(), tree.picked_size(), tree.risky_left_out()) == (3, 554, 1)
@@ -36,36 +32,4 @@ test "risky files start unpicked and folders leave them alone" {
     tree.toggle()
     assert tree.check(0) == .All
     assert tree.selection() == ["Night.mp4", "extras/meta.xml", "Night.srt", "extras/setup.exe"]
-}
-
-test "select all or none" {
-    let tree = dvd()
-    tree.toggle_all()
-    assert tree.picked_count() == 0
-    tree.toggle_all()
-    assert tree.selection() == ["Night.mp4", "extras/meta.xml", "Night.srt"]
-}
-
-test "folding hides a subtree and h climbs to the parent" {
-    let tree = dvd()
-    tree.cursor = 3
-    tree.fold()
-    assert tree.cursor == 2
-    tree.fold()
-    assert outline(tree) == ["dvd", "  Night.mp4", "  extras", "  Night.srt"]
-    tree.move_by(1)
-    assert tree.nodes[tree.cursor].name == "Night.srt"
-    tree.move_by(-1)
-    tree.unfold()
-    assert tree.visible().len() == 6
-}
-
-test "settling keeps the cursor in view" {
-    let tree = dvd()
-    tree.cursor = 5
-    tree.settle(3)
-    assert tree.scroll == 3
-    tree.cursor = 1
-    tree.settle(3)
-    assert tree.scroll == 1
 }

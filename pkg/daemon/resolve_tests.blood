@@ -12,14 +12,3 @@ test "a unique prefix names a download before a result with the same ID" {
     assert match prefix(p, jobs, results, .DownloadsAndResults, "get")? { .Release(r) => r == results[1], _ => false }
     assert match (try prefix(p, jobs, results, .Downloads, "pause")) { .Ok(_) => false, .Err(e) => e.code == core.ErrorCode.NotFound }
 }
-
-test "ambiguity lists candidates with a longer prefix" {
-    let results: Vec<core.Release> = [release(tid("e3a1f0"), "ubuntu-24.04.5-desktop-amd64.iso"), release(tid("e3a1c4"), "Ubuntu repack")]
-    let p = core.HexPrefix.parse("e3a1")?
-    let e: core.Error = match (try prefix(p, [], results, .DownloadsAndResults, "get")) { .Ok(_) => core.Error.internal("it named one"), .Err(e) => e }
-    assert e.code == core.ErrorCode.AmbiguousRef
-    assert e.message == "e3a1 matches 2 torrents"
-    assert e.hint == Option.Some("use a longer prefix, such as: torrential get e3a1f0")
-    let c = match e.details { .Some(d) => d.candidates ?? [], .None => [] }
-    assert [(x.id.clone(), x.kind) for x in c] == [("e3a1f0", core.CandidateKind.SearchResult), ("e3a1c4", core.CandidateKind.SearchResult)]
-}

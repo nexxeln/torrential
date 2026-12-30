@@ -60,8 +60,6 @@ struct Desk {
     ahead: u64 = 0
 }
 
-const TAB: u64 = 1_000
-
 shareable service Stage {
     fn screen() -> Screen;
     fn desk() -> Desk;

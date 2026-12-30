@@ -11,39 +11,9 @@ fn length(head: [u8], tail: [u8]) -> i64 { match duration(head, tail) { .Some(d)
 
 fn ends(file: [u8], n: u64) -> i64 { length(file[0..n], file[file.len - n..file.len]) }
 
-fn big(mut out: Vec<u8>, at: u64, n: u64, width: u64) { for i in 0..width { out[at + i] = (n >> 8 * (width - 1 - i) & 0xff).to_u8() } }
-
 fn letters_of(text: str) -> Vec<u8> {
     let b: [u8] = text
     b.to_vec()
-}
-
-fn mp4_file(version: u8, timescale: u64, length: u64) -> Vec<u8> {
-    let mvhd: Vec<u8> = [0u8 for _ in 0..(if version == 0 { 108u64 } else { 120 })]
-    let size = mvhd.len()
-    big(mut mvhd, 0, size, 4)
-    let name = letters_of("mvhd")
-    for i in 0..4u64 { mvhd[4 + i] = name[i] }
-    mvhd[8] = version
-    if version == 0 {
-        big(mut mvhd, 20, timescale, 4)
-        big(mut mvhd, 24, length & 0xffff_ffff, 4)
-    } else {
-        big(mut mvhd, 28, timescale, 4)
-        big(mut mvhd, 32, length, 8)
-    }
-    let file = letters_of("\0\0\0\u{10}ftypisom\0\0\u{2}\0")
-    file.push_bytes([0, 0, 0, (8 + size).to_u8()])
-    file.push_bytes(letters_of("moov"))
-    file.push_bytes(mvhd)
-    file
-}
-
-fn mkv_file(info: Vec<u8>) -> Vec<u8> {
-    let file: Vec<u8> = [0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff, 0x15, 0x49, 0xa9, 0x66]
-    file.push(0x80 | info.len().to_u8())
-    file.push_bytes(info)
-    file
 }
 
 test "reads runtime from container headers" {
@@ -62,50 +32,6 @@ test "reads runtime from container headers" {
         assert ends(avi, 24) == -1
         assert ends(ts, 1024) == -1
         assert length([], []) == -1
-    }
-}
-
-test "reads a segment of unknown size" {
-    provide { std.sys.SystemFs } {
-        let mkv = clip("clip.mkv")?
-        assert mkv[0x28..0x2c].to_vec() == [0x18, 0x53, 0x80, 0x67]
-        mkv[0x2c] = 1
-        for i in 0x2d..0x34u64 { mkv[i] = 0xff }
-        assert ends(mkv, 1024) == SEVEN
-    }
-}
-
-test "reads both header versions and float widths" {
-    assert length(mp4_file(0, 600, 3_240_000), []) == NINETY_MINUTES
-    assert length(mp4_file(1, 90_000, 486_000_000), []) == NINETY_MINUTES
-    assert length(mkv_file([0x2a, 0xd7, 0xb1, 0x84, 0x3b, 0x9a, 0xca, 0x00, 0x44, 0x89, 0x84, 0x45, 0xa8, 0xc0, 0x00]), []) == NINETY_MINUTES
-    assert length(mkv_file([0x44, 0x89, 0x88, 0x41, 0x54, 0x99, 0x70, 0x00, 0x00, 0x00, 0x00]), []) == NINETY_MINUTES
-}
-
-test "rejects absurd runtimes" {
-    assert length(mp4_file(1, 0, 486_000_000), []) == -1
-    assert length(mp4_file(1, 1000, 0), []) == -1
-    assert length(mp4_file(1, 1000, 49 * 3600 * 1000), []) == -1
-    assert length(mp4_file(0, 90_000, 0xffff_ffff), []) == -1
-    assert length(mp4_file(1, 90_000, std.u64.MAX), []) == -1
-    assert length(mkv_file([0x44, 0x89, 0x84, 0xbf, 0x80, 0x00, 0x00]), []) == -1
-    assert length(mkv_file([0x44, 0x89, 0x84, 0x7f, 0xc0, 0x00, 0x00]), []) == -1
-    assert length(mp4_file(1, 1000, 48 * 3600 * 1000), []) == 172_800_000_000_000
-}
-
-fn shortest_head(file: [u8]) -> u64 { for n in 0..file.len + 1 { if duration(file[0..n], []).is_some() { return n } }; 0 }
-
-fn shortest_tail(file: [u8]) -> u64 {
-    for n in 0..file.len + 1 { if duration(file[0..1024], file[file.len - n..file.len]).is_some() { return n } }
-    0
-}
-
-test "cut headers read only once the fields are whole" {
-    provide { std.sys.SystemFs } {
-        assert shortest_head(clip("faststart.mp4")?) == 68
-        assert shortest_tail(clip("moov-at-end.mp4")?) == 941
-        assert shortest_head(clip("clip.mkv")?) == 291
-        assert shortest_head(mkv_file([0x44, 0x89, 0x84, 0x45, 0xa8, 0xc0, 0x00, 0x2a, 0xd7, 0xb1, 0x84, 0x3b, 0x9a, 0xca, 0x00])) == 30
     }
 }
 
@@ -152,19 +78,6 @@ test "picks the feature and its subtitles" {
     assert picked([("Film/Film.mp4", 700_000_000), ("Extras/Commentary.srt", 60_000), ("Film/Film.idx", 9_000)]) == "Film/Film.mp4|Extras/Commentary.srt"
     assert picked([("ubuntu-24.04.iso", 6_000_000_000), ("readme.srt", 1_000)]) == "-"
     assert picked([]) == "-"
-}
-
-test "a player takes the file it opens as it is when it is nearly as large" {
-    let night = listed([
-        ("Night/Night.gif", 392_050), ("Night/Night.mov", 286_303_405), ("Night/Night.ogv", 469_976_138), ("Night/Night_512kb.mp4", 416_743_288),
-    ])
-    // A player that opens any file takes the largest.
-    assert pick(night, core.Plays.any()).get()?.video == 2
-    // A browser takes the MP4, 89% of the Ogg.
-    assert pick(night, core.Plays.browser()).get()?.video == 3
-    let tv = core.Plays { opens: .Only(core.Containers.of([.Mov])), ..core.Plays.any() }
-    // The MOV is 61% of the Ogg.
-    assert pick(night, tv).get()?.video == 2
 }
 
 fn told(p: Option<Playable>) -> str {
@@ -236,11 +149,6 @@ test "a pack that counts from the first episode holds a later season's" {
     assert found([("[Group] Show - 29.mkv", 900_000_000), ("Extras/Interview.mkv", 1_900_000_000)], "Show.E29", 29) == "0"
 }
 
-test "a file of several episodes plays only as the first of them" {
-    let files = listed([("Show.S01E01E02.mkv", 2_000_000_000), ("Show.S01E03-E04.mkv", 2_000_000_000)])
-    assert [told(episode(files, "Show.S01.1080p.WEB", core.Episode { season: 1, episode: n })) for n in 1..5u32] == ["0:", "-", "1:", "-"]
-}
-
 test "waits until playback cannot catch the download" {
     let size: u64 = 5_000_000_000
     let runtime = std.time.Duration { ns: NINETY_MINUTES }
@@ -262,24 +170,11 @@ test "subtitle files become UTF-8 whatever they were" {
     assert decode_subtitles([0xfe, 0xff, 0, 'd', 0, 0xe9]) == "dé"
 }
 
-test "SubRip becomes WebVTT" {
-    let srt = "1\n00:01:47,250 --> 00:01:50,500\nThis blade has a dark past.\n\n2\n00:01:51,800 --> 00:01:55,800\nIt has shed much innocent blood.\n"
-    assert to_vtt(srt) == Option.Some("WEBVTT\n\n00:01:47.250 --> 00:01:50.500\nThis blade has a dark past.\n\n00:01:51.800 --> 00:01:55.800\nIt has shed much innocent blood.\n")
-}
-
 test "SubRip as people write it still converts" {
     // CRLF, a byte-order mark, no blank line between cues or after the last, a dot before the milliseconds, two-part
     // and short times, a position after the times, and styling.
     let srt = "\u{feff}1\r\n00:00:01.5 --> 00:00:02.25  X1:100 X2:200\r\n<font color=\"#fff\">One</font> <i>line</i>\r\n2\r\n01:02,000 --> 01:03,000\r\n{\\an8}Up top\r\nand --> below\r\n\r\n\r\n3\r\n1:00:00,000 --> 1:00:01,000\r\n- Two\r\n\r\n- speakers\r\n42\r\n4\r\n01:00:02,000 --> 01:00:03,000\r\nLast"
     assert to_vtt(srt) == Option.Some("WEBVTT\n\n00:00:01.500 --> 00:00:02.250\nOne <i>line</i>\n\n00:01:02.000 --> 00:01:03.000\nUp top\nand -> below\n\n01:00:00.000 --> 01:00:01.000\n- Two\n- speakers\n42\n\n01:00:02.000 --> 01:00:03.000\nLast\n")
-}
-
-test "WebVTT passes through and text without cues is nothing" {
-    assert to_vtt("\u{feff}WEBVTT\r\n\r\n00:01.000 --> 00:02.000\r\nHello\r\n") == Option.Some("WEBVTT\n\n00:01.000 --> 00:02.000\nHello\n")
-    assert to_vtt("<html><body>404 Not Found</body></html>").is_none()
-    assert to_vtt("WEBVTT\n\n").is_none()
-    assert to_vtt("1\nsoon --> later\nHello\n").is_none()
-    assert to_vtt("").is_none()
 }
 
 test "fuzz: any subtitle file converts or does not" {

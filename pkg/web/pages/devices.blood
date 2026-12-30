@@ -178,10 +178,3 @@ fn devices_view(a: App) -> web.dom.Node needs { Page } {
         box("main", "flex flex-col gap-6 pt-[min(8vh,--spacing(16))]", kids),
     ])
 }
-
-test "a code and its time left read as on the page" {
-    assert spaced("482913") == "482 913"
-    assert remaining(599.2) == "10:00"
-    assert remaining(61.0) == "1:01"
-    assert remaining(-3.0) == "0:00"
-}

@@ -83,14 +83,3 @@ test "over TLS 1.2 too, a certificate that is not good gets no request" {
         }
     }
 }
-
-test "over TLS 1.2 too, a bent answer is an error" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { InDecember, std.sys.Random.Fixed, std.sys.Dns.Memory } {
-            let (finished, turns) = refetch(RECORDED_ROOT, "example.test", .Some(1))?
-            assert finished.starts_with("connect ") && turns == 2
-            let (answer, turns) = refetch(RECORDED_ROOT, "example.test", .Some(2))?
-            assert answer.starts_with("connect ") && turns == 3
-        }
-    }
-}

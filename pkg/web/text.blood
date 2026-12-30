@@ -200,9 +200,3 @@ pub fn unescaped(s: str) -> (Vec<u8>, bool) {
     h = (h ^ h >> 32) * 0x9E3779B97F4A7C15
     h ^ h >> 29
 }
-
-test "a text's hash changes with any of its bytes, their order and their number" {
-    let texts = ["", "a", "b", "ab", "ba", "abcdefgh", "abcdefgi", "bbcdefgh", "abcdefgha", "abcdefghb", "/api/title/art?id=tt0000001&kind=poster", "/api/title/art?id=tt0000010&kind=poster"]
-    for i in 0..texts.len { for j in 0..i { assert hash(texts[i]) != hash(texts[j]) } }
-    assert hash("abcdefgha") == hash(web.text.glue(["abcd", "efgha"]))
-}

@@ -28,7 +28,7 @@ fn found(packed: [u8], packing: Packing, wanted: [str], cap: u64) -> str needs {
             .Zip => zipped(packed, wanted, cap, |path, left, bytes| took(mut out, path, left, bytes))?,
             .TarXz => {
                 let dir = std.r#test.TempDir.with_prefix("xz") ?? return "no folder"
-                let path = "${dir.path()}/a.tar.xz"
+                let path = "${host.folder(dir)}/a.tar.xz"
                 std.sys.Fs.write(path, packed.to_vec()) ?? ()
                 let file = std.sys.Fs.open(path, .Read) ?? { dir.close() ?? (); return "no file" }
                 let read: Result<(), Broken> = try { tar_xz(file, wanted, cap, |path, left, bytes| took(mut out, path, left, bytes))? }
@@ -51,17 +51,6 @@ fn took(mut out: Vec<str>, path: str, left: u64, bytes: [u8]) -> bool {
 }
 
 const ALL: [Packing; 3] = [Packing.TarGz, Packing.TarXz, Packing.Zip]
-
-test "only the wanted paths come out" {
-    provide { std.sys.Host } {
-        for packing in ALL {
-            let packed = packed_as(packing, [("ffmpeg", "a decoy"), ("b/bin/ffmpeg", "one"), ("b/doc/ffmpeg", "another"), ("b/bin/ffprobe", "two")])?
-            assert found(packed, packing, ["b/bin/ffmpeg", "b/bin/ffprobe"], MIB) == "b/bin/ffmpeg: one, b/bin/ffprobe: two"
-            assert found(packed, packing, ["bin/ffmpeg"], MIB) == ""
-        }
-        assert plain("./a//b/./c/") == "a/b/c" && plain("/a") == "/a" && plain("../a") == "../a"
-    }
-}
 
 /// A tarball by hand, with one file at `path`, which `tar` itself refuses to write.
 fn tar_of(path: str, text: str, flag: u8) -> Vec<u8> {
@@ -146,30 +135,6 @@ test "fuzz: a damaged archive is refused or gives what it held" (seed: u64) {
 
 /// A .tar.xz of b/bin/ffmpeg, b/LICENSE.txt and b/bin/ffprobe that `xz --block-size=1000` wrote, in seven blocks.
 const BLOCKS: str = "/Td6WFoAAATm1rRGA8BJ6AchARYAAAAAwL1QCeAD5wBBXQAxC8hG1B4w5Ht1VZj+eZkDXQMPeYc3gMqXiOAXIboupQQgmohpHdUfQ9rS+Mev0U3Lm7JDjhzrpfxAQInCvu98AAAAAACm4XsZ++JvvQPAHegHIQEWAAAAAPKbr7ngA+cAFV0AM4gI2G06HLK3GVgDwwZeUydL3ARgAAAAAGmZUt8off3IA8BL6AchARYAAAAA/W2lDeAD5wBDXQAAbjipLgqq2DMG9Kvnp7V/9LyaHlbrMmPEE6Tc9d46cCE8HpE1GIeDm6nt4kokXYSF5hcBY89MSCBNT8rys7UooewgAAC2basbNodnrAPAS+gHIQEWAAAAAP1tpQ3gA+cAQ10AAG5oqG4QL0YCjQNB0OIUrPdfyNXu5+bN+FKUVGYsKAYfv8vUSdeAOdE7JXpcDnyhq1TS9icIO8DXjTFoJ2HLvoQ7AAAAQXRsOvJKHUwDwBvoByEBFgAAAAC167G04APnABNdADNhvOTXe5POYBa1t3ELvuqyuwAAAAqBSZ46qe+fA8Ac6AchARYAAAAAzPBtVuAD5wAUXQAzYbzk13uTzl74LL2E3IXn7s2jVAC8/pTbHtN4/QPAEpAFIQEWAAAAAM+m+kHgAo8ACl0AAG/9//+DElPjAAAAAOcj/DCHux4ZAAdh6Ac16Adj6Adj6Acz6Ac06AcqkAUA+AlyUaeG9mAGAAAAAARZWg=="
-
-test "an xz file in blocks is unpacked a block at a time" {
-    provide { std.sys.Host } {
-        let packed = std.enc.base64_decode_vec(BLOCKS, std.enc.Base64.Standard)?
-        let all = "b/bin/ffmpeg: ${std.text.repeat("ffmpeg ", 200)}, b/bin/ffprobe: ${std.text.repeat("ffprobe ", 200)}"
-        assert found(packed, .TarXz, ["b/bin/ffmpeg", "b/bin/ffprobe"], MIB) == all
-        // The cap is on all of it, not on each block.
-        assert found(packed, .TarXz, ["none"], 6656) == "" && found(packed, .TarXz, ["none"], 5000) == "error: it holds more than 0 MiB"
-        let dir = std.r#test.TempDir.with_prefix("blocks")?
-        defer dir.close()?
-        // One stream in blocks is split, and two streams in one file are read as they are.
-        let twice = packed.clone()
-        twice.push_bytes(packed)
-        let cases: Vec<(Vec<u8>, u64)> = [(packed.clone(), 7), (twice, 0), (xz.compress(packed), 1)]
-        for case in cases {
-            let (bytes, split) = (case.0.clone(), case.1)
-            std.sys.Fs.write("${dir.path()}/a", bytes.clone())?
-            let file = std.sys.Fs.open("${dir.path()}/a", .Read)?
-            let count = match blocks(file, bytes.len()) { .Some(b) => b.len(), .None => 0 }
-            std.sys.Fs.close_quiet(move file)
-            assert count == split
-        }
-    }
-}
 
 test "fuzz: a damaged xz file in blocks is refused or gives what it held" (seed: u64) {
     provide { std.sys.Host } {

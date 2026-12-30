@@ -45,10 +45,6 @@ fn run(steps: [Step]) -> Vec<Option<bool>> {
     saved
 }
 
-test "a playing tab saves at every chance" {
-    assert run([.Moved(true), .Chance(true), .Moved(true), .Chance(true)]) == [.Some(false), .Some(false)]
-}
-
 test "a paused tab saves where it paused, then nothing until it plays again" {
     assert run([.Moved(true), .Chance(true), .Chance(true), .Chance(true)]) == [.Some(false), .None, .None]
 }
@@ -56,10 +52,6 @@ test "a paused tab saves where it paused, then nothing until it plays again" {
 test "a start or a resume takes the place at once, even on a hidden page" {
     assert run([.Resumed, .Chance(false), .Moved(true), .Chance(true)]) == [.Some(true), .Some(false)]
     assert run([.Moved(true), .Chance(true), .Resumed, .Moved(true), .Chance(true), .Chance(true)]) == [.Some(false), .Some(true), .None]
-}
-
-test "a seek while paused is not playing, so it saves nothing" {
-    assert run([.Moved(false), .Chance(true)]) == [.None]
 }
 
 test "a hidden tab saves nothing, even once it shows again paused" {

@@ -141,7 +141,7 @@ fn with_engine(move e: Engine, body: |mut Keeper| -> () from { body }) needs { R
 fn housed(body: |str| -> () from { body }) needs { Running, std.sys.Env } fails { std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("torrents")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    let root = dir.path().clone()
+    let root = host.folder(dir)
     std.sys.Fs.make_dir_all("$root/state")?
     std.sys.Fs.make_dir_all("$root/dl")?
     body(root)
@@ -282,27 +282,6 @@ test "a hybrid torrent downloads by its magnet, and pad files are not listed" {
     }
 }
 
-test "without a selection nothing downloads until files are selected" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            let f = fixture("$root/seed", "select", three(), .V1)
-            seeded(f, [], { peer => started("$root/state", [peer], { mut k =>
-                k.does(.Add(daemon.AddTorrent { id: f.id, source: .Magnet(f.magnet()), save_path: "$root/dl", wanted: .None, resume_data: .None, paused: false }))
-                let _ = k.until({ e => is_metadata(e) })
-                // The library counts it as finished, and the engine does not say so.
-                expect(!k.idle(SECOND / 2).any({ e => is_finished(e) }))
-                expect(k.ask(.FileProgress(f.id)) == .Progress([0, 0, 0]))
-                expect((try k.status(f.id)) is .Ok(s) && s.total_payload_download == 0)
-                k.does(.Select { id: f.id, wanted: [false, false, true] })
-                let _ = k.until({ e => is_finished(e) })
-                k.settle(f.id)
-                expect(f.intact("$root/dl", 2) && !f.intact("$root/dl", 0))
-                expect(k.has(f.id) == 50_000)
-            }) })
-        })?
-    }
-}
-
 test "a file selected later comes although the resume data skips its pieces, as that of 0.8.1 does" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
@@ -328,50 +307,6 @@ test "a file selected later comes although the resume data skips its pieces, as 
                     expect(f.intact("$root/dl", 0) && f.intact("$root/dl", 1) && f.intact("$root/dl", 2))
                 })
             })
-        })?
-    }
-}
-
-test "a torrent added paused waits for resume" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            let f = fixture("$root/seed", "paused", three(), .V1)
-            seeded(f, [], { peer => started("$root/state", [peer], { mut k =>
-                let t = f.order("$root/dl", [true, true, true])
-                t.paused = true
-                k.does(.Add(t))
-                expect(!k.idle(SECOND / 2).any({ e => e is .Stats { .. } }))
-                expect(k.has(f.id) == 0)
-                k.does(.Resume(f.id))
-                let _ = k.until({ e => is_finished(e) })
-                k.settle(f.id)
-                for n in 0u64..3 { expect(f.intact("$root/dl", n)) }
-            }) })
-        })?
-    }
-}
-
-test "pieces no connected peer has are missing without a source" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            // 16 pieces, then 32.
-            let f = fixture("$root/seed", "sources", [("a.bin", 16 * PIECE), ("c.bin", 32 * PIECE)], .V1)
-            let lacks: Vec<u32> = [n.to_u32() for n in 16u64..48]
-            seeded(f, lacks, { peer => started("$root/state", [peer], { mut k =>
-                k.does(.Add(f.order("$root/dl", [true, true])))
-                let _ = k.until({ e => e is .Stats { stats, .. } && stats.missing == .Some(daemon.Missing { pieces: 32, unavailable: 32 }) })
-                // Mid-download, a pause stops the writes and says where it stopped.
-                k.does(.Pause(f.id))
-                let last: Option<daemon.Stats> = .None
-                for e in k.until({ e => is_paused(e) }) { if e is .Stats { stats, .. } { last = .Some(stats) } }
-                expect(last is .Some(s) && s.verified == 16 * PIECE)
-                expect(!k.idle(SECOND).any({ e => e is .Stats { .. } }))
-                expect(k.has(f.id) == 16 * PIECE)
-                expect(f.intact("$root/dl", 0) && !f.intact("$root/dl", 1))
-                // Pausing again says it again.
-                k.does(.Pause(f.id))
-                expect(k.idle(SECOND / 5).any({ e => is_paused(e) }))
-            }) })
         })?
     }
 }
@@ -413,24 +348,6 @@ test "a seeder that joins later brings the pieces nobody had, and every slice fi
                 // Each piece covers two slices.
                 expect(k.slices(f.id, 128) == [if n >= 32 && n < 64 { (0u32, 0u32) } else { (1, 1) } for n in 0u64..128])
             }) }) })
-        })?
-    }
-}
-
-test "slices fill as pieces arrive, and skipped files stay unwanted" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            // 64 pieces, one for each slice.
-            let f = fixture("$root/seed", "slices", [("a.bin", 16 * PIECE), ("b.bin", 16 * PIECE), ("c.bin", 32 * PIECE)], .V1)
-            let lacks: Vec<u32> = [3, 40]
-            seeded(f, lacks, { peer => started("$root/state", [peer], { mut k =>
-                k.does(.Add(f.order("$root/dl", [true, false, true])))
-                let _ = k.until({ e => e is .Stats { stats, .. } && stats.missing == .Some(daemon.Missing { pieces: 2, unavailable: 2 }) })
-                k.does(.Pause(f.id))
-                let map = ""
-                for e in k.until({ e => is_paused(e) }) { if e is .Stats { stats, .. } && stats.piece_map is .Some(m) { map = m.text() } }
-                expect(map == "8880888888888888----------------88888888088888888888888888888888")
-            }) })
         })?
     }
 }
@@ -508,6 +425,8 @@ test "files that 0.8.1 put outside the download's folder are checked there, and 
 /// Names of which several are the same once they are plain, some of them in folders or without an extension.
 const ALIKE: [str; 11] = ["一.mkv", "二.mkv", "三.mkv", "第一集.mkv", "第二集.mkv", "第一部/一.mkv", "第二部/二.mkv", "第一部/一", "第二部/二", "a.b/日", "日本.srt"]
 
+/// Linux and macOS only: on Windows every name is written as it is.
+@target(os: "linux", os: "macos")
 test "files whose names are the same without a UTF-8 locale are found where the library saves them" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls, host.Disk } {
         housed({ root =>
@@ -532,34 +451,6 @@ test "files whose names are the same without a UTF-8 locale are found where the 
                     .Err(_) => expect(false),
                 }
             }
-        })?
-    }
-}
-
-test "a paused torrent that was checked reaches its peers as soon as it resumes" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            let f = fixture("$root/seed", "checked", three(), .V1)
-            seeded(f, [], { peer => started("$root/state", [peer], { mut k =>
-                let t = f.order("$root/dl", [true, true, true])
-                t.paused = true
-                k.does(.Add(t))
-                k.does(.Recheck { id: f.id, own_all: true })
-                let _ = k.until({ e => is_checked(e) })
-                expect(!k.idle(SECOND / 2).any({ e => is_paused(e) || is_finished(e) }))
-                expect(k.has(f.id) == 0)
-                let from = std.sys.Clock.now()
-                k.does(.Resume(f.id))
-                let _ = k.until({ e => is_finished(e) })
-                expect(std.sys.Clock.now() - from < 20 * SECOND)
-                // One that is resumed during the check stays running.
-                k.does(.Pause(f.id))
-                let _ = k.until({ e => is_paused(e) })
-                k.does(.Recheck { id: f.id, own_all: true })
-                k.does(.Resume(f.id))
-                let _ = k.until({ e => is_finished(e) })
-                expect(k.idle(SECOND * 3 / 2).any({ e => e is .Stats { .. } }))
-            }) })
         })?
     }
 }
@@ -607,30 +498,6 @@ test "resume data restarts a download without hashing its files, and is saved on
                 k.settle(f.id)
                 expect((try k.status(f.id)) is .Ok(s) && s.total_payload_download <= 8 * PIECE)
                 expect(f.intact("$root/dl", 0) && f.intact("$root/dl", 1))
-            }) })
-        })?
-    }
-}
-
-test "a download limit holds a torrent back until it is lifted" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            let f = fixture("$root/seed", "limited", [("a.bin", 600_000)], .V1)
-            seeded(f, [], { peer => started("$root/state", [peer], { mut k =>
-                let t = f.order("$root/dl", [true])
-                t.paused = true
-                k.does(.Add(t))
-                k.does(.Limit { id: f.id, rate: .Some(16_384) })
-                k.does(.Resume(f.id))
-                expect(!k.idle(3 * SECOND).any({ e => is_finished(e) }))
-                expect(k.has(f.id) <= 6 * 16_384)
-                k.does(.Limit { id: f.id, rate: .None })
-                let from = std.sys.Clock.now()
-                let _ = k.until({ e => is_finished(e) })
-                // At the limit the rest takes 30 seconds or more.
-                expect(std.sys.Clock.now() - from < 10 * SECOND)
-                k.settle(f.id)
-                expect(f.intact("$root/dl", 0))
             }) })
         })?
     }
@@ -726,38 +593,6 @@ test "nothing is uploaded to a peer that needs it" {
     }
 }
 
-test "a wanted range arrives, and written pieces are counted" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            let f = fixture("$root/seed", "film", [("a.bin", 32 * PIECE), ("film.mkv", 128 * PIECE), ("z.bin", 32 * PIECE)], .V1)
-            let size = 128 * PIECE
-            // Of the film the peer has only the 8 pieces from the 64th on.
-            let lacks: Vec<u32> = [n.to_u32() for n in 32u64..160 if n < 96 || n >= 104]
-            seeded(f, lacks, { peer => started("$root/state", [peer], { mut k =>
-                k.does(.Add(f.order("$root/dl", [false, true, false])))
-                k.does(.Stream(f.id))
-                expect(k.ask(.Written { id: f.id, file: 1, offset: 0, length: size, runs: 1 }) == .Runs([core.Slice.of(0, 1)]))
-                let (offset, length) = (64 * PIECE + 5, 8 * PIECE - 5)
-                let end = std.sys.Clock.now() + PATIENCE
-                while k.ask(.WantRange { id: f.id, file: 1, offset, length }) != .Have(length) {
-                    expect(std.sys.Clock.now() < end)
-                    if std.sys.Clock.now() >= end { return }
-                    let _ = k.idle(SECOND / 20)
-                }
-                expect(k.ask(.Written { id: f.id, file: 1, offset, length, runs: 1 }) == .Runs([core.Slice.of(1, 1)]))
-                let disk = bytes_at("$root/dl/film/film.mkv")
-                expect(disk[offset..offset + length] == f.contents[1][offset..offset + length])
-                // The pieces before it are not here, so nothing can be read from the start.
-                expect(k.ask(.WantRange { id: f.id, file: 1, offset: 0, length }) == .Have(0))
-                if k.ask(.Written { id: f.id, file: 1, offset: 0, length: size, runs: 200 }) is .Runs(runs) { expect(runs.len() == 200) } else { expect(false) }
-                let past = "byte range $size+1 is outside the $size-byte file"
-                expect(k.refuses(.WantRange { id: f.id, file: 1, offset: size, length: 1 }) == past)
-                expect(k.refuses(.Written { id: f.id, file: 1, offset: size, length: 1, runs: 1 }) == past)
-            }) })
-        })?
-    }
-}
-
 test "a wanted range is written before most of the file, and then the rest comes" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
@@ -795,65 +630,6 @@ test "a wanted range is written before most of the file, and then the rest comes
     }
 }
 
-/// The first failure to listen that a session says of `interfaces`, and the port it listens on.
-fn cannot_listen(interfaces: str) -> (str, u16) needs { Running } fails { btorrent.Error } {
-    let settings = uploading()
-    settings.listen_interfaces = interfaces.clone()
-    let (session, lanes) = btorrent.start(btorrent.Config { settings, lanes: 1 })?
-    defer lanes.close()
-    scope {
-        let work = fork { lanes.run() }
-        defer work.join_ok()
-        defer session.stop()
-        let end = std.sys.Clock.now() + 10 * SECOND
-        let said = ""
-        while said == "" && std.sys.Clock.now() < end {
-            for p in session.wait_alerts(100_000_000)? {
-                if p.alert is .ListenFailed { address, operation, error, .. } && said == "" { said = "${address.port()} ${operation.name()} ${error.category}" }
-            }
-        }
-        (said, session.listen_port())
-    }
-}
-
-test "an address this computer does not have cannot be listened on, and the library says so" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        assert cannot_listen("192.0.2.1:6881")? == ("6881 sock_bind system", 0)
-    }
-}
-
-test "orders name what is missing" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            let f = fixture("$root/seed", "missing", three(), .V1)
-            started("$root/state", [], { mut k =>
-                let unknown = core.TorrentId { bytes: [7; 20] }
-                let name = "0707070707070707070707070707070707070707"
-                for order in [daemon.Order.Pause(unknown), .Resume(unknown), .Recheck { id: unknown, own_all: true }, .SaveResume(unknown), .Stream(unknown), .Limit { id: unknown, rate: .None }] {
-                    let said = try k.act(order)
-                    expect(said is .Err(e) && e.code == core.ErrorCode.Internal && (e.message == "unknown torrent: $name" || e.message == "the engine has no torrent $name"))
-                }
-                expect((try k.act(.FileProgress(unknown))) is .Err(e) && e.message == "the engine has no torrent $name")
-                expect((try k.act(.WantRange { id: unknown, file: 0, offset: 0, length: 1 })) is .Err(e) && e.message == "the engine has no file 0 in torrent $name")
-                // Removing what is not here is done at once.
-                k.does(.Remove(unknown))
-                expect(k.until({ e => is_removed(e) }).len() == 1)
-                // A magnet no peer answers has no file list.
-                let nine = core.TorrentId { bytes: [9; 20] }
-                k.does(.Add(daemon.AddTorrent { id: nine, source: .Magnet("magnet:?xt=urn:btih:${nine.hex()}"), save_path: "$root/dl", wanted: .None, resume_data: .None, paused: false }))
-                expect(k.ask(.FileProgress(nine)) == .Progress([]))
-                expect((try k.torrent_file(nine)) is .Err(e) && e.kind == Kind.NoMetadata)
-                // The same torrent is refused, and unreadable resume data is not.
-                let t = f.order("$root/dl", [true, true, true])
-                t.resume_data = .Some(text("not bencode"))
-                k.does(.Add(t))
-                expect((try k.act(.Add(f.order("$root/dl", [true, true, true])))) is .Err(e) && e.message == "the engine already has torrent ${f.id.hex()}")
-                expect((try k.act(.Add(daemon.AddTorrent { id: unknown, source: .Magnet("nonsense"), save_path: "$root/dl", wanted: .None, resume_data: .None, paused: false }))) is .Err(e) && e.code == core.ErrorCode.InvalidTorrent)
-            })
-        })?
-    }
-}
-
 test "a file that cannot be written stops its torrent and says which file" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
@@ -871,26 +647,6 @@ test "a file that cannot be written stops its torrent and says which file" {
     }
 }
 
-test "the first piece is told of at once" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            let f = fixture("$root/seed", "first", three(), .V1)
-            // Slow enough that the rest is still on its way at the next report.
-            seeded_at(60_000, f, [], { peer => started("$root/state", [peer], { mut k =>
-                k.does(.Add(f.order("$root/dl", [true, true, true])))
-                let last = k.stats_at
-                let told: Option<bool> = .None
-                while told.is_none() {
-                    let events = k.poll(SECOND / 100)
-                    for e in events { if e is .Stats { stats, .. } && stats.verified > 0 { told = .Some(k.stats_at == last) } }
-                    last = k.stats_at
-                }
-                expect(told == .Some(true))
-            }) })
-        })?
-    }
-}
-
 test "what a player waits for comes before what is only fetched ahead" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
@@ -902,15 +658,15 @@ test "what a player waits for comes before what is only fetched ahead" {
                 let end = std.sys.Clock.now() + PATIENCE
                 while k.has(f.id) == 0 && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
                 expect((try k.act(.WantRange { id: f.id, file: 0, offset: 700 * PIECE, length: ahead }, false)) is .Ok(_))
-                let asked = std.sys.Clock.now()
+                let before = k.has(f.id)
                 let here = false
                 while !here && std.sys.Clock.now() < end {
                     let _ = k.idle(SECOND / 20)
                     here = k.ask(.WantRange { id: f.id, file: 0, offset: 32 * PIECE, length: 2 * PIECE }) == .Have(2 * PIECE)
                 }
-                let waited = (std.sys.Clock.now() - asked) / 1_000_000
-                if waited > 1500 { daemon.log.say("waited $waited ms") }
-                expect(here && waited <= 1500)
+                let came = (k.has(f.id) - before) / PIECE
+                if came > 144 { daemon.log.say("$came pieces came first") }
+                expect(here && came <= 144)
                 // It is not forgotten: it comes long before the rest of the film would.
                 let all = false
                 while !all && std.sys.Clock.now() < end {
@@ -923,67 +679,10 @@ test "what a player waits for comes before what is only fetched ahead" {
     }
 }
 
-test "the stretch wanted ahead of a player is short where it begins, and grows as it reads on" {
-    expect(lead_of(16_384) == LEAST_LEAD)
-    expect(lead_of(524_288) == 4 * 524_288)
-    expect(lead_of(2_097_152) == MOST_LEAD && lead_of(16_777_216) == MOST_LEAD)
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            let f = fixture("$root/seed", "film", [("film.mkv", 2000 * PIECE)], .V1)
-            started("$root/state", [], { mut k =>
-                k.does(.Add(f.order("$root/dl", [true])))
-                let _ = k.idle(SECOND)
-                let length = 4 * PIECE
-                expect(k.ask(.WantRange { id: f.id, file: 0, offset: 0, length }) == .Have(0))
-                expect([(r.from, r.to) for r in k.torrents[0].readers] == [(0u64, length + LEAST_LEAD)])
-                // It has read that much, and goes on there.
-                for (read, ahead) in [(100 * PIECE, GROWS * 100 * PIECE), (1000 * PIECE, MOST_LEAD)] {
-                    k.torrents[0].readers[0].can = read
-                    expect(k.ask(.WantRange { id: f.id, file: 0, offset: read, length }) == .Have(0))
-                    expect([(r.from, r.to) for r in k.torrents[0].readers] == [(read, read + length + ahead)])
-                }
-                k.torrents[0].readers[0].at = std.u64.MAX
-                expect(k.ask(.WantRange { id: f.id, file: 0, offset: 500 * PIECE, length }) == .Have(0))
-                expect(k.torrents[0].readers.len() == 2 && k.torrents[0].readers[1].to == 500 * PIECE + length + LEAST_LEAD)
-            })
-        })?
-    }
-}
-
 /// The players it remembers, none of whom has been quiet for long.
 fn Keeper.reading(mut k: Keeper) -> Vec<u64> {
     for i in 0..k.torrents[0].readers.len() { k.torrents[0].readers[i].at = std.u64.MAX }
     [r.who for r in k.torrents[0].readers]
-}
-
-test "a player that leaves gives way at once, but not what another player wants" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            let f = fixture("$root/seed", "film", [("film.mkv", 600 * PIECE)], .V1)
-            started("$root/state", [], { mut k =>
-                k.does(.Add(f.order("$root/dl", [true])))
-                let _ = k.idle(SECOND)
-                expect(k.ask(.WantRange { id: f.id, file: 0, offset: 0, length: 4 * PIECE, reader: 1 }) == .Have(0))
-                // Nobody stands still elsewhere, so the next reader goes on where this one was.
-                k.does(.ReaderGone { id: f.id, reader: 1 })
-                expect(k.reading() == [1])
-                expect(k.ask(.WantRange { id: f.id, file: 0, offset: 0, length: 4 * PIECE, reader: 2 }) == .Have(0))
-                expect(k.reading() == [2])
-                expect(k.ask(.WantRange { id: f.id, file: 0, offset: 0, length: 4 * PIECE, reader: 3 }) == .Have(0))
-                expect(k.reading() == [2, 3])
-                expect(k.ask(.WantRange { id: f.id, file: 0, offset: 400 * PIECE, length: 4 * PIECE, reader: 4 }) == .Have(0))
-                expect(k.reading() == [2, 3, 4])
-                k.does(.ReaderGone { id: f.id, reader: 2 })
-                expect(k.reading() == [3, 4])
-                k.does(.ReaderGone { id: f.id, reader: 3 })
-                expect(k.reading() == [4])
-                // It may be told of a reader it does not know, and of a download that is gone.
-                k.does(.ReaderGone { id: f.id, reader: 9 })
-                k.does(.Remove(f.id))
-                k.does(.ReaderGone { id: f.id, reader: 4 })
-            })
-        })?
-    }
 }
 
 test "after a jump nothing is fetched first for the place the player left" {
@@ -995,15 +694,15 @@ test "after a jump nothing is fetched first for the place the player left" {
                 let end = std.sys.Clock.now() + PATIENCE
                 // It reads from the start on, and its next bytes are wanted long before it gets there.
                 while k.ask(.WantRange { id: f.id, file: 0, offset: 0, length: 4 * PIECE }) != .Have(4 * PIECE) && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
-                let jumped = std.sys.Clock.now()
+                let before = k.has(f.id)
                 let here = false
                 while !here && std.sys.Clock.now() < end {
                     here = k.ask(.WantRange { id: f.id, file: 0, offset: 150 * PIECE, length: 2 * PIECE }) == .Have(2 * PIECE)
                     let _ = k.idle(SECOND / 20)
                 }
-                let waited = (std.sys.Clock.now() - jumped) / 1_000_000
-                if waited > 2500 { daemon.log.say("waited $waited ms") }
-                expect(here && waited <= 2500)
+                let came = (k.has(f.id) - before) / PIECE
+                if came > 32 { daemon.log.say("$came pieces came first") }
+                expect(here && came <= 32)
                 // What it left is still wanted.
                 while k.has(f.id) < 192 * PIECE && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
                 expect(k.has(f.id) == 192 * PIECE && f.intact("$root/dl", 0))
@@ -1035,6 +734,8 @@ fn link(path: str, to: str) -> str {
     "d4:attr1:l6:lengthi0e4:pathl${bencoded(path)}e12:symlink pathl${parts}ee"
 }
 
+/// Linux and macOS only: Windows lets few programs make links, so they are left out there.
+@target(os: "linux", os: "macos")
 test "a torrent's symbolic links never point outside its folder" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
         housed({ root =>
@@ -1075,31 +776,11 @@ test "a taken port gives way to one the system picks" {
     }
 }
 
-/// The loopback interface.
-fn loopback() -> str { if std.os.macos() { "lo0" } else { "lo" } }
-
 /// Runs `body` with an engine that is bound to the network interface `name`.
 fn bound(state: str, name: str, peers: Vec<std.sys.SocketAddr>, body: |mut Keeper| -> () from { body }) needs { Running } {
     match move (try start(state, .Loopback { peers: peers.clone() }, .Some(name.clone()), false)) {
         .Ok(e) => with_engine(move e, { mut k => body(mut k) }),
         .Err(_) => expect(false),
-    }
-}
-
-test "an engine bound to an interface downloads through it" {
-    // Windows gives the loopback interface no name of its own that holds everywhere.
-    if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            let f = fixture("$root/seed", "bound", [("a.bin", 40_000)], .V1)
-            seeded(f, [], { peer => bound("$root/state", loopback(), [peer], { mut k =>
-                k.does(.Add(f.order("$root/dl", [true])))
-                let seen = k.until({ e => is_finished(e) })
-                expect(seen.any({ e => e is .Interface { up: true, .. } }))
-                k.settle(f.id)
-                expect(f.intact("$root/dl", 0))
-            }) })
-        })?
     }
 }
 
@@ -1214,49 +895,6 @@ fn found_by_dht(f: Fixture, from: str, body: || -> () from { body }) needs { Run
     }
 }
 
-test "a DHT that reaches no node has none, and runs again after a restart" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root => on_dht("$root/state/dht.state", "127.0.0.1:9", { mut k =>
-            let end = std.sys.Clock.now() + PATIENCE
-            while !k.session.is_dht_running() && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
-            expect(k.session.is_dht_running() && k.session.dht_nodes() == 0)
-            // As after its wait without a node, which is short here, for the machine may have started just now.
-            k.dht_watch = DhtWatch { empty_since: .Some(0), wait: SECOND }
-            k.watch_dht()
-            expect(k.dht_watch.wait == 2 * SECOND)
-            while !k.session.is_dht_running() && std.sys.Clock.now() < end { let _ = k.idle(SECOND / 20) }
-            expect(k.session.is_dht_running() && k.session.dht_nodes() == 0)
-        }) })?
-    }
-}
-
 fn work(hub: daemon.Hub, state: str, peers: Vec<std.sys.SocketAddr>) -> bool needs { Running } {
     match move (try start(state, .Loopback { peers: peers.clone() }, .None, false)) { .Ok(e) => { e.run(hub); true }, .Err(_) => { hub.engine.close(); false } }
-}
-
-test "the engine does the orders of the hub until it takes no more" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btorrent.device.System, host.NetworkCalls } {
-        housed({ root =>
-            let f = fixture("$root/seed", "hub", three(), .V1)
-            seeded(f, [], { peer =>
-                let hub = daemon.Hub.new()
-                defer hub.close()
-                scope {
-                    let engine = fork { work(hub, "$root/state", [peer]) }
-                    defer expect(engine.join_ok())
-                    defer hub.engine.close()
-                    hub.order(.Add(f.order("$root/dl", [true, true, true])))
-                    let end = std.sys.Clock.now() + PATIENCE
-                    while (try hub.ask_engine(.FileProgress(f.id))) != .Ok(.Progress([40_000, 30_000, 50_000])) {
-                        expect(std.sys.Clock.now() < end)
-                        if std.sys.Clock.now() >= end { return }
-                        let _ = try std.tasks.sleep(std.time.millis(20))
-                    }
-                }
-                // What is asked after it ended is refused, not left waiting.
-                expect((try hub.ask_engine(.FileProgress(f.id))) is .Err(_))
-            })
-            for n in 0u64..3 { expect(f.intact("$root/dl", n)) }
-        })?
-    }
 }

@@ -10,7 +10,9 @@ const S: u64 = 1_000_000_000
 /// The machine every engine in these tests runs on, so none probes the real one.
 const MAC: str = r#"{"os": "macos", "display": {"width": 3024, "height": 1964, "hdr": true}, "arch": "arm64", "language": "en"}"#
 
-fn asked_for() -> bool needs { std.sys.Env } { std.sys.Env.var(PROGRAM).is_some() }
+/// Linux and macOS only: a test's home has the variables of those systems, and what stands in for a player, a service or a release
+/// is a shell script. `pkg/checks/windows.ps1` tries the program on Windows.
+fn asked_for() -> bool needs { std.sys.Env } { !(std.os.target() is .Windows) && std.sys.Env.var(PROGRAM).is_some() }
 
 /// A home whose engine sees only the variables a test sets. `program` is what it runs, and `built` the program under test,
 /// which stops the engine at the end.
@@ -24,7 +26,7 @@ struct Run { code: u8, out: str, err: str }
 /// this machine away for a minute.
 fn Home.new() -> Home needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let temp = std.r#test.TempDir.with_prefix("home")?
-    let dir = temp.path()
+    let dir = host.folder(temp)
     let vars: Map<str, str> = Map.new()
     for p in [("HOME", dir.clone()), ("TORRENTIAL_HOME", "$dir/th"), (daemon.hooks.NETWORK, "loopback"), (daemon.hooks.HTTP_PORT, "0"), (daemon.hooks.MACHINE, MAC.clone())] { let _ = vars.insert(p.0.clone(), p.1.clone()) }
     for name in ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"] { if std.sys.Env.var(name) is .Some(v) { let _ = vars.insert(name.clone(), v) } }
@@ -203,9 +205,6 @@ fn Home.line(h: Home, line: str) -> std.sys.Command { h.command(core.text.split(
 /// The same, with what it prints in the file `out`, so that a test sees the first line of a command that goes on.
 fn Home.line_into(h: Home, line: str, out: str) -> std.sys.Command { h.command_of("/bin/sh", ["-c", "exec \"$$0\" $line > '$out'", h.program.clone()]) }
 
-/// The same, with what it says on stderr in the file `log`, and its process ID in `log` with `.pid` after its name.
-fn Home.line_log(h: Home, line: str, log: str) -> std.sys.Command { h.command_of("/bin/sh", ["-c", "echo $$$$ > '$log.pid'; exec \"$$0\" $line 2> '$log'", h.program.clone()]) }
-
 /// What `cmd` printed. One that could not run says why on stderr.
 fn told(cmd: std.sys.Command) -> Run needs { std.sys.Process } {
     let run: Result<Run, std.sys.IoError> = try ran(cmd)
@@ -214,15 +213,6 @@ fn told(cmd: std.sys.Command) -> Run needs { std.sys.Process } {
 
 /// What `torrential <line>` printed. The same as `say`, for a body that runs beside a server.
 fn Home.ask(h: Home, line: str) -> Run needs { std.sys.Process } { told(h.line(line)) }
-
-/// The same with the variables `also` besides the home's own.
-fn Home.ask_with(h: Home, line: str, also: Vec<(str, str)>) -> Run needs { std.sys.Process } {
-    let cmd = h.line(line)
-    let env = cmd.env.clone() ?? []
-    for v in also { env.push("${v.0}=${v.1}") }
-    cmd.env = .Some(env)
-    told(cmd)
-}
 
 /// The JSON of a command that succeeds.
 fn Home.doc(h: Home, line: str) -> std.json.Value needs { std.sys.Process } {
