@@ -6,13 +6,14 @@ pub fn tui_run(env: daemon.Env) -> u8 needs { std.sys.Host, std.os.Libc, host.Ca
     let settings: Option<daemon.config.Config> = try daemon.config.Config.load(paths, env)
     let downloads = match settings { .Some(config) => config.downloads_dir(paths), .None => paths.downloads.clone() }
     let colors = tui.ColorMode.detect({ key => env.get(key) })
-    provide { EngineBackend(paths, downloads, env, std.sys.Env.snapshot()), TuiEnding(env), tui.term.Terminal.Live } { tui.run(colors, env.home()) }
+    provide { EngineBackend(paths, downloads, env, std.sys.Env.snapshot()), TuiEnding(env, cli.output.has_color(2)), tui.term.Terminal.Live } { tui.run(colors, env.home()) }
     0
 }
 
 /// Ends the process once the terminal is as it was, or starts the torrential an update installed in its place, since a
-/// question to the engine may still wait for its answer.
-layer TuiEnding(env: daemon.Env): tui.Ending needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc } {
+/// question to the engine may still wait for its answer. `colors` says whether an error shows in colour: Blood 0.0.26 builds no
+/// layer for Windows that asks the console itself.
+layer TuiEnding(env: daemon.Env, colors: bool): tui.Ending needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc } {
     fn ended(how: Result<tui.Exit, str>) {
         let done: Result<(), core.Error> = try {
             match how {
@@ -21,7 +22,7 @@ layer TuiEnding(env: daemon.Env): tui.Ending needs { std.sys.Env, std.sys.Fs, st
                 .Err(why) => fail core.Error.internal("the terminal UI stopped: $why"),
             }
         }
-        std.sys.Process.exit(match done { .Ok(_) => 0, .Err(e) => { cli.output.print_error(.Human, e); daemon.exit.code(e.code) } })
+        std.sys.Process.exit(match done { .Ok(_) => 0, .Err(e) => { cli.output.print_error_as(e, colors); daemon.exit.code(e.code) } })
     }
 }
 

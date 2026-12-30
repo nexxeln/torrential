@@ -21,7 +21,7 @@ On Windows, in PowerShell:
 irm https://raw.githubusercontent.com/nexxeln/torrential/main/install.ps1 | iex
 ```
 
-The script puts one file at `~/.local/bin/torrential`, or `%LOCALAPPDATA%\Programs\torrential` on Windows. torrential runs on macOS 14 or later on Apple silicon, on 64-bit Linux, and on 64-bit Windows 10 or later.
+The script puts one file at `~/.local/bin/torrential`, or `%LOCALAPPDATA%\Programs\torrential` on Windows. torrential runs on macOS 14.4 or later on Apple silicon, on 64-bit Linux, and on 64-bit Windows 10 or later.
 
 The engine starts at login and keeps running, so your phone and TV can always reach it. It resumes downloads after a restart and installs updates when nothing is playing. To stop it starting at login, run `torrential engine uninstall`.
 
@@ -32,7 +32,7 @@ torrential is written in [Blood](https://github.com/anomalyco/blood). These comm
 
 ```sh
 sudo apt-get install -y git curl clang-20 lld-20 llvm-20
-curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh | sh -s -- --version 0.0.19
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.26/tools/install/install.sh | sh -s -- --version 0.0.26
 export PATH="$HOME/.blood/bin:/usr/lib/llvm-20/bin:$PATH" BLOOD_CC=clang-20
 
 git clone https://github.com/nexxeln/torrential
@@ -66,7 +66,17 @@ docker run -d --name torrential --network host --restart unless-stopped \
 docker exec torrential torrential devices add
 ```
 
-Templates for [Unraid](docker/unraid/torrential.xml) and [TrueNAS](docker/truenas/torrential.yaml) set the same up. A newer image updates it. Its config file is `/data/config/config.yaml`.
+Templates for [Unraid](docker/unraid/torrential.xml) and [TrueNAS](docker/truenas/torrential.yaml) set the same up. Its config file is `/data/config/config.yaml`.
+
+A newer image updates it. Stop the old container first, so that torrential saves what it is downloading, and start the new one with the same `docker run` line as before:
+
+```sh
+docker pull ghcr.io/nexxeln/torrential
+docker stop -t 60 torrential
+docker rm torrential
+```
+
+With Compose, run `docker compose pull`, `docker compose stop -t 60`, then `docker compose up -d`. Don't use `docker rm -f` on a running torrential: it ends the engine before it can save.
 
 To watch away from home, install [Tailscale](https://tailscale.com) on the server and on your devices. The pairing link and QR code then use the server's tailnet name, which works from any network with no port opened. With a domain of your own, put [Caddy](https://caddyserver.com) in front, which gets the HTTPS certificate, and set `public_address` in the config file so pairing links use it:
 

@@ -192,7 +192,7 @@ fn download_detail(mut buf: tui.draw.Buffer, s: tui.State, job: core.Job, g: Gri
     put(mut buf, detail, row, room, tui.format.middle(path, room.to_u64()), pencil)
     put(mut buf, detail, row + 1, room, fitted(download_facts(s, job, at.narrow()), room), pencil)
     row += 2
-    if job.status is .Error { error } {
+    if tui.layout.trouble(job) is .Some(error) {
         put(mut buf, detail, row, room, error.message, fg(tui.theme.ERROR))
         row += 1
         if error.hint is .Some(hint) {
@@ -214,8 +214,10 @@ fn download_detail(mut buf: tui.draw.Buffer, s: tui.State, job: core.Job, g: Gri
         let name_room = g.rule - 2 - detail
         let name = tui.format.middle(tui.leaf(file.path), name_room.to_u64())
         put(mut buf, detail, row, name_room, name, if here { bold(tui.theme.INK) } else { fg(tui.theme.TEXT) })
-        share_mark(mut buf, g.rule, row, g.rule_cells, file.verified, .Some(file.size), s.getting(job))
-        put_right(mut buf, g.percent, row, tui.format.percent(file.verified, file.size), pencil)
+        if job.error_of(file.index).is_some() { put_right(mut buf, g.percent, row, "left alone", fg(tui.theme.ERROR)) } else {
+            share_mark(mut buf, g.rule, row, g.rule_cells, file.verified, .Some(file.size), s.getting(job))
+            put_right(mut buf, g.percent, row, tui.format.percent(file.verified, file.size), pencil)
+        }
         if !at.narrow() { put_right(mut buf, g.right, row, tui.format.size(file.size), pencil) }
         row += 1
     }

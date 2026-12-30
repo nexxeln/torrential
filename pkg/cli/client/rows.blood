@@ -76,6 +76,17 @@ pub fn waiting_line(jobs: [core.Job]) -> Option<str> {
     .None
 }
 
+/// What a download goes on without, each with why, and what to do.
+pub fn left_alone(job: core.Job, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if job.status is .Error { .. } { return out }
+    for f in job.file_errors {
+        out.push("$id error[${f.error.code.word()}]: ${core.text.sanitize(f.error.message)}")
+        if f.error.hint is .Some(hint) { out.push("hint: $hint") }
+    }
+    out
+}
+
 pub fn next_for_stopped(s: core.JobStatus, id: str) -> Option<str> {
     match s {
         .Error { error } => if error.next.is_some() { error.next.clone() } else if error.code == .TooLarge { .None } else { .Some("torrential resume $id") },

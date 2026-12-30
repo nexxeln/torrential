@@ -154,6 +154,20 @@ pub fn claimed(destination: str, owner: core.TorrentId, name: str, taken: Vec<st
         .hinted(hint)
 }
 
+/// Why the engine goes on without `files` of the download `id`, or stops when it has no others to load.
+pub fn in_the_way(id: core.TorrentId, files: Vec<daemon.Blocked>) -> core.Error {
+    let retry = "torrential resume ${short(id)}"
+    let one = files.len() == 1
+    let name = if one { daemon.files.name(files[0].path) ?? files[0].path.clone() } else { "${files.len()} files" }
+    let what = if one { "$name does not match what torrential saved, so torrential leaves it alone" } else { "$name do not match what torrential saved, so torrential leaves them alone" }
+    let error = core.Error.new(.PathConflict, core.text.sanitize(what))
+        .detailed(paths([f.path.clone() for f in files]))
+        .hinted("move ${if one { "it" } else { "them" }} away and run $retry to download ${if one { "it" } else { "them" }} again; torrential verify ${short(id)} --repair writes over what is there")
+        .then(retry)
+    error.files = .Some([f.file for f in files])
+    error
+}
+
 /// The first of `paths` that is not free, with the error when the disk could not say. Only a path the disk
 /// answers is not there is free: one it cannot read may hold a file.
 pub fn taken(paths: Vec<str>) -> Option<(str, Option<str>)> needs { daemon.Disk } {

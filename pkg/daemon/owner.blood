@@ -459,9 +459,10 @@ fn Owner.stream_file(o: Owner, id: core.TorrentId, index: u32) -> StreamFile nee
         let n = index.to_u64()
         if job.metainfo is .Some(m) && job.wanted() is .Some(wanted) && n < m.files.len() && wanted[n] {
             let file = m.files[n]
+            if job.blocked_by(index) is .Some(why) { fail why }
             return StreamFile {
                 path: daemon.layout.path(m, file, job.record.dir), torrent: m.name.clone(), inside: file.path.clone(), size: file.size,
-                complete: job.record.intent is .Done { .. },
+                complete: job.record.intent is .Done { .. } || job.is_whole(index),
             }
         }
     }
@@ -845,7 +846,9 @@ fn Owner.play(mut o: Owner, p: PlayCommand) -> (core.Job, Metainfo) needs { host
             }
         },
     }
-    if o.jobs[o.index(id)].record.intent is .Paused | .Failed { .. } { let _ = o.resume(.Some([id]))? }
+    let whole = p.files.all({ f => o.jobs[o.index(id)].is_whole(f) })
+    if o.jobs[o.index(id)].record.intent is .Paused | .Failed { .. } { if !whole { let _ = o.resume(.Some([id]))? } }
+    else if p.files.any({ f => o.jobs[o.index(id)].blocked_by(f).is_some() }) { o.look_again(id) }
     if p.title is .Some(t) { o.holds.test(id, t.hold, before) }
     if p.finish == Finish.Stream {
         let _ = o.streamed.insert(id)

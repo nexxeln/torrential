@@ -55,7 +55,7 @@ pub fn App.picture_heard(mut a: App, move m: PictureMsg, ev: web.js.Val) needs {
                 return
             }
             a.pictures.loaded.put(src, true)
-            if web.Browser.steady() - (match a.pictures.asked.get(src) { .Some(at) => at.to_owned(), .None => 0.0 }) > CACHED_MS { a.pictures.fading.put(src, true) }
+            if web.Browser.steady() - (match a.pictures.asked.get(src) { .Some(at) => at, .None => 0.0 }) > CACHED_MS { a.pictures.fading.put(src, true) }
         }
         .Failed { src } => a.pictures.missing.put(src, true),
         .Gone { src } => {

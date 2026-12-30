@@ -3,7 +3,7 @@ namespace core
 const HASH: str = "9b521219bc48550140a666f74a29048ed78e933b"
 
 /// Whether `x` writes as `json` and `json` reads as `x`.
-fn both_ways<T: core.Wire + std.Eq>(x: T, json: str) -> bool fails { std.json.Bad } { core.json.encode(x) == json && core.json.decode<T>(json)? == x }
+fn both_ways<T: core.Wire + std.Eq + std.Storable>(x: T, json: str) -> bool fails { std.json.Bad } { core.json.encode(x) == json && core.json.decode<T>(json)? == x }
 
 fn has(json: str, part: str) -> bool { std.text.contains(json, part) }
 
@@ -89,7 +89,9 @@ test "a job names a title only when playing one made it, and holds its status be
     assert core.json.decode<Job>("$start,\"state\":\"queued\",$end,\"place\":\"plays\"}")?.place == Place.Plays
 }
 
-fn target(input: str) -> Target fails { Error } { Target.parse(input, "/srv", { p => p == "/srv/film" || p == "/srv/9b5212" || p == "/srv/./9b5212" })? }
+const SRV: str = if std.os.target() is .Windows { "C:\\srv\\" } else { "/srv/" }
+
+fn target(input: str) -> Target fails { Error } { Target.parse(input, SRV[0..SRV.len() - 1], { p => p == "${SRV}film" || p == "${SRV}9b5212" || p == "${SRV}./9b5212" })? }
 
 test "a target reads in a fixed order" {
     let hash = parse_infohash(HASH).get()?
@@ -99,7 +101,7 @@ test "a target reads in a fixed order" {
         ("https://example.org/a.torrent", .TorrentUrl("https://example.org/a.torrent")), ("tt0063350", .Title(VideoRef.parse("tt0063350")?)),
         (" tt0903747:3:5 ", .Title(VideoRef.parse("tt0903747:3:5")?)),
         // A file named like an ID does not hide the ID.
-        ("film", .TorrentFile("/srv/film")), ("./9b5212", .TorrentFile("/srv/./9b5212")),
+        ("film", .TorrentFile("${SRV}film")), ("./9b5212", .TorrentFile("${SRV}./9b5212")),
     ]
     for c in cases { assert target(c.0)? == c.1 }
     for bad in ["9b5", "tt12", "missing.torrent", "abcdefgé"] {

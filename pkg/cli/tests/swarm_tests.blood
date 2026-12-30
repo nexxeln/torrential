@@ -44,6 +44,19 @@ fn Home.get(h: Home, line: str) -> std.json.Value needs { std.sys.Process } { h.
 /// The result of a command that changes one download.
 fn Home.change(h: Home, line: str) -> str needs { std.sys.Process } { at(h.doc(line), "changes.0.result") }
 
+/// The same for a download that has just stopped. It says `error` a moment before the engine is done with its files, and until
+/// then a check is refused, so this one asks again for a minute.
+fn Home.change_stopped(h: Home, line: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 60 * S
+    let run = h.ask("$line --json")
+    while run.code == 4 && at(run.doc(), "error.message").ends_with(" is busy saving its state") && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(100))
+        run = h.ask("$line --json")
+    }
+    assert (run.code, run.err.clone()) == (0, "")
+    at(run.doc(), "changes.0.result")
+}
+
 fn Home.stop(h: Home) needs { std.sys.Process } { let _ = h.doc("daemon stop") }
 
 /// Ends the engine as a crash would, and says whether it is gone.
@@ -80,6 +93,14 @@ fn damage(path: str, offset: u64) needs { std.sys.Fs } {
     let bytes: Vec<u8> = std.sys.Fs.read(path) ?? []
     if offset < bytes.len() { bytes[offset] ^= 255 }
     put_bytes(path, bytes) ?? ()
+}
+
+/// Damages the last byte of each of the first `pieces` pieces, which lie in the file at `path`. The file keeps its time and the
+/// start of every piece, so only hashing shows it.
+fn damage_each_piece(path: str, pieces: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let time = std.sys.Fs.stat(path)?.modified
+    for p in 1..pieces + 1 { damage(path, p * PIECE_SIZE - 1) }
+    std.sys.Fs.set_times(path, .Omit, .At { value: time })?
 }
 
 /// Runs `body` while the seeder sends.
@@ -343,33 +364,34 @@ test "a killed engine resumes by itself without downloading verified pieces agai
     }
 }
 
-/// The verified count saved with the resume data is read when its alert arrives, and the resume data can trail it by the
-/// pieces still being written, so only "some, at most that" holds.
+/// Only pieces of a.bin and one that it shares with b.bin are to be had, so a.bin is whole when the engine ends.
 @timeout(secs: 200)
 test "a killed engine trusts its last periodic save instead of hashing the files" {
     provide { host.Calls, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         if !asked_for() { return }
         let f = big(8)
-        let seeder = Seeder.new(f, SLOW)?
+        let seeder = Seeder.new(f, 0)?
         defer (move seeder).close()
+        for i in 74..seeder.has.len() { seeder.has[i] = false }
         let home = Home.seeded(seeder.address())?
         defer (move home).close()
         home.set(daemon.hooks.SAVE_RESUME_EVERY, "1s")
+        let saved = 74 * PIECE_SIZE
         seeder.during({ =>
             let _ = home.get(f.torrent_file(home))
-            let _ = home.until(f.id(), { job => verified(job) >= f.total() / 3 })
+            let _ = home.until(f.id(), { job => verified(job) == saved })
         })
         std.sys.Clock.sleep(std.time.millis(3000))
-        let saved = verified(home.job(f.id()))
         assert home.crash()
-        for name in ["a.bin", "b.bin"] {
-            let path = f.downloaded(home, name)
-            if there(path) { put_bytes(path, [0u8 for _ in 0..std.sys.Fs.stat(path)?.len])? }
-        }
+        let path = f.downloaded(home, "a.bin")
+        assert f.intact(home, "a.bin")
+        damage_each_piece(path, 73)?
         let job = home.until(f.id(), { job => state(job) == "downloading" })
         assert (state(job), verified(job)) == ("downloading", saved)
-        let kept = sum(home.by_file(f.short()))
-        assert kept >= 1 && kept <= saved
+        let size = f.file("a.bin").len()
+        assert home.by_file(f.short()) == [size, saved - size]
+        let hurt: Vec<u8> = std.sys.Fs.read(path)?
+        assert hurt.len() == size && [p for p in 0..73 if hurt[(p + 1) * PIECE_SIZE - 1] == f.bytes[(p + 1) * PIECE_SIZE - 1]].is_empty()
     }
 }
 
@@ -550,6 +572,188 @@ test "verify reports a corrupted byte and --repair fixes it" {
             assert home.change("verify $short --repair") == "checking"
             assert home.ask("wait $short").code == 0
             assert f.intact(home, "a.bin")
+            seeder.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+/// Puts a file of a person's own in the place of the paused download's a.bin, has it checked, and goes on.
+fn case_a_check_leaves_a_persons_file(seed: u64, restarted: bool) needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let f = big(seed)
+    let seeder = Seeder.new(f, SLOW)?
+    defer (move seeder).close()
+    let home = Home.seeded(seeder.address())?
+    defer (move home).close()
+    let (short, path) = (f.short(), f.downloaded(home, "a.bin"))
+    let own: Vec<u8> = [7u8 for _ in 0..f.file("a.bin").len()]
+    scope {
+        let serving = fork { seeder.serve() }
+        let _ = home.get(f.torrent_file(home))
+        let _ = home.until(f.id(), { job => verified(job) >= f.total() / 3 })
+        assert home.change("pause $short") == "paused"
+        put_bytes(home.path("own.bin"), own) ?? ()
+        std.sys.Fs.rename(home.path("own.bin"), path) ?? ()
+        if restarted { home.stop() }
+        let _ = home.ask("verify $short")
+        let _ = home.until(f.id(), { job => state(job) != "checking" })
+        assert (try std.sys.Fs.read(path)) == Result.Ok(own.clone())
+        let _ = home.change("resume $short")
+        let job = home.until(f.id(), { job => state(job) == "error" || state(job) == "done" })
+        assert (state(job), at(job, "error.code")) == ("error", "path_conflict")
+        assert (try std.sys.Fs.read(path)) == Result.Ok(own.clone())
+        assert f.intact(home, "b.bin")
+        assert home.change_stopped("verify $short") == "checking"
+        let checked = home.until(f.id(), { job => state(job) != "checking" })
+        assert (state(checked), at(checked, "error.code")) == ("error", "path_conflict")
+        assert (try std.sys.Fs.read(path)) == Result.Ok(own.clone())
+        assert home.change("verify $short --repair") == "checking"
+        assert home.ask("wait $short").code == 0
+        assert f.all_intact(home)
+        seeder.stop()
+        std.tasks.Task.join_ok(move serving)
+    }
+}
+
+@timeout(secs: 200)
+test "a check that only reports leaves a person's own file in a paused download alone, and --repair writes over it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { if asked_for() { case_a_check_leaves_a_persons_file(20, false)? } }
+}
+
+@timeout(secs: 200)
+test "a check that only reports leaves a person's own file alone after a restart too" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { if asked_for() { case_a_check_leaves_a_persons_file(21, true)? } }
+}
+
+@timeout(secs: 200)
+test "a person's own file in the place of the only one is named the same way after a check" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = Fixture.new("only", [("a.bin", 1200000)], 24)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let (short, path) = (f.short(), f.downloaded(home, "a.bin"))
+        let own: Vec<u8> = [7u8 for _ in 0..1200000]
+        let said = "a.bin does not match what torrential saved, so torrential leaves it alone"
+        scope {
+            let serving = fork { seeder.serve() }
+            let _ = home.get(f.torrent_file(home))
+            let _ = home.until(f.id(), { job => verified(job) >= f.total() / 3 })
+            assert home.change("pause $short") == "paused"
+            put_bytes(home.path("own.bin"), own) ?? ()
+            std.sys.Fs.rename(home.path("own.bin"), path) ?? ()
+            for line in ["verify $short", "resume $short", "verify $short", "verify $short", "resume $short"] {
+                let _ = home.change_stopped(line)
+                let job = home.until(f.id(), { job => state(job) == "error" })
+                assert (line.clone(), at(job, "error.code"), at(job, "error.message")) == (line.clone(), "path_conflict", said.clone())
+                assert (try std.sys.Fs.read(path)) == Result.Ok(own.clone())
+            }
+            home.stop()
+            assert at(home.job(f.id()), "error.message") == said
+            assert home.change("verify $short --repair") == "checking"
+            assert home.ask("wait $short").code == 0
+            assert f.all_intact(home)
+            seeder.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } { match (try std.sys.Fs.list(dir)) { .Ok(all) => [e.name.clone() for e in all], .Err(_) => [] } }
+
+@timeout(secs: 200)
+test "rm --delete leaves nothing of an unfinished download, nor does a finished one" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = big(25)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let short = f.short()
+        scope {
+            let serving = fork { seeder.serve() }
+            for stopped in [false, true] {
+                let _ = home.get(f.torrent_file(home))
+                let _ = home.until(f.id(), { job => verified(job) >= f.total() / 3 })
+                if stopped { assert home.change("pause $short") == "paused"; home.stop() }
+                assert home.change("rm $short --delete") == "removed"
+                assert eventually(10, { => names_in(home.dl()).is_empty() })
+            }
+            let _ = home.get(f.torrent_file(home))
+            assert home.ask("wait $short").code == 0
+            assert eventually(10, { => names_in(home.dl()) == ["big"] })
+            seeder.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+        assert f.all_intact(home)
+    }
+}
+
+@timeout(secs: 200)
+test "rm --delete keeps a person's own file in a download's place" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = big(26)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let (short, path) = (f.short(), f.downloaded(home, "a.bin"))
+        scope {
+            let serving = fork { seeder.serve() }
+            let _ = home.get(f.torrent_file(home))
+            let _ = home.until(f.id(), { job => verified(job) >= f.total() / 3 })
+            assert home.change("pause $short") == "paused"
+            put_bytes(home.path("own.bin"), [7u8; 5000].to_vec()) ?? ()
+            std.sys.Fs.rename(home.path("own.bin"), path) ?? ()
+            assert home.change("resume $short") == "resumed"
+            let _ = home.until(f.id(), { job => at(job, "file_errors.0.path") == "a.bin" || state(job) == "error" })
+            let change = part(home.doc("rm $short --delete"), "changes.0") ?? std.json.Value.Null
+            assert (at(change, "result"), at(change, "kept.0.path"), at(change, "kept.0.reason")) == ("removed", path.clone(), "it does not match what torrential saved")
+            assert eventually(10, { => names_in(home.dl()) == ["big"] && names_in("${home.dl()}/big") == ["a.bin"] })
+            assert (try std.sys.Fs.read(path)) == Result.Ok([7u8; 5000].to_vec())
+            seeder.stop()
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+/// All bytes of the small file come with the pieces of its neighbours, so none of its pieces is missing.
+@timeout(secs: 200)
+test "a small file of a person's own keeps the download from being done, also after a check" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if !asked_for() { return }
+        let f = Fixture.new("small", [("a.bin", 600000), ("b.txt", 3000), ("c.bin", 600000)], 22)
+        let seeder = Seeder.new(f, SLOW)?
+        defer (move seeder).close()
+        let home = Home.seeded(seeder.address())?
+        defer (move home).close()
+        let (short, path) = (f.short(), f.downloaded(home, "b.txt"))
+        let own: Vec<u8> = [7u8 for _ in 0..3000]
+        scope {
+            let serving = fork { seeder.serve() }
+            let _ = home.get(f.torrent_file(home))
+            let _ = home.until(f.id(), { job => verified(job) > 0 })
+            assert home.change("pause $short") == "paused"
+            put_bytes(home.path("own.txt"), own) ?? ()
+            std.sys.Fs.rename(home.path("own.txt"), path) ?? ()
+            let _ = home.change("resume $short")
+            for look in 0..4 {
+                let job = home.until(f.id(), { job => state(job) == "error" || state(job) == "done" })
+                assert (look, state(job), at(job, "error.code")) == (look, "error", "path_conflict")
+                assert (try std.sys.Fs.read(path)) == Result.Ok(own.clone())
+                assert f.intact(home, "a.bin") && f.intact(home, "c.bin")
+                if look == 3 { break }
+                assert home.change_stopped("verify $short") == "checking"
+                let _ = home.until(f.id(), { job => state(job) != "checking" })
+            }
+            std.sys.Fs.rename(path, home.path("own.txt")) ?? ()
+            assert home.change("resume $short") == "resumed"
+            assert home.ask("wait $short").code == 0
+            assert f.all_intact(home)
             seeder.stop()
             std.tasks.Task.join_ok(move serving)
         }

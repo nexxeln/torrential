@@ -286,6 +286,7 @@ pub fn Ctx.listed(c: Ctx, info: FilesInfo) -> Vec<core.TorrentFile> {
         .None => [],
     }
     let risks = daemon.layout.risks(info.metainfo)
+    let errors: Vec<core.FileError> = match info.download { .Some(d) => d.errors.clone(), .None => [] }
     let out: Vec<core.TorrentFile> = []
     for i in 0..info.metainfo.files.len() {
         let f = info.metainfo.files[i].clone()
@@ -293,6 +294,7 @@ pub fn Ctx.listed(c: Ctx, info: FilesInfo) -> Vec<core.TorrentFile> {
             index: i.to_u32(), path: core.text.sanitize(f.path), size: f.size, selected: match info.download { .Some(d) => d.wanted[i], .None => false },
             verified: if i < verified.len() { verified[i] } else { 0 }, risk: risks[i],
         })
+        for e in errors { if e.index.to_u64() == i { out[i].error = .Some(e.error.clone()) } }
     }
     out
 }

@@ -45,7 +45,7 @@ enum Tagged {
 
 fn show<T: std.Show + std.Json + core.Wire>(r: Result<T, std.json.Bad>) -> str { match r { .Ok(v) => "ok $v", .Err(e) => "err $e" } }
 
-fn same<T: std.Show + std.Json + core.Wire>(text: [u8]) -> bool {
+fn same<T: std.Show + std.Json + core.Wire + std.Storable>(text: [u8]) -> bool {
     let old: Result<T, std.json.Bad> = try std.json.decode_bytes<T>(text)
     let new: Result<T, std.json.Bad> = try core.json.decode_bytes<T>(text)
     let (a, b) = (show(old), show(new))
@@ -104,7 +104,7 @@ fn damaged(mut rng: std.rand.Rng, docs: Vec<str>) -> Vec<u8> {
 
 const TRIES: u64 = 3000
 
-fn compare<T: std.Show + std.Json + core.Wire>(seed: u64, docs: Vec<str>) {
+fn compare<T: std.Show + std.Json + core.Wire + std.Storable>(seed: u64, docs: Vec<str>) {
     let rng = std.rand.seeded(seed)
     let read: u64 = 0
     for d in docs { if same<T>(d) { read += 1 } }

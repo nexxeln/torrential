@@ -15,5 +15,6 @@ Package {
         Dep { name: "tui", allow_ffi: true, caps: [.Clock, .Env, .Process, .Scheduler, .Stdio] },
         Dep { name: "search", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] },
     ]
+    test_deps: [Dep { name: "tar", source: .Blood }]
     ffi: Ffi { symbols: ["pthread_sigmask", "signal", "raise", "ExitProcess"] }
 }

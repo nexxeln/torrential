@@ -22,7 +22,28 @@ pub struct Job {
     /// The network interface this download reaches peers through, named while it is missing or down.
     /// Nothing arrives until it is back.
     pub waiting_for: Option<str> = .None
+    /// The selected files it goes on without, each with why. The others download as usual.
+    pub file_errors: Vec<FileError> = []
 }
+
+/// Why a download goes on without one of its files.
+@derive(Eq, Show, core.Wire)
+pub struct FileError {
+    /// The file's number in the torrent.
+    pub index: u32
+    /// Relative to the torrent's folder, sanitized.
+    pub path: str
+    pub error: Error
+}
+
+/// Why the download goes on without file `index`, if it does.
+pub fn Job.error_of(j: Job, index: u32) -> Option<Error> {
+    for f in j.file_errors { if f.index == index { return .Some(f.error.clone()) } }
+    .None
+}
+
+/// Whether it stopped with every selected file whole but those it goes on without.
+pub fn Job.lacks_only_blocked(j: Job) -> bool { j.status is .Error { error } && error.files.is_some() }
 
 /// A job as it is read from the wire, with the status's own members beside the job's. They are not a flattened
 /// `StatusWire`, and the one default is a plain word, since the derived reader goes over any other record twice.
@@ -42,6 +63,7 @@ struct JobWire {
     @core.Wire(omit_empty: true) title: Option<TitleLink>
     place: str = "folder"
     @core.Wire(omit_empty: true) waiting_for: Option<str>
+    @core.Wire(omit_empty: true) file_errors: Option<Vec<FileError>>
 }
 
 impl core.Wire for Job {
@@ -79,6 +101,7 @@ impl core.Wire for Job {
         x.added_at = w.added_at
         x.title = std.mem.replace(mut w.title, .None)
         x.waiting_for = std.mem.replace(mut w.waiting_for, .None)
+        x.file_errors = std.mem.replace(mut w.file_errors, .None) ?? []
     }
     fn write_json(x: Self, mut out: std.bytes.Bytes) {
         core.json.put(mut out, "{\"id\":")
@@ -114,6 +137,10 @@ impl core.Wire for Job {
         core.json.put(mut out, ",\"place\":")
         x.place.write_json(mut out)
         core.json.put_known(mut out, ",\"waiting_for\":", x.waiting_for)
+        if !x.file_errors.is_empty() {
+            core.json.put(mut out, ",\"file_errors\":")
+            x.file_errors.write_json(mut out)
+        }
         core.json.put(mut out, "}")
     }
 }
@@ -327,6 +354,8 @@ pub struct TorrentFile {
     pub selected: bool
     pub verified: u64
     @core.Wire(omit_empty: true) pub risk: Option<FileRisk> = .None
+    /// Why its download goes on without it.
+    @core.Wire(omit_empty: true) pub error: Option<Error> = .None
 }
 
 @derive(Copy, Eq, Show, core.Wire) @core.Wire(rename_all: "snake_case")

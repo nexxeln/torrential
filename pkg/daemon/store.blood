@@ -135,7 +135,7 @@ fn stored(r: Row, move metainfo: Option<Vec<u8>>) -> StoredJob fails { Unreadabl
 }
 
 /// `text` as JSON, or None when it is not there or does not read.
-fn json_of<T: core.Wire>(text: Option<str>) -> Option<T> {
+fn json_of<T: core.Wire + std.Storable>(text: Option<str>) -> Option<T> {
     match text { .Some(text) => { let read: Option<T> = try core.json.decode<T>(text); read }, .None => .None }
 }
 

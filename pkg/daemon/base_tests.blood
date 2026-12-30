@@ -159,6 +159,18 @@ test "a saved file outlasts a power cut" {
     }
 }
 
+test "both ways a system says that something is not allowed count as that" {
+    for code in [std.os.EACCES, std.os.EPERM] {
+        let e = std.sys.io_of(code, "/etc/x")
+        assert daemon.files.folder_goes_unflushed(e)
+        assert daemon.files.Writes { sandboxed: true, rerun: "torrential up" }.error("/etc/x", e).code == core.ErrorCode.SandboxWriteBlocked
+        assert daemon.files.Writes { sandboxed: false, rerun: "torrential up" }.error("/etc/x", e).code == core.ErrorCode.StorageError
+    }
+    let full = std.sys.io_of(std.os.ENOSPC, "/etc/x")
+    assert !daemon.files.folder_goes_unflushed(full)
+    assert daemon.files.Writes { sandboxed: true, rerun: "torrential up" }.error("/etc/x", full).code == core.ErrorCode.StorageError
+}
+
 test "a program that is not one is described as the system does" {
     if !(std.os.target() is .Windows) { assert daemon.files.why(std.sys.io_of(8, "mpv")) == "Exec format error (os error 8)" }
 }

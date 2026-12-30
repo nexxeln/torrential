@@ -57,7 +57,7 @@ pub enum Look {
     /// The files as they are now.
     Pin(Vec<str>),
     /// Moves the files to the Trash.
-    Discard { trash: Trash, files: Vec<Pinned>, in_use: Result<InUse, str> },
+    Discard { trash: Trash, files: Vec<Pinned>, in_use: Result<InUse, str>, beside: Vec<str> },
 }
 
 pub enum Found {
@@ -287,7 +287,7 @@ fn seek(dir: str, move what: Look) -> Found needs { host.Bins, host.FolderCalls,
         .Taken(paths) => .Yes(daemon.admission.taken(paths).is_some()),
         .InUse { targets } => .InUse(in_use(dir, targets)),
         .Pin(files) => .Pin(pinned(dir, files)),
-        .Discard { trash, files, in_use } => .Discard(discard(trash, dir, files, in_use)),
+        .Discard { trash, files, in_use, beside } => .Discard(discard(trash, dir, files, in_use, beside)),
     }
 }
 

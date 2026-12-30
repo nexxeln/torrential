@@ -38,7 +38,7 @@ fn Owner.job_files(o: Owner, id: core.TorrentId) -> Option<FilesInfo> {
     let verified: FileBytes = if job.record.intent is .Done { .. } {
         .Known([if wanted[n] { m.files[n].size } else { 0 } for n in 0..m.files.len()])
     } else if job.observed.in_engine() { .Engine { saved } } else { .Known(saved) }
-    .Some(FilesInfo { id, metainfo: m, source: .Download, download: .Some(DownloadFiles { wanted, verified }) })
+    .Some(FilesInfo { id, metainfo: m, source: .Download, download: .Some(DownloadFiles { wanted, verified, errors: job.file_errors() }) })
 }
 
 fn Owner.take_waiters(mut o: Owner) -> Vec<MetadataWaiter> { std.mem.replace<Vec<MetadataWaiter>>(mut o.waiters, Vec.new_linear<MetadataWaiter>()) }
@@ -105,11 +105,20 @@ fn Owner.resume_named(mut o: Owner, refs: Vec<str>, all: bool) -> Vec<core.Chang
     changes
 }
 
-fn JobEntry.resumable(j: JobEntry) -> bool { j.record.intent is .Paused | .Failed { .. } }
+fn JobEntry.resumable(j: JobEntry) -> bool { j.record.intent is .Paused | .Failed { .. } || j.record.intent is .Running && !j.blocked.is_empty() }
+
+/// Has the engine look at the blocked files of a running download again.
+fn Owner.look_again(mut o: Owner, id: core.TorrentId) {
+    let i = o.index(id)
+    if o.jobs[i].blocked.is_empty() || !o.jobs[i].observed.in_engine() { return }
+    o.jobs[i].blocked = []
+    o.order(.Resume(id))
+}
 
 fn JobEntry.fits(j: JobEntry) fails { core.Error } { if j.selected_size() is .Some(size) { daemon.admission.check_size(size, j.record.cap, .Some(j.record.id))? } }
 
-/// Resumes `ids`, or with None every paused or stopped download that fits under its cap.
+/// Resumes `ids`, or with None every paused or stopped download that fits under its cap. One that goes on without some files
+/// has the engine look at those again.
 fn Owner.resume(mut o: Owner, ids: Option<Vec<core.TorrentId>>) -> Vec<core.Change> needs { Owning } fails { core.Error } {
     let chosen: Vec<core.TorrentId> = []
     match ids {
@@ -125,7 +134,10 @@ fn Owner.resume(mut o: Owner, ids: Option<Vec<core.TorrentId>>) -> Vec<core.Chan
         let i = o.index(id)
         let result: core.ChangeResult = match o.jobs[i].record.intent {
             .Done { .. } => .AlreadyDone,
-            .Running => .AlreadyRunning,
+            .Running => if o.jobs[i].blocked.is_empty() { .AlreadyRunning } else {
+                o.look_again(id)
+                .Resumed
+            },
             .Paused | .Failed { .. } => {
                 o.store.set_intent(id, .Running)?
                 o.jobs[i].record.intent = .Running
@@ -241,7 +253,9 @@ fn Owner.verify(mut o: Owner, id: core.TorrentId, repair: bool) -> core.Change n
             id, source: .Torrent(bytes), save_path: o.jobs[i].record.dir.clone(), wanted: .Some(o.jobs[i].wanted() ?? Vec.filled(m.files.len(), true)), resume_data, paused: true, places,
         }, .Some(m))
     }
-    o.order(.Recheck(id))
+    // Of a finished download every changed byte counts as damage. One that isn't done can have a person's own file in the place of
+    // one of its files, and only `repair` may write over that.
+    o.order(.Recheck { id, own_all: repair || o.jobs[i].record.intent is .Done { .. } })
     o.jobs[i].verify = .Some(if repair { .Repair } else { .Report })
     o.jobs[i].observed = .InEngine(.Checking)
     o.publish(id)
@@ -292,6 +306,10 @@ fn Owner.engine_event(mut o: Owner, event: EngineEvent) needs { host.FolderCalls
                 o.take_out(id)
                 o.reply_waiters(id, .Err(error.clone()))
             } else if o.at(id) is .Some(i) && o.jobs[i].observed.in_engine() { o.fail_job(id, error) }
+        },
+        .Blocked { id, files } => if o.at(id) is .Some(i) && o.jobs[i].observed.in_engine() {
+            o.jobs[i].blocked = files.clone()
+            o.publish(id)
         },
         .Interface { name, up } => {
             o.waiting_for = if up { .None } else { .Some(name.clone()) }
@@ -476,6 +494,7 @@ fn Owner.resume_data(mut o: Owner, id: core.TorrentId, data: Vec<u8>, verified: 
             },
         }
         o.jobs[i].record.intent = .Done { finished_at }
+        o.jobs[i].blocked = []
         o.jobs[i].record.verified = verified
         o.jobs[i].observed = .Absent
         o.take_out(id)
@@ -530,7 +549,8 @@ fn Owner.checked(mut o: Owner, id: core.TorrentId, damaged: u32, verified: u64, 
             o.jobs[i].observed = .InEngine(.Paused)
         },
         ended => {
-            if damaged == 0 {
+            // The bytes of a blocked file can all be there beside it, and it still lacks its place.
+            if damaged == 0 && o.jobs[i].blocked.is_empty() {
                 let done: Intent = .Done { finished_at: match ended { .Done { finished_at } => finished_at, _ => daemon.log.now() } }
                 match (try o.store.set_intent(id, done)) { .Ok(_) => {}, .Err(e) => daemon.log.lost("save that $name is done", e.line()) }
                 o.jobs[i].record.intent = done
@@ -574,6 +594,7 @@ fn Owner.start(mut o: Owner, id: core.TorrentId) needs { Owning } {
     let m = match measured { .Some(m) => m, .None => return }
     o.jobs[i].forget_sources()
     match (try o.check_writes(i, m.links, "resume")) { .Ok(_) => {}, .Err(e) => { o.fail_job(id, e); return } }
+    o.jobs[i].blocked = []
     if o.jobs[i].observed == Observed.InEngine(.Paused) {
         o.order(.Resume(id))
         o.jobs[i].observed = .InEngine(.Downloading)

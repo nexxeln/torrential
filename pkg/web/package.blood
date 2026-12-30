@@ -1,5 +1,6 @@
 /// The web app: its state, its pages, and the bridge it reaches the browser through.
 Package {
     name: "web"
+    deps: [Dep { name: "core" }]
     ffi: Ffi { symbols: ["js_*"] }
 }

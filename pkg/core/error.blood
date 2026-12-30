@@ -83,6 +83,9 @@ pub struct Error {
     @core.Wire(omit_empty: true) pub hint: Option<str>
     @core.Wire(omit_empty: true) pub details: Option<Details>
     @core.Wire(omit_empty: true) pub next: Option<str>
+    /// The numbers of the torrent's files at the `paths` of `details`, when it is about those. It is not one of the details:
+    /// 0.8.1 reads an error with two of them as damaged, and does not start on a state that holds one.
+    @core.Wire(omit_empty: true) pub files: Option<Vec<u32>> = .None
 }
 
 pub fn Error.new(code: ErrorCode, message: str) -> Error {

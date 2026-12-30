@@ -101,9 +101,22 @@ pub struct JobEntry {
     priv unsourced: u64 = 0
     priv unsourced_at: Option<u64> = .None
     pub verify: Option<Verify> = .None
+    /// The files the engine goes on without.
+    pub blocked: Vec<Blocked> = []
 }
 
-pub fn JobEntry.new(move record: JobRecord, move metainfo: Option<Metainfo>, observed: Observed) -> JobEntry { JobEntry { record, metainfo, observed } }
+pub fn JobEntry.new(move record: JobRecord, move metainfo: Option<Metainfo>, observed: Observed) -> JobEntry {
+    let blocked = blocked_in(record.intent)
+    JobEntry { record, metainfo, observed, blocked }
+}
+
+/// The blocked files that stopped a download, as its record keeps them.
+fn blocked_in(intent: Intent) -> Vec<Blocked> {
+    if intent is .Failed { error } && error.files is .Some(files) && error.details is .Some(d) && d.paths is .Some(paths) && files.len() == paths.len() {
+        return [Blocked { file: files[n], path: paths[n].clone() } for n in 0..files.len()]
+    }
+    []
+}
 
 /// Takes in what the engine measured `at` that time.
 pub fn JobEntry.sample(mut j: JobEntry, stats: Stats, at: u64) {
@@ -173,6 +186,28 @@ pub fn JobEntry.remaining(j: JobEntry) -> u64 {
 
 fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
 
+/// Whether file `index` is whole on disk though the download stopped, because it lacks only blocked files.
+pub fn JobEntry.is_whole(j: JobEntry, index: u32) -> bool {
+    if blocked_in(j.record.intent).is_empty() || j.blocked_by(index).is_some() { return false }
+    let n = index.to_u64()
+    j.metainfo is .Some(m) && j.record.files_verified is .Some(f) && n < f.len() && n < m.files.len() && f[n] == m.files[n].size
+}
+
+/// Why the engine goes on without file `index`, if the download wants it and it does.
+pub fn JobEntry.blocked_by(j: JobEntry, index: u32) -> Option<core.Error> {
+    for b in j.blocked { if b.file == index { return .Some(daemon.admission.in_the_way(j.record.id, [b.clone()])) } }
+    .None
+}
+
+fn JobEntry.file_errors(j: JobEntry) -> Vec<core.FileError> {
+    if j.blocked.is_empty() { return [] }
+    let (m, wanted) = match (j.metainfo, j.wanted()) { (.Some(m), .Some(wanted)) => (m.clone(), wanted), _ => return [] }
+    [
+        core.FileError { index: b.file, path: core.text.sanitize(m.files[b.file.to_u64()].path), error: daemon.admission.in_the_way(j.record.id, [b.clone()]) }
+        for b in j.blocked if b.file.to_u64() < wanted.len() && wanted[b.file.to_u64()]
+    ]
+}
+
 /// The download as clients see it. `waiting_for` names the network interface torrents are bound to while it is
 /// down, which a download that needs peers waits for.
 pub fn JobEntry.view(j: JobEntry, waiting_for: Option<str>) -> core.Job needs { Disk } {
@@ -185,7 +220,7 @@ pub fn JobEntry.view(j: JobEntry, waiting_for: Option<str>) -> core.Job needs { 
     // until they time out, though nothing reaches them.
     let s = if transferring && waiting.is_none() { j.stats } else { Stats {} }
     let eta: Option<u64> = match size {
-        .Some(size) => if s.down_rate > 0 && j.rate_settled && j.unsourced_at.is_none() { .Some((less(size, verified) + s.down_rate - 1) / s.down_rate) } else { .None },
+        .Some(size) => if s.down_rate > 0 && j.rate_settled && j.unsourced_at.is_none() { .Some((less(less(size, verified), s.blocked) + s.down_rate - 1) / s.down_rate) } else { .None },
         .None => .None,
     }
     let r = j.record
@@ -202,6 +237,7 @@ pub fn JobEntry.view(j: JobEntry, waiting_for: Option<str>) -> core.Job needs { 
         title: match r.title { .Some(linked) => .Some(linked.link.clone()), .None => .None },
         place: match r.home { .Folder => .Folder, .Plays(_) => .Plays },
         waiting_for: waiting,
+        file_errors: j.file_errors(),
     }
 }
 

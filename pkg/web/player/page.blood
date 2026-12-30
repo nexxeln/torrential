@@ -607,7 +607,7 @@ fn App.player_sample(mut a: App) needs { Page } {
     }
     let ahead = ahead_around(v) ?? 0.0
     let (receiving, failed) = match a.playing_job() {
-        .Some(j) => (j.progress.down_rate > 0 || j.status is .Done { .. }, j.status is .Error { .. }),
+        .Some(j) => if a.left_alone().is_some() { (false, true) } else if a.is_here() { (true, false) } else { (j.progress.down_rate > 0, j.status is .Error { .. }) },
         .None => (false, false),
     }
     a.player_tell(.Sample(web.recovery.Sample { now, time, waiting, ahead, receiving, failed }))
@@ -812,6 +812,15 @@ fn App.playing_job(a: App) -> Option<core.Job> {
     }
     match a.job(play.id) { .Some(j) => .Some(j), .None => .Some(play.job.clone()) }
 }
+
+/// Why the engine goes on without the video on screen, if it does.
+fn App.left_alone(a: App) -> Option<web.api.Error> {
+    let error = a.playing_job()?.error_of(a.playing()?.video.index)?
+    .Some(web.api.Error { code: error.code.word(), message: error.message.clone(), hint: error.hint.clone() })
+}
+
+/// Whether all of the video on screen is on disk: the download is done, or lacks only other files.
+fn App.is_here(a: App) -> bool { a.playing_job() is .Some(j) && (j.status is .Done { .. } || j.lacks_only_blocked() && a.left_alone().is_none()) }
 
 /// Puts what the page waits for in step before it is drawn.
 pub fn App.player_settle(mut a: App) needs { Page } {

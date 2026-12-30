@@ -33,3 +33,27 @@ test "what is no JSON is refused" {
         for text in ["[]", " {} ", "[1, -2.5]", "\"a\"", "null", "{\"a\":[{\"b\":true}]}"] { assert !Reader.of(text).bad }
     }
 }
+
+test "a download reads with the files it goes on without" {
+    let id = std.text.repeat("a1", 20)
+    let error = core.Error.new(.PathConflict, "e2.mkv is not ours").hinted("move it away")
+    let job = core.Job {
+        status: .Downloading, file_errors: [core.FileError { index: 1, path: "e2.mkv", error: error.clone() }]
+        ..core.json.decode<core.Job>("{\"id\":\"$id\",\"info_hash\":{\"v1\":\"$id\"},\"name\":\"x\",\"dir\":\"/d\",\"path\":null,\"state\":\"paused\",\"progress\":{\"size\":9,\"verified\":9,\"down_rate\":0,\"up_rate\":0,\"peers\":0,\"seeds\":0,\"eta\":null},\"selection\":{\"kind\":\"all\"},\"added_at\":2}")?
+    }
+    let text = core.json.encode(job)
+    assert core.json.decode<core.Job>(text)? == job
+    provide { web.js.Js.Fake } {
+        let read = read<core.Job>(text)
+        assert read is .Some(j) && j.error_of(1) is .Some(e) && e.message == "e2.mkv is not ours" && e.hint == Option.Some("move it away") && j.error_of(0).is_none()
+    }
+    // One that stopped says whether it lacks only those.
+    let stopped = core.Job { status: .Error { error: core.Error { files: .Some([1]), ..error } }, ..job.clone() }
+    let full = core.Job { status: .Error { error: core.Error.new(.DiskFull, "the disk is full") }, ..job.clone() }
+    provide { web.js.Js.Fake } {
+        assert read<core.Job>(core.json.encode(stopped)) is .Some(j) && j.lacks_only_blocked()
+        assert read<core.Job>(core.json.encode(full)) is .Some(j) && !j.lacks_only_blocked()
+    }
+    // A download without any says nothing of them.
+    assert !core.json.encode(core.Job { file_errors: [], ..job }).contains("file_errors")
+}

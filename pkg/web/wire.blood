@@ -321,7 +321,7 @@ impl Wire for core.InfoHash {
 }
 impl Wire for core.Error {
     fn of(mut r: Reader, v: u32) -> core.Error {
-        core.Error { code: .Internal, message: need(mut r, v, "message"), hint: maybe(mut r, v, "hint"), details: .None, next: maybe(mut r, v, "next") }
+        core.Error { code: .Internal, message: need(mut r, v, "message"), hint: maybe(mut r, v, "hint"), details: .None, next: maybe(mut r, v, "next"), files: maybe(mut r, v, "files") }
     }
 }
 impl Wire for web.api.Error {
@@ -497,9 +497,11 @@ impl Wire for core.Job {
             id: need(mut r, v, "id"), info_hash: need(mut r, v, "info_hash"), name: maybe(mut r, v, "name"), dir: need(mut r, v, "dir"), path: maybe(mut r, v, "path"), status,
             progress: need(mut r, v, "progress"), selection: need(mut r, v, "selection"), added_at: need(mut r, v, "added_at"), title: maybe(mut r, v, "title"),
             place: maybe<core.Place>(mut r, v, "place") ?? core.Place.Folder, waiting_for: maybe(mut r, v, "waiting_for"),
+            file_errors: all(mut r, v, "file_errors"),
         }
     }
 }
+impl Wire for core.FileError { fn of(mut r: Reader, v: u32) -> core.FileError { core.FileError { index: need(mut r, v, "index"), path: need(mut r, v, "path"), error: need(mut r, v, "error") } } }
 /// What the downloads' event stream sends.
 pub enum Event { Snapshot { jobs: Vec<core.Job> }, Job { job: core.Job }, Removed { id: str }, Heartbeat }
 impl Wire for Event {

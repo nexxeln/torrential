@@ -42,7 +42,7 @@ pub fn files_doc(reply: core.FilesReply, matched: Option<FileMatch>) -> cli.outp
     for i in 0..std.num.min<u64>(count, MAX_FILE_ROWS) {
         let f = reply.files[i].clone()
         let done = if downloaded && f.selected { cli.output.percent(core.Progress { size: .Some(f.size), verified: f.verified, ..core.Progress.none() }) } else { cli.output.NONE }
-        let row: Vec<cli.output.Cell> = [cli.output.cell(core.units.size(f.size)), cli.output.cell(done), cli.output.cell(f.path)]
+        let row: Vec<cli.output.Cell> = [cli.output.cell(core.units.size(f.size)), if f.error.is_some() { cli.output.styled("error", .Error) } else { cli.output.cell(done) }, cli.output.cell(f.path)]
         if risky { row.push(if f.risk.is_some() { cli.output.styled("executable", .Error) } else { cli.output.cell(cli.output.NONE) }) }
         rows.push(row)
     }
@@ -63,6 +63,12 @@ pub fn files_doc(reply: core.FilesReply, matched: Option<FileMatch>) -> cli.outp
     }]
     if count > MAX_FILE_ROWS { summary.push("showing $MAX_FILE_ROWS of ${core.units.count(count, "file")}; narrow the list with torrential files --files <GLOB>") }
     if risky { summary.push("executables in a media torrent are a common sign of malware") }
+    for f in reply.files {
+        if f.error is .Some(error) {
+            summary.push("error[${error.code.word()}]: ${core.text.sanitize(error.message)}")
+            if error.hint is .Some(hint) { summary.push("hint: $hint") }
+        }
+    }
     let id = short_ref(reply.id)
     let next: Option<str> = .None
     match matched {

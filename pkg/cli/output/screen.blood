@@ -76,3 +76,6 @@ pub fn print_error(mode: Mode, e: core.Error) needs { std.sys.Env, std.sys.Stdio
     print(out.stdout)
     print_err(out.stderr)
 }
+
+/// The same for a person, from a caller that knows whether colour shows on standard error.
+pub fn print_error_as(e: core.Error, colors: bool) needs { std.sys.Stdio, std.sys.Process } { print_err_as(error(.Human, e).stderr, colors) }

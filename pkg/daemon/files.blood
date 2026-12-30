@@ -7,6 +7,7 @@ pub fn why(e: std.sys.IoError) -> str {
     let code: i32 = match e.kind {
         .NotFound => std.os.ENOENT,
         .Denied => std.os.EACCES,
+        .NotPermitted => std.os.EPERM,
         .Exists => std.os.EEXIST,
         .NotDir => std.os.ENOTDIR,
         .IsDir => std.os.EISDIR,
@@ -26,7 +27,7 @@ pub fn why(e: std.sys.IoError) -> str {
 fn windows_why(e: std.sys.IoError) -> str {
     let (code, message): (i32, str) = match e.kind {
         .NotFound => (2, "The system cannot find the file specified."),
-        .Denied => (5, "Access is denied."),
+        .Denied | .NotPermitted => (5, "Access is denied."),
         .Exists => (183, "Cannot create a file when that file already exists."),
         .NotDir => (267, "The directory name is invalid."),
         .IsDir => (5, "Access is denied."),
@@ -146,7 +147,7 @@ pub struct Writes { pub sandboxed: bool, pub rerun: str }
 pub fn Writes.new(env: daemon.Env, rerun: str) -> Writes { Writes { sandboxed: env.sandbox_harness().is_some(), rerun: rerun.clone() } }
 
 pub fn Writes.error(w: Writes, path: str, e: std.sys.IoError) -> core.Error {
-    w.failed(path, match e.kind { .Denied => true, .Other { code } => code == std.os.EROFS, _ => false }, why(e))
+    w.failed(path, match e.kind { .Denied | .NotPermitted => true, .Other { code } => code == std.os.EROFS, _ => false }, why(e))
 }
 
 /// The same for a write that failed for the reason `why`, which is that the system did not allow it when `denied`.
@@ -214,8 +215,10 @@ pub fn flush(file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
 pub fn flush_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.os.target() is .Windows { return }
     let folder = match parent(path) { .Some(up) => if up == "" { "." } else { up }, .None => "." }
-    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? } catch { e => if !(cannot_flush(e) || e.kind is .Denied) { fail e } }
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? } catch { e => if !folder_goes_unflushed(e) { fail e } }
 }
+
+fn folder_goes_unflushed(e: std.sys.IoError) -> bool { cannot_flush(e) || e.kind is .Denied | .NotPermitted }
 
 fn cannot_flush(e: std.sys.IoError) -> bool {
     for code in [std.os.EINVAL, std.os.ENOTSUP, std.os.ENOSYS] { if e.kind == std.sys.io_of(code, "").kind { return true } }

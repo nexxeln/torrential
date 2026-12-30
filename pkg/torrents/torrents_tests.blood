@@ -146,7 +146,7 @@ test "public sessions use every way to find peers, and bound and local ones do n
     let public = settings_for(.Public, 6881, .None)
     assert public.listen_interfaces == "0.0.0.0:6881,[::]:6881"
     assert public.enable_dht && public.enable_lsd && public.enable_upnp && public.enable_natpmp
-    assert public.user_agent == "torrential/0.9.3"
+    assert public.user_agent == "torrential/0.9.4"
     let bound = settings_for(.Public, 6881, .Some("wg0"))
     assert bound.listen_interfaces == "wg0:6881"
     assert bound.outgoing_interfaces == "wg0"
@@ -167,7 +167,8 @@ test "the upload limits hold for peers at home and on this machine too" {
 
 test "an interface is up when it has an address peers can reach" {
     provide { host.NetworkCalls } {
-        assert interface_up(if std.os.macos() { "lo0" } else { "lo" })
+        // Windows gives the loopback interface no name of its own that holds everywhere.
+        if !(std.os.target() is .Windows) { assert interface_up(if std.os.macos() { "lo0" } else { "lo" }) }
         assert !interface_up("tr-missing0")
         assert !interface_up("")
         assert !interface_up("a-name-longer-than-15-bytes")

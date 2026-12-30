@@ -85,7 +85,9 @@ pub fn wait_end(end: WaitEnd, secs: u64, jobs: Vec<Followed>) -> (Vec<str>, Opti
             for f in jobs { if f.job.progress.eta is .Some(e) { eta = .Some(std.num.max<u64>(e, eta ?? 0)) } }
             let line = "still running after $after"
             if eta.is_some() { line.push(" · eta ${cli.output.eta(eta)}") }
-            ([line], .Some("torrential wait $all"))
+            let lines = [line].to_vec()
+            for f in jobs { for said in left_alone(f.job, f.id) { lines.push(said.clone()) } }
+            (lines, .Some("torrential wait $all"))
         }
         .Failed { id } => {
             let status = match status_of(jobs, id) { .Some(s) => s, .None => return ([], .None) }

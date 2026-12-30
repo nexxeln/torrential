@@ -39,14 +39,14 @@ pkg/assets/embed.sh "$work/web"
 # The headers and libraries of Alpine's musl, and the four files of its gcc that a static link needs.
 musl() {
   root=$work/musl-$1
-  [ -f "$root/usr/lib/$1-linux-musl/libgcc_eh.a" ] || docker run --rm -v "$work:/work" -e ARCH="$1" -e OWNER="$(id -u):$(id -g)" alpine:3.24 sh -euc '
+  [ -f "$root/usr/include/$1-linux-musl/stdlib.h" ] || docker run --rm -v "$work:/work" -e ARCH="$1" -e OWNER="$(id -u):$(id -g)" alpine:3.24 sh -euc '
     root=/work/musl-$ARCH
     rm -rf "$root" /all
     apk add --quiet --root /all --initdb --arch "$ARCH" --keys-dir "/usr/share/apk/keys/$ARCH" \
       --repositories-file /etc/apk/repositories --no-scripts musl-dev linux-headers gcc >&2
     lib=$root/usr/lib/$ARCH-linux-musl
-    mkdir -p "$lib"
-    cp -R /all/usr/include "$root/usr/include"
+    mkdir -p "$lib" "$root/usr/include"
+    cp -R /all/usr/include "$root/usr/include/$ARCH-linux-musl"
     cp /all/usr/lib/*crt*.o "$lib/"
     for name in c m dl pthread rt util; do cp "/all/usr/lib/lib$name.a" "$lib/"; done
     for file in crtbeginT.o crtend.o libgcc.a libgcc_eh.a; do
@@ -73,14 +73,15 @@ case "$target" in
     exit 0
     ;;
   *-apple-darwin)
-    MACOSX_DEPLOYMENT_TARGET=14.0 blood build cli.main --release -o "$bin"
+    # Blood waits for threads with a call that macOS has since 14.4, and heeds the variable only beside a named target.
+    MACOSX_DEPLOYMENT_TARGET=14.4 blood build cli.main --release --target macos-arm64 -o "$bin"
     if otool -L "$bin" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/)'; then
       echo "$bin links a library outside /usr/lib and /System" >&2
       exit 1
     fi
     minos=$(vtool -show-build "$bin" | awk '$1 == "minos" { print $2 }')
-    if [ "$minos" != 14.0 ]; then
-      echo "$bin needs macOS $minos, not 14.0" >&2
+    if [ "$minos" != 14.4 ]; then
+      echo "$bin needs macOS $minos, not 14.4" >&2
       exit 1
     fi
     ;;

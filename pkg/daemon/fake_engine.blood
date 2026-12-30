@@ -13,6 +13,10 @@ struct SwarmState {
     unavailable: std.BTreeMap<core.TorrentId, u32> = std.BTreeMap.new()
     /// The torrents whose saves fail, with the error and how many did.
     unsaved: std.BTreeMap<core.TorrentId, (core.Error, u32)> = std.BTreeMap.new()
+    /// The files that somebody changed or replaced, and where each is.
+    blocked: std.BTreeMap<core.TorrentId, Vec<daemon.Blocked>> = std.BTreeMap.new()
+    /// The torrents it was asked to check, and whether the last time everything there counted as theirs.
+    checked: std.BTreeMap<core.TorrentId, bool> = std.BTreeMap.new()
     /// The torrents the engine was asked to download in playing order.
     streamed: std.BTreeSet<core.TorrentId> = std.BTreeSet.new()
     /// The file ranges the engine was asked to fetch first, as (file, offset, length).
@@ -55,6 +59,7 @@ fn daemon.EngineEvent.of(e: daemon.EngineEvent) -> Option<core.TorrentId> {
         .ResumeData { id, .. } => .Some(id),
         .Checked { id, .. } => .Some(id),
         .Failed { id, .. } => .Some(id),
+        .Blocked { id, .. } => .Some(id),
         .Removed { id } => .Some(id),
         .Interface { .. } => .None,
     }
@@ -79,9 +84,16 @@ pub fn Swarm.damage(s: Swarm, id: core.TorrentId, pieces: u32) { s.state.with { 
 
 pub fn Swarm.withhold(s: Swarm, id: core.TorrentId, pieces: u32) { s.state.with { mut x => x.unavailable.insert(id, pieces) } }
 
+/// Puts somebody's own files in the place of these of `id`, or takes them away again with none. The engine sees which are there
+/// when it starts or resumes the torrent, and which came while it runs.
+pub fn Swarm.block(s: Swarm, id: core.TorrentId, files: Vec<daemon.Blocked>) { s.state.with { mut x => x.blocked.insert(id, files.clone()) } }
+
 pub fn Swarm.refuse_saves(s: Swarm, id: core.TorrentId, error: core.Error) { s.state.with { mut x => x.unsaved.insert(id, (error.clone(), 0)) } }
 
 pub fn Swarm.refused_saves(s: Swarm, id: core.TorrentId) -> u32 { s.state.with { mut x => match x.unsaved.get_cloned(id) { .Some(u) => u.1, .None => 0 } } }
+
+/// Whether the last check of `id` took everything there for the torrent's. None before the first.
+pub fn Swarm.own_all(s: Swarm, id: core.TorrentId) -> Option<bool> { s.state.with { mut x => x.checked.get_cloned(id) } }
 
 /// Whether the engine was asked to download `id` in playing order.
 pub fn Swarm.streamed(s: Swarm, id: core.TorrentId) -> bool { s.state.with { mut x => x.streamed.contains(id) } }
@@ -137,6 +149,21 @@ struct Torrent {
     finished: bool = false
     downloading: bool = false
     limit: Option<u32> = .None
+    /// The files it goes on without.
+    blocked: Vec<daemon.Blocked> = []
+}
+
+/// The files the torrent loads: those it wants and that are not blocked.
+fn Torrent.loads(t: Torrent) -> Option<Vec<bool>> {
+    match t.wanted { .Some(w) => .Some([w[n] && !t.blocked.any({ b => b.file.to_u64() == n }) for n in 0..w.len()]), .None => .None }
+}
+
+/// `known` and the wanted files besides that have somebody's own in their place now.
+fn Torrent.taken(t: Torrent, swarm: Swarm, known: Vec<daemon.Blocked>) -> Vec<daemon.Blocked> {
+    let all = known.clone()
+    let theirs: Vec<daemon.Blocked> = swarm.state.with { mut x => x.blocked.get_cloned(t.id) ?? [] }
+    if t.wanted is .Some(wanted) { for b in theirs { if wanted[b.file.to_u64()] && !all.contains(b) { all.push(b.clone()) } } }
+    all
 }
 
 struct Engine { torrents: Vec<Torrent>, events: Vec<daemon.EngineEvent>, last_poll: u64, last_stats: u64 }
@@ -176,7 +203,7 @@ fn Torrent.stop_downloading(mut t: Torrent) { t.finished = false; t.downloading 
 
 fn Torrent.landing(t: Torrent, swarm: Swarm) -> Option<Landing> {
     let unavailable: u32 = swarm.state.with { mut x => x.unavailable.get_cloned(t.id) ?? 0 }
-    match (t.metainfo, t.wanted) { (.Some(m), .Some(wanted)) => .Some(land(m, wanted, t.arrived.to_u64(), unavailable)), _ => .None }
+    match (t.metainfo, t.loads()) { (.Some(m), .Some(wanted)) => .Some(land(m, wanted, t.arrived.to_u64(), unavailable)), _ => .None }
 }
 
 /// How much of each of `runs` equal runs of a byte range of a file has arrived.
@@ -226,7 +253,7 @@ fn begins(m: daemon.Metainfo, n: u64) -> u64 {
 }
 
 fn Torrent.wanted_size(t: Torrent) -> Option<u64> {
-    match (t.metainfo, t.wanted) {
+    match (t.metainfo, t.loads()) {
         (.Some(m), .Some(wanted)) => { let sum: u64 = 0; for i in 0..m.files.len() { if wanted[i] { sum += m.files[i].size } }; .Some(sum) },
         _ => .None,
     }
@@ -261,10 +288,15 @@ fn Engine.act(mut e: Engine, order: daemon.Order, swarm: Swarm) -> daemon.Said f
             let i = e.at(id)?
             e.torrents[i].paused = false
             e.torrents[i].stop_downloading()
+            if !e.torrents[i].blocked.is_empty() { e.torrents[i].blocked = []; e.events.push(.Blocked { id, files: [] }) }
         },
-        .Recheck(id) => {
-            let damaged: u32 = swarm.state.with { mut x => x.damaged.remove(id) ?? 0 }
+        .Recheck { id, own_all } => {
+            let damaged: u32 = swarm.state.with { mut x => { x.checked.insert(id, own_all); x.damaged.remove(id) ?? 0 } }
             let i = e.at(id)?
+            // Either everything there is the torrent's from now on, or it looks whose each file is before it hashes.
+            if own_all { let _ = swarm.state.with { mut x => x.blocked.remove(id) } }
+            let blocked = e.torrents[i].taken(swarm, [])
+            if blocked != e.torrents[i].blocked { e.torrents[i].blocked = blocked.clone(); e.events.push(.Blocked { id, files: blocked }) }
             let piece: u64 = match e.torrents[i].metainfo { .Some(m) => piece_size(m.total()), .None => 0 }
             e.torrents[i].arrived = std.num.max<f64>(e.torrents[i].arrived - damaged.to_f64() * piece.to_f64(), 0.0)
             e.torrents[i].stop_downloading()
@@ -344,8 +376,11 @@ fn Engine.poll(mut e: Engine, swarm: Swarm, now: u64) {
             }
             continue
         }
-        let size = match e.torrents[i].wanted_size() { .Some(size) => size, .None => continue }
         if e.torrents[i].paused || e.torrents[i].finished { continue }
+        // It looks again only when it is resumed or checked.
+        let blocked = e.torrents[i].taken(swarm, e.torrents[i].blocked)
+        if blocked != e.torrents[i].blocked { e.torrents[i].blocked = blocked.clone(); e.events.push(.Blocked { id, files: blocked }) }
+        let size = match e.torrents[i].wanted_size() { .Some(size) => size, .None => continue }
         if !e.torrents[i].downloading {
             e.torrents[i].downloading = true
             e.events.push(.Activity { id, activity: .Downloading })
@@ -359,7 +394,8 @@ fn Engine.poll(mut e: Engine, swarm: Swarm, now: u64) {
         }
         if done {
             e.torrents[i].finished = true
-            e.events.push(.Finished { id })
+            let blocked = e.torrents[i].blocked.clone()
+            e.events.push(if blocked.is_empty() { .Finished { id } } else { .Failed { id, error: daemon.admission.in_the_way(id, blocked) } })
         }
     }
 }
