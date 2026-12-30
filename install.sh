@@ -64,8 +64,16 @@ tar -xzf "$asset"
 mkdir -p "$dir"
 cp torrential "$dir/.torrential.new"
 chmod 755 "$dir/.torrential.new"
+if ! installed=$("$dir/.torrential.new" --version); then
+  rm -f "$dir/.torrential.new"
+  echo "This torrential doesn't run on this system, so nothing was installed." >&2
+  if [ "$(uname -s)" = Darwin ]; then
+    echo "It needs macOS 14.4 or later, and this is macOS $(sw_vers -productVersion)." >&2
+  fi
+  exit 1
+fi
 mv -f "$dir/.torrential.new" "$dir/torrential"
-echo "Installed $("$dir/torrential" --version) to $dir/torrential"
+echo "Installed $installed to $dir/torrential"
 
 case ":$PATH:" in
   *":$dir:"*) ;;

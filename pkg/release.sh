@@ -73,14 +73,15 @@ case "$target" in
     exit 0
     ;;
   *-apple-darwin)
-    MACOSX_DEPLOYMENT_TARGET=14.0 blood build cli.main --release -o "$bin"
+    # Blood waits for threads with a call that macOS has since 14.4, and heeds the variable only beside a named target.
+    MACOSX_DEPLOYMENT_TARGET=14.4 blood build cli.main --release --target macos-arm64 -o "$bin"
     if otool -L "$bin" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/)'; then
       echo "$bin links a library outside /usr/lib and /System" >&2
       exit 1
     fi
     minos=$(vtool -show-build "$bin" | awk '$1 == "minos" { print $2 }')
-    if [ "$minos" != 14.0 ]; then
-      echo "$bin needs macOS $minos, not 14.0" >&2
+    if [ "$minos" != 14.4 ]; then
+      echo "$bin needs macOS $minos, not 14.4" >&2
       exit 1
     fi
     ;;
